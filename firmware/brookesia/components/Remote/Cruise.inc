@@ -584,7 +584,7 @@ static void dismiss(){
 static void start();
 static void updateDetails(){
     if(!detail||!panel)return;
-    char b[640];
+    char b[768];
     if(detail==1)snprintf(b,sizeof b,"九轴航向    %s\n\n气压    %s\n\n车内    %s       车外    %s\n\n光照    %s       电源    %s",
         readings[0],readings[2],readings[3],readings[4],readings[5],readings[6]);
     if(detail==2)snprintf(b,sizeof b,"本次里程    %.2f km\n\n已保留轨迹    %u / %u 点\n\n位置上报    %s\n\n村界    %s\n\n地图缓存命中    %u 次",
