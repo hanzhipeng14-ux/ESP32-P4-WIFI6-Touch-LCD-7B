@@ -2,6 +2,16 @@
 $ErrorActionPreference='Stop'
 $project=Join-Path $PSScriptRoot 'firmware\brookesia'
 $sdk='C:\P4-Pro-SDK'
+function Get-ProFileSha256 {
+    param([Parameter(Mandatory=$true)][string]$LiteralPath)
+    $path=(Get-Item -LiteralPath $LiteralPath -ErrorAction Stop).FullName
+    $sha=[System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream=[IO.File]::OpenRead($path)
+        try { return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','') }
+        finally { $stream.Dispose() }
+    } finally { $sha.Dispose() }
+}
 function Get-ProPort {
     $id=Get-Content -Raw -LiteralPath 'C:\P4JK工具\P4-usb.local.json' -Encoding UTF8 | ConvertFrom-Json
     if($id.uart -notmatch '^[a-z0-9]+$' -or $id.native -notmatch '^([0-9a-f]{2}:){5}[0-9a-f]{2}$'){throw 'USB 绑定无效'}
@@ -109,7 +119,7 @@ try {
         $state=git status --porcelain --untracked-files=normal -- .
         if($LASTEXITCODE){throw '无法检查工作区'}
         if($Auto -and $state){throw '固件目录有未提交内容，停止自动更新'}
-        $fingerprint="$head|$((Get-FileHash sdkconfig).Hash)|$key"
+        $fingerprint="$head|$((Get-ProFileSha256 sdkconfig))|$key"
         $reuse=!$state -and (Test-Path $ready) -and (Test-Path build\build.ninja) -and
                (Test-Path build\CMakeCache.txt) -and ([IO.File]::ReadAllText($ready) -ceq $fingerprint)
         [IO.File]::WriteAllText($ready,'')
@@ -125,7 +135,7 @@ try {
         if($LASTEXITCODE -or $currentHead -ne $head){throw '编译期间版本发生变化，已停止'}
         $after=git status --porcelain --untracked-files=normal -- .
         if($LASTEXITCODE -or (!$state -and $after)){throw '编译期间工程发生变化，已停止'}
-        if(!$state -and !$after -and $fingerprint -ceq "$head|$((Get-FileHash sdkconfig).Hash)|$key"){
+        if(!$state -and !$after -and $fingerprint -ceq "$head|$((Get-ProFileSha256 sdkconfig))|$key"){
             [IO.File]::WriteAllText($ready,$fingerprint)
         }
         if($BuildOnly){
@@ -137,10 +147,10 @@ try {
         $manifest=Get-Content build\flasher_args.json -Raw | ConvertFrom-Json
         if($manifest.app.offset -ne '0x200000' -or $manifest.extra_esptool_args.chip -ne 'esp32p4'){throw '固件或芯片不匹配'}
         $record=Join-Path $dir 'flash-success.txt'
-        $signature=@((Get-FileHash 'C:\P4JK工具\P4-usb.local.json').Hash,(Get-FileHash build\flash_args).Hash)
+        $signature=@((Get-ProFileSha256 'C:\P4JK工具\P4-usb.local.json'),(Get-ProFileSha256 build\flash_args))
         foreach($image in $manifest.flash_files.psobject.Properties){
             if($image.Name -ne $manifest.app.offset){
-                $signature+=(Get-FileHash -LiteralPath (Join-Path 'build' $image.Value)).Hash
+                $signature+=(Get-ProFileSha256 -LiteralPath (Join-Path 'build' $image.Value))
             }
         }
         $signature=$signature -join '|'
