@@ -1,6 +1,24 @@
 // Desktop-only preview; no networking or firmware writes.
+#include <sapi.h>
+#pragma comment(lib,"sapi.lib")
+#pragma comment(lib,"ole32.lib")
 namespace cruise {
-enum Screen {Map,Settings,Service,Location,Report,Reminder,Monitor,Hardware};
+enum Screen {Map,Settings,Service,Location,Report,Reminder,Monitor,Hardware,Rest,Attitude,Trip,Guard};
+bool wide=false,tracking=true,trail=true,village=true,day=false,home=false,voice=false,dense=true,gforce=false,armed=false;
+int sensitivity=1,station=-1,baseX=0,baseY=0,baseZoom=100;
+double distanceKm=0;
+int samples=0;
+void drawRest();
+struct Motion {float roll=2.4f,pitch=1.2f,ax=.03f,ay=.06f;} motion;
+ISpVoice *speaker=nullptr;
+void toggleVoice(){
+    if(!speaker){
+        CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+        CoCreateInstance(CLSID_SpVoice,nullptr,CLSCTX_INPROC_SERVER,IID_ISpVoice,(void**)&speaker);
+    }
+    voice=speaker&&!voice;
+    if(speaker)speaker->Speak(voice?L"驾驶提醒已开启":nullptr,SPF_ASYNC|SPF_PURGEBEFORESPEAK,nullptr);
+}
 constexpr int dark=0x091722,card=0x152c40,blue=0x176bde,amber=0xffc16a;
 Screen screen=Map;
 lv_obj_t *progress,*remaining;
@@ -27,6 +45,11 @@ std::wstring path(){
     return std::wstring(dir)+L"\\P4JK-preview.dat";
 }
 bool save(){
+    if(!path().empty()){
+        if(auto f=_wfopen((path()+L".view").c_str(),L"w")){
+            fprintf(f,"%d %d %d %d",int(home),baseX,baseY,baseZoom);fclose(f);
+        }
+    }
     Config c{};
     c.style=style;c.source=source;c.interval=interval;c.stopped=stopped;
     c.names=names;c.cache=cache;c.alerts=alerts;c.report=report;
@@ -41,6 +64,15 @@ bool save(){
     return ok&&MoveFileExW(tmp.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING);
 }
 void load(){
+    if(!path().empty()){
+        if(auto f=_wfopen((path()+L".view").c_str(),L"r")){
+            int active=0;
+            if(fscanf(f,"%d%d%d%d",&active,&baseX,&baseY,&baseZoom)==4&&active){
+                home=true;dx=std::clamp(baseX,-410,410);dy=std::clamp(baseY,-245,245);zoom=std::clamp(baseZoom,70,180);
+            }
+            fclose(f);
+        }
+    }
     auto f=_wfopen(path().c_str(),L"rb");if(!f)return;
     BYTE bytes[4096];DWORD n=(DWORD)fread(bytes,1,sizeof bytes,f);fclose(f);
     DATA_BLOB in{n,bytes},out{};
@@ -62,7 +94,15 @@ void advance(int seconds){
         if(rest>=1200)elapsed=0;
     }else{
         rest=0;
-        if(state==Moving&&sensors[1].value>0)elapsed+=seconds;
+        if(state==Moving&&sensors[1].value>0){
+            int old=elapsed;
+            elapsed+=seconds;
+            distanceKm+=seconds*sensors[1].value/3600.;
+            if(tracking)++samples;
+            if(voice&&alerts&&speaker&&((old/3600!=elapsed/3600&&old<14400)||
+                (dense&&elapsed>=10800&&elapsed<14400&&old/600!=elapsed/600)||(old<13800&&elapsed>=13800)))
+                speaker->Speak(elapsed>=14400?L"请安全停车休息":L"请注意驾驶时间，安排休息",SPF_ASYNC|SPF_PURGEBEFORESPEAK,nullptr);
+        }
     }
 }
 const char* warning(){
@@ -71,7 +111,7 @@ const char* warning(){
     if(!alerts)return "提醒关闭";
     if(elapsed>=14400)return "请安全停车休息";
     if(elapsed>=13800)return "尽快安排休息";
-    if(elapsed>=10800)return "建议休息 · 每10分钟";
+    if(elapsed>=10800)return dense?"每10分钟提醒":"建议休息";
     if(elapsed>=7200)return "已驾驶两小时";
     if(elapsed>=3600)return "已驾驶一小时";
     return state==Traffic?"等灯 · 保留进度":"连续驾驶";
@@ -89,7 +129,8 @@ void metrics(){
     MEMORYSTATUSEX m{sizeof m};if(GlobalMemoryStatusEx(&m))ram=m.dwMemoryLoad;
 }
 void update(){
-    if(screen==Map){
+    if(screen==Rest)drawRest();
+    if(screen==Map||screen==Rest||screen==Guard||screen==Trip||screen==Attitude){
         SYSTEMTIME now;GetLocalTime(&now);
         char a[16]="--",b[16]="--";
         if(cpu>=0)snprintf(a,sizeof a,"%d%%",cpu);
@@ -244,7 +285,7 @@ void reminder(){
     btn(820,143,150,alerts?"提醒已开":"提醒已关",[]{alerts=!alerts;save();go(Reminder);});
     for(int i=0;i<4;i++){
         auto l=button(root,26+245*i,235,231,states[i],[](lv_event_t*e){
-            state=State(intptr_t(lv_event_get_user_data(e)));if(state!=Parked)rest=0;go(Reminder);
+            state=State(intptr_t(lv_event_get_user_data(e)));if(state!=Parked){rest=0;armed=false;}go(Reminder);
         },(void*)intptr_t(i));
         lv_obj_set_style_bg_color(lv_obj_get_parent(l),color(state==i?blue:card),0);
     }
@@ -252,7 +293,8 @@ void reminder(){
     btn(224,302,182,"+ 10 分钟",[]{advance(600);update();});
     btn(422,302,182,"+ 1 分钟",[]{advance(60);update();});
     btn(620,302,182,"+ 1 秒",[]{advance(1);update();});
-    btn(818,302,178,"重置",[]{elapsed=rest=0;state=Moving;go(Reminder);});
+    btn(818,302,178,"重置",[]{elapsed=rest=0;state=Moving;armed=false;go(Reminder);});
+    btn(280,510,220,"查看休息仪表",[]{go(Rest);});
     label(root,32,388,"1、2 小时提醒，3 小时起每 10 分钟提醒，3 小时 50 分加强，4 小时提示停车。",muted);
     label(root,32,438,"等灯不算休息，连续停车满 20 分钟重置。定位中断暂停计时。",muted);
     btn(32,510,225,"回到巡航",[]{go(Map);},blue);
@@ -266,9 +308,9 @@ void paint(){
     g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
     auto col=[](int rgb){return Color(255,rgb>>16,(rgb>>8)&255,rgb&255);};
     int land[]={0x172938,0x1a332e,0x223a40};
-    g.Clear(col(land[style]));
-    g.TranslateTransform(501.f+dx,292.f+dy);g.ScaleTransform(zoom/100.f,zoom/100.f);
-    SolidBrush block(col(style==1?0x304938:0x21394b)),park(col(0x10483e));
+    g.Clear(col(day?0xd6dfeb:land[style]));
+    g.TranslateTransform((wide?501.f:350.f)+dx,292.f+dy);g.ScaleTransform(zoom/100.f,zoom/100.f);
+    SolidBrush block(col(day?0xf6f4ed:style==1?0x304938:0x21394b)),park(col(day?0x9fdbb3:0x10483e));
     for(int x=-14;x<14;x++)for(int y=-12;y<12;y++){
         int xx=x*106+12, yy=y*74+8;
         g.FillRectangle((x+y)%9?&block:&park,xx,yy,90,58);
@@ -293,11 +335,11 @@ void paint(){
     road(0,-920,0,920,51,0x5e7485);
     road(0,-920,0,920,43,0x304459);
     for(int y=-900;y<900;y+=24)road(-10,y,-10,y+11,2,0x7792a7);
-    road(9,0,9,920,13,0x114788);road(9,0,9,920,7,0x31bffa);
+    if(trail){road(9,0,9,920,13,0x114788);road(9,0,9,920,7,0x31bffa);}
     if(names){
         FontFamily ff(L"Microsoft YaHei");
         Gdiplus::Font font(&ff,19,FontStyleRegular,UnitPixel);
-        SolidBrush txt(col(0xe3edf6));
+        SolidBrush txt(col(day?0x112e44:0xe3edf6));
         auto name=[&](const wchar_t*t,float x,float y){g.DrawString(t,-1,&font,PointF(x,y),&txt);};
         name(L"锦山街",92,-162);name(L"西环路",38,79);name(L"滨河公园",-288,45);
         name(L"文昌街",-234,-162);name(L"东苑路",338,79);
@@ -368,6 +410,284 @@ void speedDigits(const char *num){
     lv_image_set_src(display,&face);
     lv_obj_center(display);
 }
+namespace instruments {
+using namespace Gdiplus;
+constexpr int sky=0x13bfff,base=0x0b1929,bg=0x192e44;
+Color c(int rgb){return Color(255,rgb>>16,(rgb>>8)&255,rgb&255);}
+struct Canvas {
+    Bitmap image{1024,556,4096,PixelFormat32bppRGB,(BYTE*)pixels};
+    Graphics g{&image};
+    FontFamily font{L"Microsoft YaHei"};
+    Canvas(){
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+        g.Clear(c(base));
+    }
+    void text(int x,int y,const wchar_t*t,int size=20,int rgb=ink,bool center=false){
+        Gdiplus::Font f(&font,(REAL)size,FontStyleBold,UnitPixel);
+        SolidBrush b(c(rgb));StringFormat fmt;
+        fmt.SetAlignment(center?StringAlignmentCenter:StringAlignmentNear);
+        fmt.SetLineAlignment(StringAlignmentCenter);
+        g.DrawString(t,-1,&f,PointF((REAL)x,(REAL)y),&fmt,&b);
+    }
+    void line(float x,float y,float a,float b,int rgb,float width=2){
+        Pen p(c(rgb),width);p.SetLineCap(LineCapRound,LineCapRound,DashCapRound);g.DrawLine(&p,x,y,a,b);
+    }
+    void disk(int x,int y,int r,int rgb){
+        SolidBrush b(c(rgb));g.FillEllipse(&b,x-r,y-r,2*r,2*r);
+    }
+    void tick(int x,int y,double angle,int r,int len,int rgb,float thick){
+        double a=angle*0.01745329252;
+        line(x+sin(a)*r,y-cos(a)*r,x+sin(a)*(r-len),y-cos(a)*(r-len),rgb,thick);
+    }
+    void car(int x,int y,bool side,float angle,float scale){
+        auto save=g.Save();g.TranslateTransform((REAL)x,(REAL)y);g.RotateTransform(angle);g.ScaleTransform(scale,scale);
+        LinearGradientBrush body(Point(0,-36),Point(0,38),c(0xffffff),c(0x6988a3));
+        LinearGradientBrush glass(Point(0,-32),Point(0,-3),c(0x729ab7),c(0x061522));
+        SolidBrush lamp(c(0xd8fdff)),red(c(0xff4455));
+        if(side){
+            Point p[]={{-115,22},{-115,-9},{-100,-29},{-27,-32},{-8,-28},{27,-6},{87,3},{102,8},{110,19},{107,32},{-111,32}};
+            g.FillPolygon(&body,p,11);
+            Point w[]={{-96,-24},{-32,-26},{-15,-22},{14,-6},{-100,-6}};
+            g.FillPolygon(&glass,w,5);line(-53,-24,-53,-6,base,4);line(-8,-18,-2,-6,base,4);
+            line(-110,27,105,27,base,5);line(-110,12,101,12,0x52677c,1);line(14,-4,14,22,0x52677c,1);
+            g.FillRectangle(&red,-114,-3,17,9);line(82,8,100,12,0xe0ffff,5);
+            for(int a:{-72,66}){
+                disk(a,29,21,0x061522);disk(a,29,15,0x456581);
+                for(int j=0;j<6;j++)tick(a,29,j*60,12,11,0xcbe1f1,2);
+                disk(a,29,3,ink);
+            }
+        }else{
+            for(int a:{-65,65})disk(a,34,15,0x041421);
+            Point p[]={{-64,-17},{-47,-51},{0,-55},{47,-51},{64,-17},{79,-6},{79,32},{68,41},{-68,41},{-79,32},{-79,-6}};
+            g.FillPolygon(&body,p,11);
+            Point w[]={{-55,-17},{-44,-46},{44,-46},{55,-17}};
+            g.FillPolygon(&glass,w,4);
+            for(int sign:{-1,1}){
+                line(60*sign,-16,85*sign,-23,0xbad4e7,7);line(69*sign,2,40*sign,9,0xf2ffff,7);
+            }
+            line(-27,15,27,15,base,20);disk(0,15,6,0x91c2dc);line(-72,32,72,32,0x2d475d,6);
+        }
+        g.Restore(save);
+    }
+};
+void background(){
+    tile.header.magic=LV_IMAGE_HEADER_MAGIC;tile.header.cf=LV_COLOR_FORMAT_XRGB8888;
+    tile.header.w=1024;tile.header.h=556;tile.header.stride=4096;
+    tile.data_size=sizeof pixels;tile.data=(uint8_t*)pixels;
+    tree=lv_image_create(root);lv_image_set_src(tree,&tile);lv_obj_set_pos(tree,0,44);
+    status=label(root,18,9,"");
+}
+void top(Canvas &d,const wchar_t* title,const wchar_t* subtitle){
+    d.text(20,36,title,28);d.text(185,37,subtitle,17,muted);
+    btn(846,57,156,"返回地图",[]{go(Map);},blue);
+}
+void attitude(){
+    background();Canvas d;
+    top(d,L"车辆姿态",L"BNO055  /  姿态演示");
+    btn(596,57,230,gforce?"查看车身姿态":"查看 G 值与航向",[]{gforce=!gforce;go(Attitude);});
+    if(!sensors[0].online){d.text(512,270,L"九轴已断开",27,amber,true);return;}
+    const auto &m=motion;
+    wchar_t s[60];
+    for(int j=0;j<2;j++){
+        int x=180+338*j,y=254;
+        float a=j?-m.pitch:m.roll;
+        d.disk(x,y,148,bg);
+        for(int i=-18;i<=18;i++)d.tick(x,y,i*5,139,i%3?7:15,muted,i%3?1:3);
+        d.text(x,y-92,gforce?(j?L"纵向加速度":L"横向加速度"):(j?L"俯仰":L"侧倾"),20,muted,true);
+        if(gforce){
+            for(int i=-2;i<=2;i++)d.line(x+i*42,y-30,x+i*42,y+35,0x4f6683);
+            d.line(x-112,y,x+112,y,muted);d.disk(x+int(110*std::clamp(j?m.ay:m.ax,-1.f,1.f)),y,11,sky);
+            swprintf_s(s,L"%+.2f g",j?m.ay:m.ax);
+        }else{
+            d.tick(x,y,a,139,17,sky,5);
+            for(int i=-140;i<140;i+=13)d.line(x+i,y+42,x+i+6,y+42,muted,1);
+            float delta=126.f*tanf(a*0.0174533f);
+            d.line(x-126,y+42-delta,x+126,y+42+delta,sky,3);
+            d.car(x,y,j,a,.84f);swprintf_s(s,L"%+.1f°",j?m.pitch:m.roll);
+        }
+        d.text(x,y+94,s,33,ink,true);
+    }
+    int h=sensors[0].value;
+    d.disk(860,238,138,bg);d.disk(860,238,111,base);
+    for(int i=0;i<36;i++)d.tick(860,238,i*10,105,i%3?6:11,muted,2);
+    d.text(860,160,L"北",18,sky,true);d.text(860,319,L"南",18,muted,true);
+    d.text(780,238,L"西",18,muted,true);d.text(940,238,L"东",18,muted,true);
+    auto saved=d.g.Save();d.g.TranslateTransform(860,238);d.g.RotateTransform((REAL)h);
+    Point p[]={{0,-64},{20,26},{0,14},{-20,26}};SolidBrush b(c(sky));d.g.FillPolygon(&b,p,4);d.g.Restore(saved);
+    swprintf_s(s,L"%03d°",h);d.text(860,417,s,36,ink,true);d.text(860,469,L"九轴模拟",19,muted,true);
+    d.text(42,455,L"横向加速度",18,muted);d.text(266,455,L"纵向加速度",18,muted);d.text(491,455,L"坡度估算",18,muted);
+    swprintf_s(s,L"%+.2f g",m.ax);d.text(42,493,s,26);
+    swprintf_s(s,L"%+.2f g",m.ay);d.text(266,493,s,26);
+    swprintf_s(s,L"%+.1f %%",100*tan(m.pitch*0.0174533));d.text(491,493,s,26);
+}
+void guard(){
+    background();Canvas d;top(d,L"停车守护",L"停车状态模拟");
+    btn(594,57,232,armed?"解除布防":"模拟驻车布防",[]{
+        if(armed)armed=false;
+        else if(sensors[0].online&&gps()){state=Parked;armed=true;}
+        go(Guard);
+    },armed?blue:card);
+    d.disk(259,270,197,bg);
+    for(int r:{82,117,150}){
+        Pen p(c(armed?sky:0x49637b),2);d.g.DrawEllipse(&p,259-r,270-r,r*2,r*2);
+    }
+    d.car(260,260,true,0,1.38f);
+    d.text(260,402,armed?L"已布防":L"未布防",25,armed?mint:muted,true);
+    d.text(540,105,L"上次停车位置",19,muted);
+    d.text(540,149,L"锦山村 / 西环路",26);d.text(540,191,L"示例记录   14:16 停车 / 14:52 离开",17,muted);
+    d.line(540,222,990,222,card);d.text(540,253,L"震动灵敏度",21);
+    const char *level[]={"低","中","高"};
+    for(int i=0;i<3;i++){
+        auto l=button(root,540+i*155,325,144,level[i],[](lv_event_t*e){sensitivity=int(intptr_t(lv_event_get_user_data(e)));go(Guard);},(void*)intptr_t(i));
+        lv_obj_set_style_bg_color(lv_obj_get_parent(l),color(i==sensitivity?blue:card),0);
+    }
+    d.text(540,373,L"历史事件 / 模拟",21);
+    d.text(540,419,L"14:25    车身震动                0.18 g",19,amber);
+    d.text(540,458,L"14:39    姿态变化                侧倾 +2.1°",19,sky);
+    d.text(540,508,!gps()||!sensors[0].online?L"需定位和九轴在线":L"仅模拟，未启用实车监控",17,muted);
+}
+void trip(){
+    background();Canvas d;top(d,L"行程报告",L"模拟器 / 本次运行");
+    wchar_t s[90];
+    d.text(60,140,L"累计模拟里程",21,muted);swprintf_s(s,L"%.2f km",distanceKm);d.text(60,206,s,48,sky);
+    d.text(550,140,L"当前驾驶周期",21,muted);swprintf_s(s,L"%02d:%02d:%02d",elapsed/3600,elapsed/60%60,elapsed%60);d.text(550,206,s,48);
+    d.line(58,267,950,267,card);
+    swprintf_s(s,L"记录点   %d      本次休息   %02d:%02d      实际上报   0 条",samples,rest/60,rest%60);
+    d.text(60,330,s,22);
+    btn(56,459,218,"驾驶休息",[]{go(Rest);},blue);btn(300,459,218,"停车守护",[]{go(Guard);});
+    btn(543,459,218,"位置上报配置",[]{go(Report);});
+}
+void restPage(){
+    background();
+    btn(580,57,246,voice?"语音提醒 开":"语音提醒 关",[]{toggleVoice();go(Rest);},voice?blue:card);
+    btn(490,464,240,dense?"加密提醒 开":"加密提醒 关",[]{dense=!dense;go(Rest);},dense?blue:card);
+    btn(743,464,252,state==Parked?"模拟继续行驶":"模拟停车休息",[]{
+        if(state==Parked){state=Moving;rest=0;armed=false;}else if(gps())state=Parked;
+        go(Rest);
+    });
+    btn(846,57,156,"返回地图",[]{go(Map);},blue);
+    btn(490,532,240,"时间演练",[]{go(Reminder);});
+    btn(743,532,252,"停车守护",[]{go(Guard);});
+}
+}
+void drawRest(){
+    using namespace instruments;
+    Canvas d;d.text(20,36,L"驾驶休息",28);d.text(182,37,L"本周期 / 4 小时 · 休息 20 分钟",17,muted);
+    bool parking=state==Parked;
+    int t=parking?rest:elapsed,limit=parking?1200:14400,left=std::max(0,limit-t);
+    int tint=!gps()?muted:parking?mint:t>=13800?0xff816b:t>=10800?amber:mint;
+    for(int i=0;i<80;i++)d.tick(250,280,-135+270.*i/79,170,18,i*limit<t*80?tint:0x253b53,6);
+    d.text(250,202,!gps()?L"定位暂停":parking?(left?L"停车休息":L"休息完成"):state==Traffic?L"临时停车":L"连续驾驶",24,tint,true);
+    wchar_t buf[80];swprintf_s(buf,L"%02d:%02d",parking?t/60:t/3600,parking?t%60:t/60%60);
+    d.text(250,270,buf,66,ink,true);d.text(250,337,parking?L"分钟 : 秒":L"小时 : 分钟",18,muted,true);
+    swprintf_s(buf,parking?L"还需休息 %02d:%02d":L"距 4 小时 %02d:%02d",parking?left/60:left/3600,parking?left%60:left/60%60);
+    d.text(250,429,buf,22,tint,true);
+    d.text(493,110,alerts?L"提醒节点":L"提醒已关闭",22);
+    const int times[]={60,120,180,230,240};
+    const wchar_t *titles[]={L"首次行驶提示",L"建议安排休息",dense?L"开始每 10 分钟提醒":L"三小时提醒",L"剩余 10 分钟",L"请安全停车休息"};
+    for(int j=0;j<5;j++){
+        int y=159+j*51,col=elapsed>=times[j]*60?mint:muted;
+        d.disk(506,y,6,col);swprintf_s(buf,L"%02d:%02d",times[j]/60,times[j]%60);
+        d.text(530,y,buf,20,col);d.text(640,y,titles[j],20);
+    }
+    lv_obj_invalidate(tree);
+}
+void menu(){
+    auto shade=panel(root,0,44,1024,556,0x010914);
+    lv_obj_set_style_bg_opa(shade,105,0);
+    lv_obj_add_flag(shade,LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(shade,[](lv_event_t*){go(Map);},LV_EVENT_CLICKED,nullptr);
+    auto sheet=panel(root,469,58,543,531,0x0c1929);
+    lv_obj_add_flag(sheet,LV_OBJ_FLAG_CLICKABLE);
+    label(sheet,32,29,"地图设置");
+    btn(931,76,58,"X",[]{go(Map);},0x0c1929);
+    const char*t[]={"手机 GPS","轨迹记录","显示轨迹","村界查询","位置上报","日间模式","设为默认位置"};
+    bool *flags[]={&phone,&tracking,&trail,&village,&report,&day,&home};
+    for(int i=0;i<7;i++){
+        int y=86+60*i;
+        panel(sheet,28,y,487,1,0x243b52);
+        label(sheet,34,y+17,t[i]);
+        auto sw=lv_switch_create(sheet);lv_obj_set_size(sw,60,32);lv_obj_set_pos(sw,445,y+14);
+        lv_obj_set_style_bg_color(sw,color(muted),0);
+        lv_obj_set_style_bg_color(sw,color(blue),LV_PART_INDICATOR|LV_STATE_CHECKED);
+        lv_obj_set_style_pad_all(sw,-4,LV_PART_KNOB);
+        if(*flags[i])lv_obj_add_state(sw,LV_STATE_CHECKED);
+        lv_obj_add_event_cb(sw,[](lv_event_t*e){
+            auto f=(bool*)lv_event_get_user_data(e);
+            bool on=lv_obj_has_state(lv_event_get_target_obj(e),LV_STATE_CHECKED);
+            if(f==&report&&on&&(!*url||!*ident||!*auth)){go(Report);return;}
+            *f=on;
+            if(f==&home){baseX=on?dx:0;baseY=on?dy:0;baseZoom=on?zoom:100;}
+            if(f==&report||f==&home)save();
+            paint();
+        },LV_EVENT_VALUE_CHANGED,flags[i]);
+    }
+}
+void toolbar(){
+    int x=wide?943:674;
+    auto tool=[&](int y,Action a,int bg=dark){
+        auto b=btn(x,y,60,"",a,bg);lv_obj_set_height(b,60);lv_obj_set_style_radius(b,16,0);return b;
+    };
+    auto stroke=[](lv_obj_t*b,int x,int y,int w,int h){
+        auto o=panel(b,x,y,w,h,ink);lv_obj_remove_flag(o,LV_OBJ_FLAG_CLICKABLE);
+    };
+    auto b=tool(72,menu);
+    for(int y:{18,28,38})stroke(b,16,y,28,3);
+    b=tool(218,[]{zoom=std::min(180,zoom+20);go(Map);});
+    stroke(b,16,28,28,3);stroke(b,28,16,3,28);
+    b=tool(288,[]{zoom=std::max(70,zoom-20);go(Map);});
+    stroke(b,16,28,28,3);
+    b=tool(366,[]{dx=dy=0;paint();},blue);
+    auto ring=panel(b,17,17,26,26,blue);
+    lv_obj_set_style_border_color(ring,color(ink),0);lv_obj_set_style_border_width(ring,3,0);
+    lv_obj_remove_flag(ring,LV_OBJ_FLAG_CLICKABLE);
+    for(int v:{11,40}){stroke(b,28,v,3,9);stroke(b,v,28,9,3);}
+    stroke(b,27,27,6,6);
+    lv_label_set_text_fmt(label(root,x+10,450,""),"Z%d",16+(zoom-100)/20);
+    b=tool(512,[]{wide=!wide;go(Map);});
+    for(int v:{16,42}){
+        int p=wide?58-v:v;
+        stroke(b,p,v==16?16:30,3,14);stroke(b,v==16?16:30,p,14,3);
+    }
+    btn(wide?769:500,64,152,"系统设置",[]{go(Settings);});
+    btn(wide?782:526,524,125,styles[style],[]{style=(style+1)%3;save();go(Map);});
+}
+void sidebar(const char*dir,int h){
+    auto p=panel(root,754,44,270,556,0x0c1929);
+    lv_obj_set_style_radius(p,0,0);
+    label(p,18,14,"车头方向",muted);label(p,161,14,"九轴模拟",muted);
+    auto name=label(p,0,0,sensors[0].online?dir:"--");
+    lv_obj_set_style_transform_scale(name,390,0);lv_obj_set_pos(name,35,62);
+    char deg[24]="--";if(sensors[0].online)snprintf(deg,sizeof deg,"%03d°",h);
+    auto bearing=label(p,135,58,deg,0x13bfff,&lv_font_montserrat_32);
+    lv_obj_set_style_transform_scale(bearing,288,0);
+    label(p,90,116,"车头向上",muted);
+    panel(p,17,155,236,1,0x243b52);
+    label(p,18,168,"前方充电站");label(p,195,168,"模拟",muted);
+    for(int i=0;i<2;i++){
+        auto box=panel(p,14,206+95*i,242,85,station==i?0x185489:card);
+        lv_obj_add_flag(box,LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(box,[](lv_event_t*e){
+            int n=int(intptr_t(lv_event_get_user_data(e)));station=n==station?-1:n;go(Map);
+        },LV_EVENT_CLICKED,(void*)intptr_t(i));
+        label(box,11,10,i?"860 m":"420 m");
+        label(box,98,10,i?"左侧 河西超充":"右侧 锦山快充",muted);
+        label(box,11,48,i?"空闲 3/8":"空闲 5/12",mint);
+        label(box,134,48,i?"0.96元/度":"1.08元/度");
+    }
+    panel(p,17,401,236,1,0x243b52);
+    char km[40];snprintf(km,sizeof km,"%.1f km",distanceKm);
+    label(p,18,419,km);label(p,130,419,gps()?"海拔 128 m":"海拔 --",muted);
+    lv_obj_set_height(btn(772,520,109,"姿态",[]{go(Attitude);},blue),58);
+    lv_obj_set_height(btn(895,520,109,"报告",[]{go(Trip);}),58);
+    if(station>=0){
+        auto tip=panel(root,199,215,370,101,dark);
+        label(tip,16,12,station?"河西超充 / 左侧 860 m":"锦山快充 / 右侧 420 m");
+        label(tip,16,55,station?"空闲 3/8    0.96元/度":"空闲 5/12    1.08元/度",mint);
+        btn(502,240,53,"X",[]{station=-1;go(Map);});
+    }
+}
 void map(){
     tree=lv_image_create(root);
     tile.header.magic=LV_IMAGE_HEADER_MAGIC;tile.header.cf=LV_COLOR_FORMAT_XRGB8888;
@@ -385,20 +705,21 @@ void map(){
     char num[40]="--";
     if(gps())snprintf(num,sizeof num,"%d",state==Moving?sensors[1].value:0);
     speedDigits(num);
-    auto heading=mapBadge(LV_ALIGN_TOP_RIGHT,-18,64);
+    if(wide){
+    auto heading=mapBadge(LV_ALIGN_TOP_RIGHT,-100,129);
     const char* dirs[]={"北","东北","东","东南","南","西南","西","西北"};
     int h=sensors[0].value;
     snprintf(num,sizeof num,"%s   %03d°",dirs[((h+22)/45)%8],h);
     label(heading,0,0,sensors[0].online?num:"航向 --",mint);
-    btn(910,156,96,"+",[]{zoom=std::min(180,zoom+20);paint();});
-    btn(910,213,96,"-",[]{zoom=std::max(70,zoom-20);paint();});
-    btn(910,270,96,"回中",[]{dx=dy=0;paint();});
-    btn(910,327,96,styles[style],[]{style=(style+1)%3;save();go(Map);});
-    btn(910,384,96,"演练",[]{go(Reminder);});
+    }else{
+        const char *dirs[]={"北","东北","东","东南","南","西南","西","西北"};
+        int h=sensors[0].value;sidebar(dirs[((h+22)/45)%8],h);
+    }
+    toolbar();
     auto box=mapBadge(LV_ALIGN_BOTTOM_LEFT,18,-76);
     lv_obj_set_style_pad_bottom(box,30,0);
     lv_obj_add_flag(box,LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(box,[](lv_event_t*){go(Reminder);},LV_EVENT_CLICKED,nullptr);
+    lv_obj_add_event_cb(box,[](lv_event_t*){go(Rest);},LV_EVENT_CLICKED,nullptr);
     drive=label(box,0,0,"");clockLabel=label(box,0,0,"",ink,&lv_font_montserrat_32);
     remaining=label(box,0,0,"",muted);
     progress=lv_bar_create(box);
@@ -409,19 +730,21 @@ void map(){
     lv_obj_set_style_bg_opa(progress,255,0);
     lv_obj_set_style_bg_color(progress,color(0x375269),0);
     auto address=mapBadge(LV_ALIGN_BOTTOM_LEFT,18,-18);
-    auto road=label(address,0,0,"西环路 / 锦山街附近",ink);
-    lv_obj_set_style_max_width(road,350,0);
+    auto road=label(address,0,0,village?"锦山村 / 西环路":"西环路",ink);
+    lv_obj_set_style_max_width(road,260,0);
     lv_obj_set_height(road,p4_font()->line_height);
     lv_label_set_long_mode(road,LV_LABEL_LONG_MODE_DOTS);
     label(address,0,0,"离线示意 / 模拟位置",amber);
-    btn(643,524,164,"传感器",[]{go(Hardware);});
-    btn(822,524,184,"设置",[]{go(Settings);},blue);
 }
 void show(Screen s){
     screen=s;
     lv_obj_clean(root);
     switch(s){
     case Map:map();break;
+    case Rest:instruments::restPage();break;
+    case Attitude:instruments::attitude();break;
+    case Trip:instruments::trip();break;
+    case Guard:instruments::guard();break;
     case Settings:settings();break;
     case Service:service();break;
     case Location:
