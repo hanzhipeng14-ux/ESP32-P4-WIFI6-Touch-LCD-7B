@@ -4,14 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "esp_brookesia_systems_internal.h"
-extern "C" const lv_font_t *p4_font();
-extern "C" const char *p4_title(const char *);
 #if !ESP_BROOKESIA_PHONE_RECENTS_SCREEN_ENABLE_DEBUG_LOG
 #   define ESP_BROOKESIA_UTILS_DISABLE_DEBUG_LOG
 #endif
 #include "phone/private/esp_brookesia_phone_utils.hpp"
 #include "esp_brookesia_recents_screen_snapshot.hpp"
 
+extern "C" const lv_font_t *p4_font();
+extern "C" const char *p4_title(const char *);
 using namespace std;
 using namespace esp_brookesia::gui;
 

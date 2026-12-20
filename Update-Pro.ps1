@@ -1,4 +1,4 @@
-﻿param([switch]$CheckOnly)
+﻿param([switch]$CheckOnly,[switch]$WarmOnly,[switch]$FullFlash)
 $ErrorActionPreference='Stop'
 $project=Join-Path $PSScriptRoot 'firmware\brookesia'
 $sdk='C:\P4-Pro-SDK'
@@ -37,8 +37,10 @@ try {
     if(!$held){throw '更新窗口已经打开'}
     Write-Host '[1/4] 检查设备和工程' -ForegroundColor Cyan
     Assert-ProIdle
-    $port=Get-ProPort
-    Write-Host "已识别 P4  $port"
+    if(!$WarmOnly){
+        $port=Get-ProPort
+        Write-Host "已识别 P4  $port"
+    }
     Set-Location -LiteralPath $project
     if(!(Select-String -Path sdkconfig -Pattern '^CONFIG_ESP_BOARD_NAME="esp32_p4_wifi6_touch_lcd_7b"$' -Quiet) -or
        !(Select-String -Path components\gen_bmgr_codes\gen_board_metadata.yaml -Pattern '^board: esp32_p4_wifi6_touch_lcd_7b\s*$' -Quiet)){throw '开发板配置与 7B 不匹配'}
@@ -48,8 +50,38 @@ try {
     $env:PIP_INDEX_URL='https://pypi.tuna.tsinghua.edu.cn/simple'
     $env:PATH="$env:LOCALAPPDATA\Programs\Python\Python312;$env:PATH"
     $env:PYTHONUTF8='1'
-    $vars=& $env:ComSpec /d /c 'call C:\P4-Pro-SDK\export.bat >nul && set'
-    if($LASTEXITCODE){throw '加载 SDK 失败'}
+    $started=[Diagnostics.Stopwatch]::StartNew()
+    $dir=Join-Path $env:LOCALAPPDATA 'P4JK-Pro'
+    [void][IO.Directory]::CreateDirectory($dir)
+    $cache=Join-Path $dir 'sdk-v1.json'
+    $tools=Join-Path $HOME '.espressif'
+    $venv=Join-Path $tools 'python_env\idf5.5_py3.12_env'
+    $stamp=@($env:PATH,$sdk,$env:IDF_TOOLS_PATH,$env:IDF_PATH)
+    foreach($path in @("$sdk\export.bat","$sdk\tools\tools.json","$sdk\tools\activate.py","$sdk\tools\idf.py","$sdk\tools\export_utils","$sdk\tools\requirements","$venv\Scripts\python.exe","$venv\Lib\site-packages","$tools\idf-env.json","$tools\tools")){
+        $stamp+="$path=$([IO.File]::GetLastWriteTimeUtc($path).Ticks)"
+    }
+    $stamp+=Get-ChildItem "$tools\tools\*\*" -Directory | ForEach-Object {$_.FullName}
+    $key=$stamp -join '|'
+    $vars=$null
+    if(!$WarmOnly -and (Test-Path $cache)){
+        try {
+            $saved=Get-Content -LiteralPath $cache -Raw -Encoding UTF8 | ConvertFrom-Json
+            $prevPath=($saved.key -split '\|',2)[0]
+            $savedPath=($saved.vars | Where-Object {$_ -like 'PATH=*'})
+            if($prevPath -and $savedPath -and $savedPath.EndsWith($prevPath) -and
+               $saved.key.Substring($prevPath.Length) -ceq $key.Substring($env:PATH.Length) -and (Get-Item $cache).LastWriteTime -gt (Get-Date).AddDays(-7)){
+                $vars=@($saved.vars | Where-Object {$_ -notlike 'PATH=*'})
+                $vars+=($savedPath.Substring(0,$savedPath.Length-$prevPath.Length)+$env:PATH)
+            }
+        } catch {$vars=$null}
+    }
+    if(!$vars){
+        Write-Host '首次准备或环境有变化，正在刷新本机工具缓存'
+        $vars=& $env:ComSpec /d /c 'call C:\P4-Pro-SDK\export.bat >nul && set'
+        if($LASTEXITCODE){throw '加载 SDK 失败'}
+        $vars=@($vars | Where-Object {$_ -match '^(PATH|IDF_PATH|IDF_TOOLS_PATH|IDF_PYTHON_ENV_PATH|IDF_VERSION|ESP_IDF_VERSION|ESP_ROM_ELF_DIR|OPENOCD_SCRIPTS|VIRTUAL_ENV|IDF_PYTHON_CHECK_CONSTRAINTS)='})
+        $fresh=$true
+    } else {Write-Host '已复用 ESP-IDF 工具环境'}
     foreach($line in $vars){
         if($line -match '^(PATH|IDF_[A-Z_0-9]+|ESP_[A-Z_0-9]+|OPENOCD_SCRIPTS|VIRTUAL_ENV)=(.+)$'){
             [Environment]::SetEnvironmentVariable($Matches[1],$Matches[2],'Process')
@@ -58,18 +90,43 @@ try {
     $py=Join-Path $env:IDF_PYTHON_ENV_PATH 'Scripts\python.exe'
     $idf=Join-Path $sdk 'tools\idf.py'
     if($env:IDF_PATH -ne $sdk -or !(Test-Path $py)){throw 'SDK 路径异常'}
-    & $py $idf --version
-    if($LASTEXITCODE){throw 'ESP-IDF 环境检查失败'}
-    if($CheckOnly){Write-Host '检查通过，未编译、未刷机'} else {
+    Write-Host ('工具环境就绪 {0:N1} 秒' -f $started.Elapsed.TotalSeconds)
+    if($fresh -or $CheckOnly){
+        & $py $idf --version
+        if($LASTEXITCODE){throw 'ESP-IDF 环境检查失败'}
+    }
+    if($fresh){
+        @{key=$key;vars=$vars} | ConvertTo-Json | Set-Content -LiteralPath $cache -Encoding UTF8
+    }
+    Write-Host ('环境准备耗时 {0:N1} 秒' -f $started.Elapsed.TotalSeconds)
+    if($CheckOnly -or $WarmOnly){Write-Host '检查通过，未编译、未刷机'} else {
         Write-Host '[3/4] 增量编译，请查看 [已完成/总数]' -ForegroundColor Cyan
         & $py $idf build
         if($LASTEXITCODE){throw '编译失败，未刷机'}
         if(!(Select-String -Path build\flash_args -Pattern '^0x1400000\s+.*cn22\.asset\s*$' -Quiet)){throw '刷机清单缺少字库，请检查分区配置'}
         Assert-ProIdle
         if((Get-ProPort) -ne $port){throw '设备或串口发生变化，请重新运行'}
-        Write-Host "[4/4] 正在写入固件和字库  $port" -ForegroundColor Cyan
-        & $py $idf -p $port flash
+        $manifest=Get-Content build\flasher_args.json -Raw | ConvertFrom-Json
+        if($manifest.app.offset -ne '0x200000' -or $manifest.extra_esptool_args.chip -ne 'esp32p4'){throw '固件或芯片不匹配'}
+        $record=Join-Path $dir 'flash-success.txt'
+        $signature=@((Get-FileHash 'C:\P4JK工具\P4-usb.local.json').Hash,(Get-FileHash build\flash_args).Hash)
+        foreach($image in $manifest.flash_files.psobject.Properties){
+            if($image.Name -ne $manifest.app.offset){
+                $signature+=(Get-FileHash -LiteralPath (Join-Path 'build' $image.Value)).Hash
+            }
+        }
+        $signature=$signature -join '|'
+        $mode='flash'
+        if(!$FullFlash -and (Test-Path $record) -and ([IO.File]::ReadAllText($record) -ceq $signature)){
+            $mode='app-flash'
+            Write-Host "[4/4] 配套资源未变，仅更新应用  $port" -ForegroundColor Cyan
+        } else {
+            Write-Host "[4/4] 首次更新或资源变化，完整刷写  $port" -ForegroundColor Cyan
+            [IO.File]::WriteAllText($record,'')
+        }
+        & $py $idf -p $port $mode
         if($LASTEXITCODE){throw '刷机失败，请检查串口是否被占用及上方错误'}
+        if($mode -eq 'flash'){[IO.File]::WriteAllText($record,$signature)}
         Write-Host "更新成功  $port" -ForegroundColor Green
     }
     $rc=0
