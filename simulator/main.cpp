@@ -131,6 +131,96 @@ void build_ui(){
 }
 }
 #include "../firmware/brookesia/components/Remote/Cruise.inc"
+namespace parameterInput {
+static HWND window;
+static WNDPROC original;
+static std::atomic<unsigned> command{};
+static lv_obj_t *attached,*selected;
+static std::atomic<bool> all{};
+static LRESULT CALLBACK handle(HWND h,UINT msg,WPARAM key,LPARAM arg){
+    if(msg==WM_CHAR&&(key==1||key==22)){
+        if(key==1)all=true;
+        command=unsigned(key);
+        return 0;
+    }
+    if(msg==WM_CHAR&&all&&(key==8||key>=32)&&key<128){
+        command=unsigned(key);return 0;
+    }
+    return CallWindowProcW(original,h,msg,key,arg);
+}
+static void selectAll(lv_obj_t *field){
+    if(selected)lv_obj_remove_local_style_prop(selected,LV_STYLE_BG_COLOR,0);
+    selected=field;all=field!=nullptr;
+    if(field){
+        lv_obj_set_style_bg_color(field,lv_color_hex(0x98caff),0);
+        lv_label_set_text(cruise::hint,"已全选，粘贴将替换整项");
+    }
+}
+static void replace(lv_obj_t *a,std::string value,bool clear=false){
+    using namespace cruise;
+    auto first=value.find_first_not_of(" \t\r\n");
+    if(!clear&&first==std::string::npos){lv_label_set_text(hint,"剪贴板中没有文字");return;}
+    if(!clear)value=value.substr(first,value.find_last_not_of(" \t\r\n")-first+1);
+    if(value.size()>lv_textarea_get_max_length(a)||value.find_first_of("\r\n\t")!=std::string::npos){
+        lv_label_set_text(hint,"内容过长或包含换行，原值已保留");return;
+    }
+    selectAll(nullptr);
+    lv_keyboard_set_textarea(keyboard,a);
+    lv_textarea_set_text(a,value.c_str());
+    lv_textarea_set_cursor_pos(a,LV_TEXTAREA_CURSOR_LAST);
+    lv_label_set_text(hint,clear?"已清空，点击保存生效":"已粘贴，点击保存生效");
+}
+static void paste(lv_obj_t *a){
+    if(!OpenClipboard(window)){lv_label_set_text(cruise::hint,"剪贴板忙，请重试");return;}
+    auto h=GetClipboardData(CF_UNICODETEXT);
+    auto p=h?static_cast<const wchar_t*>(GlobalLock(h)):nullptr;
+    char buf[1024]{};
+    int n=p?WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,p,-1,buf,sizeof buf,nullptr,nullptr):0;
+    if(p)GlobalUnlock(h);
+    CloseClipboard();
+    if(p&&!n){lv_label_set_text(cruise::hint,"内容过长或格式错误");return;}
+    replace(a,buf);
+    SecureZeroMemory(buf,sizeof buf);
+}
+static void service(lv_timer_t*){
+    using namespace cruise;
+    auto key=command.exchange(0);
+    if(!keyboard){all=false;return;}
+    if(attached!=keyboard){
+        attached=keyboard;
+        lv_obj_add_event_cb(keyboard,[](lv_event_t*){attached=selected=nullptr;command=0;all=false;},LV_EVENT_DELETE,nullptr);
+        for(int i=0;i<4;i++){
+            auto field=fields[i];
+            lv_obj_set_width(field,568);
+            if(i==0||i==2)lv_textarea_set_password_show_time(field,0);
+            lv_obj_add_event_cb(field,[](lv_event_t*){selectAll(nullptr);},LV_EVENT_CLICKED,nullptr);
+            cruise::button(cruise::panel,782,9+58*i,102,"粘贴",[](lv_event_t *e){
+                paste(fields[(intptr_t)lv_event_get_user_data(e)]);
+            },i);
+            cruise::button(cruise::panel,894,9+58*i,98,"清空",[](lv_event_t *e){
+                replace(fields[(intptr_t)lv_event_get_user_data(e)],"",true);
+            },i);
+        }
+        lv_obj_add_event_cb(keyboard,[](lv_event_t *e){
+            auto kb=lv_event_get_target_obj(e);
+            auto txt=lv_keyboard_get_button_text(kb,lv_keyboard_get_selected_button(kb));
+            if(selected&&txt&&(strlen(txt)==1||!strcmp(txt,LV_SYMBOL_BACKSPACE))){
+                auto a=selected;selectAll(nullptr);
+                lv_textarea_set_text(a,"");
+            }
+        },lv_event_code_t(LV_EVENT_VALUE_CHANGED|LV_EVENT_PREPROCESS),nullptr);
+    }
+    auto a=lv_keyboard_get_textarea(keyboard);
+    if(a&&key==1)selectAll(a);
+    if(a&&key==22)paste(a);
+    if(a&&(key==8||key>=32))replace(a,key==8?"":std::string(1,char(key)),key==8);
+}
+static void install(lv_display_t *d){
+    window=lv_windows_get_display_window_handle(d);
+    original=(WNDPROC)SetWindowLongPtrW(window,GWLP_WNDPROC,(LONG_PTR)handle);
+    lv_timer_create(service,25,nullptr);
+}
+}
 static void preview(){
     cruise::openMap();
     cruise::button(cruise::root,916,528,94,"返回",[](lv_event_t*){
@@ -174,7 +264,22 @@ static int verifyCruise(){
     if(blocked[0]||quota.calls[0]!=2)return 19;
     cfg.key[0]=0;
     auto paint=[](){lv_refr_now(lv_display_get_default());};
-    settings();paint();more();paint();quotaView();paint();edit();paint();dismiss();
+    settings();paint();more();paint();quotaView();paint();edit();parameterInput::service(nullptr);paint();
+    parameterInput::command=1;parameterInput::service(nullptr);
+    if(parameterInput::selected!=fields[0])return 26;
+    parameterInput::replace(fields[0],"  testKey  ");
+    parameterInput::replace(fields[1],"https://example.invalid");
+    parameterInput::replace(fields[2],std::string(120,'t'));
+    parameterInput::replace(fields[3],"device01");
+    parameterInput::replace(fields[3],std::string(49,'X'));
+    auto saveButton=lv_obj_get_child(cruise::panel,10);
+    lv_obj_send_event(saveButton,LV_EVENT_CLICKED,nullptr);
+    if(!get("settings",&c,sizeof c)||strcmp(c.key,"testKey")||strcmp(c.device,"device01")||
+       strcmp(c.url,"https://example.invalid")||strlen(c.token)!=120)return 27;
+    edit();parameterInput::service(nullptr);
+    parameterInput::replace(fields[0],"",true);
+    if(*lv_textarea_get_text(fields[0]))return 28;
+    dismiss();
     for(int i=1;i<=3;i++){details(i);paint();dismiss();}
     visible(side,true);paint();closeMap();
     return 0;
@@ -215,6 +320,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR args,int){
         Sleep(5);
     }
     lv_display_set_dpi(display,160);
+    parameterInput::install(display);
     lv_windows_acquire_pointer_indev(display);
     lv_windows_acquire_keypad_indev(display);
     build_ui();
