@@ -680,6 +680,25 @@ void menu(){
         },LV_EVENT_VALUE_CHANGED,flags[i]);
     }
 }
+constexpr int zoomSteps[]={70,80,100,120,140,160,180};
+int zoomIndex(){
+    int i=0;
+    while(i<6 && zoom*2>=zoomSteps[i]+zoomSteps[i+1])++i;
+    return i;
+}
+lv_obj_t *zoomBadge,*zoomText,*zoomLevel;
+lv_timer_t *zoomHide=nullptr;
+void changeZoom(int delta){
+    int index=std::clamp(zoomIndex()+delta,0,6);
+    zoom=zoomSteps[index];
+    paint();
+    lv_label_set_text_fmt(zoomLevel,"Z%d",14+index);
+    lv_label_set_text_fmt(zoomText,"缩放 %d 级",14+index);
+    lv_obj_remove_flag(zoomBadge,LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(zoomBadge);
+    lv_timer_reset(zoomHide);
+    lv_timer_resume(zoomHide);
+}
 void toolbar(){
     int x=wide?943:674;
     auto tool=[&](int y,Action a,int bg=dark){
@@ -690,9 +709,9 @@ void toolbar(){
     };
     auto b=tool(72,menu);
     for(int y:{18,28,38})stroke(b,16,y,28,3);
-    b=tool(218,[]{zoom=std::min(180,zoom+20);go(Map);});
+    b=tool(218,[]{changeZoom(1);});
     stroke(b,16,28,28,3);stroke(b,28,16,3,28);
-    b=tool(288,[]{zoom=std::max(70,zoom-20);go(Map);});
+    b=tool(288,[]{changeZoom(-1);});
     stroke(b,16,28,28,3);
     b=tool(366,[]{dx=dy=0;paint();},blue);
     auto ring=panel(b,17,17,26,26,blue);
@@ -700,7 +719,22 @@ void toolbar(){
     lv_obj_remove_flag(ring,LV_OBJ_FLAG_CLICKABLE);
     for(int v:{11,40}){stroke(b,28,v,3,9);stroke(b,v,28,9,3);}
     stroke(b,27,27,6,6);
-    lv_label_set_text_fmt(label(root,x+10,450,""),"Z%d",16+(zoom-100)/20);
+    zoomLevel=label(root,x+10,450,"");
+    lv_label_set_text_fmt(zoomLevel,"Z%d",14+zoomIndex());
+    zoomBadge=panel(root,x-150,259,138,48,dark);
+    zoomText=label(zoomBadge,0,0,"",mint);
+    lv_obj_center(zoomText);
+    lv_obj_add_flag(zoomBadge,LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(zoomBadge,LV_OBJ_FLAG_CLICKABLE);
+    zoomHide=lv_timer_create([](lv_timer_t*t){
+        lv_obj_add_flag(zoomBadge,LV_OBJ_FLAG_HIDDEN);
+        lv_timer_pause(t);
+    },1500,nullptr);
+    lv_timer_pause(zoomHide);
+    lv_obj_add_event_cb(zoomBadge,[](lv_event_t*){
+        lv_timer_delete(zoomHide);
+        zoomHide=nullptr;
+    },LV_EVENT_DELETE,nullptr);
     b=tool(512,[]{wide=!wide;go(Map);});
     for(int v:{16,42}){
         int p=wide?58-v:v;
