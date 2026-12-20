@@ -5,7 +5,11 @@
 namespace cruise {
 enum Screen {Map,Settings,Service,Location,Report,Reminder,Monitor,Hardware,Rest,Attitude,Trip,Guard};
 bool wide=true,tracking=true,trail=true,village=true,day=false,home=false,voice=false,dense=true,gforce=false,armed=false;
-int sensitivity=1,station=-1,baseX=0,baseY=0,baseZoom=100;
+int sensitivity=1,station=-1,baseX=0,baseY=0;
+bool autoZoom=true;
+ULONGLONG manualUntil=0,stableSince=0;
+int candidate=-1,stableLevel=15;
+double junctionKm=-1;
 double distanceKm=0;
 int samples=0;
 void drawRest();
@@ -23,7 +27,7 @@ constexpr int dark=0x091722,card=0x152c40,blue=0x176bde,amber=0xffc16a;
 Screen screen=Map;
 lv_obj_t *progress;
 lv_obj_t *root,*status,*drive,*clockLabel,*detail,*tree,*field,*message,*token,*device;
-int style=0,zoom=100,dx=0,dy=0,source=0,interval=15,stopped=300;
+int style=0,zoom=80,dx=0,dy=0,source=0,interval=15,stopped=300;
 bool names=true,cache=true,alerts=true,report=false,phone=true;
 int elapsed=0,rest=0;
 enum State {Moving,Traffic,Parked,Lost};
@@ -47,7 +51,7 @@ std::wstring path(){
 bool save(){
     if(!path().empty()){
         if(auto f=_wfopen((path()+L".view").c_str(),L"w")){
-            fprintf(f,"%d %d %d %d",int(home),baseX,baseY,baseZoom);fclose(f);
+            fprintf(f,"%d %d %d 80 %d",int(home),baseX,baseY,int(autoZoom));fclose(f);
         }
     }
     Config c{};
@@ -67,8 +71,11 @@ void load(){
     if(!path().empty()){
         if(auto f=_wfopen((path()+L".view").c_str(),L"r")){
             int active=0;
-            if(fscanf(f,"%d%d%d%d",&active,&baseX,&baseY,&baseZoom)==4&&active){
-                home=true;dx=std::clamp(baseX,-410,410);dy=std::clamp(baseY,-245,245);zoom=std::clamp(baseZoom,70,180);
+            int oldZoom=0,enabled=1;
+            int fields=fscanf(f,"%d%d%d%d%d",&active,&baseX,&baseY,&oldZoom,&enabled);
+            if(fields==5)autoZoom=enabled!=0;
+            if(fields>=4&&active){
+                home=true;dx=std::clamp(baseX,-410,410);dy=std::clamp(baseY,-245,245);
             }
             fclose(f);
         }
@@ -350,6 +357,10 @@ void reminder(){
     btn(620,302,182,"+ 1 秒",[]{advance(1);update();});
     btn(818,302,178,"重置",[]{elapsed=rest=0;state=Moving;armed=false;go(Reminder);});
     btn(280,510,220,"查看休息仪表",[]{go(Rest);});
+    btn(530,510,280,junctionKm>distanceKm?"结束路口演练":"模拟接近路口 150 m",[]{
+        junctionKm=junctionKm>distanceKm?-1:distanceKm+0.15;
+        go(Map);
+    });
     label(root,32,388,"1、2 小时提醒，3 小时起每 10 分钟提醒，3 小时 50 分加强，4 小时提示停车。",muted);
     label(root,32,438,"等灯不算休息，连续停车满 20 分钟重置。定位中断暂停计时。",muted);
     btn(32,510,225,"回到巡航",[]{go(Map);},blue);
@@ -364,9 +375,11 @@ void paint(){
     auto col=[](int rgb){return Color(255,rgb>>16,(rgb>>8)&255,rgb&255);};
     int land[]={0x172938,0x1a332e,0x223a40};
     g.Clear(col(day?0xd6dfeb:land[style]));
-    g.TranslateTransform((wide?501.f:350.f)+dx,292.f+dy);g.ScaleTransform(zoom/100.f,zoom/100.f);
+    g.TranslateTransform((wide?512.f:377.f)+dx,389.f+dy);
+    g.ScaleTransform(zoom/100.f,zoom/100.f);
+    g.TranslateTransform(-9.f,0.f);
     SolidBrush block(col(day?0xf6f4ed:style==1?0x304938:0x21394b)),park(col(day?0x9fdbb3:0x10483e));
-    for(int x=-14;x<14;x++)for(int y=-12;y<12;y++){
+    for(int x=-18;x<18;x++)for(int y=-15;y<15;y++){
         int xx=x*106+12, yy=y*74+8;
         g.FillRectangle((x+y)%9?&block:&park,xx,yy,90,58);
         if(style==1)for(int j=0;j<4;j++)g.FillRectangle(&park,xx+6+20*j,yy+6,11,44);
@@ -400,6 +413,8 @@ void paint(){
         name(L"文昌街",-234,-162);name(L"东苑路",338,79);
     }
     if(gps()){
+        g.ResetTransform();
+        g.TranslateTransform((wide?503.f:368.f)+dx,389.f+dy);
         SolidBrush halo(Color(60,64,185,255)),white(col(0xffffff)),cyan(col(0x008eff));
         g.FillEllipse(&halo,-40,-49,98,98);
         Point outline[]={{9,-38},{37,27},{9,16},{-19,27}};
@@ -658,10 +673,10 @@ void menu(){
     label(sheet,32,29,"地图设置");
     btn(762,76,152,"系统设置",[]{go(Settings);});
     btn(931,76,58,"X",[]{go(Map);},0x0c1929);
-    const char*t[]={"手机 GPS","轨迹记录","显示轨迹","村界查询","位置上报","日间模式","设为默认位置"};
-    bool *flags[]={&phone,&tracking,&trail,&village,&report,&day,&home};
-    for(int i=0;i<7;i++){
-        int y=86+60*i;
+    const char*t[]={"手机 GPS","自动缩放","轨迹记录","显示轨迹","村界查询","位置上报","日间模式","设为默认位置"};
+    bool *flags[]={&phone,&autoZoom,&tracking,&trail,&village,&report,&day,&home};
+    for(int i=0;i<8;i++){
+        int y=82+54*i;
         panel(sheet,28,y,487,1,0x243b52);
         label(sheet,34,y+17,t[i]);
         auto sw=lv_switch_create(sheet);lv_obj_set_size(sw,60,32);lv_obj_set_pos(sw,445,y+14);
@@ -674,30 +689,49 @@ void menu(){
             bool on=lv_obj_has_state(lv_event_get_target_obj(e),LV_STATE_CHECKED);
             if(f==&report&&on&&(!*url||!*ident||!*auth)){go(Report);return;}
             *f=on;
-            if(f==&home){baseX=on?dx:0;baseY=on?dy:0;baseZoom=on?zoom:100;}
-            if(f==&report||f==&home)save();
+            if(f==&home){baseX=on?dx:0;baseY=on?dy:0;}
+            if(f==&autoZoom){candidate=-1;manualUntil=0;stableLevel=0;}
+            if(f==&report||f==&home||f==&autoZoom)save();
             paint();
         },LV_EVENT_VALUE_CHANGED,flags[i]);
     }
 }
-constexpr int zoomSteps[]={70,80,100,120,140,160,180};
+constexpr int zoomSteps[]={60,70,80,100,120,140,160,180};
 int zoomIndex(){
     int i=0;
-    while(i<6 && zoom*2>=zoomSteps[i]+zoomSteps[i+1])++i;
+    while(i<7 && zoom*2>=zoomSteps[i]+zoomSteps[i+1])++i;
     return i;
 }
 lv_obj_t *zoomBadge,*zoomText,*zoomLevel;
 lv_timer_t *zoomHide=nullptr;
-void changeZoom(int delta){
-    int index=std::clamp(zoomIndex()+delta,0,6);
+void applyZoom(int index){
     zoom=zoomSteps[index];
     paint();
-    lv_label_set_text_fmt(zoomLevel,"Z%d",14+index);
-    lv_label_set_text_fmt(zoomText,"缩放 %d 级",14+index);
+    lv_label_set_text_fmt(zoomLevel,"Z%d",13+index);
+    lv_label_set_text_fmt(zoomText,"缩放 %d 级",13+index);
     lv_obj_remove_flag(zoomBadge,LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(zoomBadge);
     lv_timer_reset(zoomHide);
     lv_timer_resume(zoomHide);
+}
+void changeZoom(int delta){
+    manualUntil=GetTickCount64()+30000;
+    applyZoom(std::clamp(zoomIndex()+delta,0,7));
+}
+constexpr int speedLevel(int speed){
+    return speed<=0?17:speed<=30?16:speed<=60?15:speed<=90?14:13;
+}
+static_assert(speedLevel(0)==17 && speedLevel(30)==16 && speedLevel(31)==15 &&
+              speedLevel(60)==15 && speedLevel(61)==14 && speedLevel(90)==14 && speedLevel(91)==13);
+void followZoom(){
+    if(!autoZoom||!gps()){candidate=-1;return;}
+    auto now=GetTickCount64();
+    int target=speedLevel(state==Moving?sensors[1].value:0);
+    if(candidate!=target){candidate=target;stableSince=now;}
+    if(now-stableSince>=5000)stableLevel=target;
+    if(screen!=Map||!stableLevel||now<manualUntil)return;
+    int level=stableLevel+(junctionKm>distanceKm&&stableLevel<17?1:0);
+    if(level!=13+zoomIndex())applyZoom(level-13);
 }
 void toolbar(){
     int x=wide?943:674;
@@ -720,7 +754,7 @@ void toolbar(){
     for(int v:{11,40}){stroke(b,28,v,3,9);stroke(b,v,28,9,3);}
     stroke(b,27,27,6,6);
     zoomLevel=label(root,x+10,450,"");
-    lv_label_set_text_fmt(zoomLevel,"Z%d",14+zoomIndex());
+    lv_label_set_text_fmt(zoomLevel,"Z%d",13+zoomIndex());
     zoomBadge=panel(root,x-150,259,138,48,dark);
     zoomText=label(zoomBadge,0,0,"",mint);
     lv_obj_center(zoomText);
@@ -906,6 +940,7 @@ void init(){
     root=lv_screen_active();lv_obj_remove_flag(root,LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(root,color(dark),0);
     load();metrics();show(Map);
-    lv_timer_create([](lv_timer_t*){metrics();advance(1);update();},1000,nullptr);
+    followZoom();
+    lv_timer_create([](lv_timer_t*){metrics();advance(1);followZoom();update();},1000,nullptr);
 }
 }
