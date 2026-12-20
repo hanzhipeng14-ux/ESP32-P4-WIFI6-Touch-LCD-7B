@@ -1,3 +1,4 @@
+#include "input.h"
 /*
  * SPDX-FileCopyrightText: 2023-2025 Espressif Systems (Shanghai) CO LTD
  *
@@ -52,7 +53,7 @@ struct BootAppGroup {
 
 static const BootAppGroup BOOT_APP_GROUPS[] = {
     {"Loading application registry...", 65, {"DrawPanel", "Squareline"}},
-    {"Loading tools...",                74, {"Calculator", "SpecAnalyzer"}},
+    {"Loading tools...",                74, {"Calculator", "SpecAnalyzer", "Remote"}},
     {"Loading media...",                82, {"MusicPlayer", "Camera", "VideoPlayer"}},
     {"Loading system applications...",  90, {"RS485", "CAN", "Settings", "AIChats"}},
 };
@@ -289,6 +290,7 @@ extern "C" void app_main(void)
         boot_failure_guard.dismiss();
         // Keep the completed state visible briefly, then reveal the home screen smoothly.
         boot_loading.finish();
+        remote_start();
     }
 
     if constexpr(EXAMPLE_SHOW_MEM_INFO) {

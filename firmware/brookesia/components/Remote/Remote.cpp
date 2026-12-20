@@ -1,0 +1,222 @@
+#include "input.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "lvgl.h"
+#include "systems/phone/esp_brookesia_phone_app.hpp"
+#include "esp_lib_utils.h"
+#include "esp_timer.h"
+#include <cstring>
+#include <cstdio>
+#include <algorithm>
+#include <memory>
+#include <atomic>
+
+LV_IMG_DECLARE(remote_icon);
+namespace {
+struct Move {int x,y,down; bool absolute; int wheel=0;};
+struct Key {char text[97];};
+QueueHandle_t moves, keys;
+std::atomic<bool> release_now{false};
+lv_obj_t *cursor;
+int speed=100;
+bool masked=false;
+lv_indev_t *physical;
+const char *normal="abcdefghijklmnopqrstuvwxyz1234567890\n\033\b\t -=[]\\#;'`,./";
+const char *shifted="ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()\n\033\b\t _+{}|~:\"~<>?";
+}
+
+extern "C" bool post_touch(int x,int y,int down) {
+    Move m{x,y,down,true};
+    if (moves && xQueueSend(moves,&m,0)) return true;
+    release_now=true;
+    return false;
+}
+extern "C" bool post_text(const char *s) {
+    if (!keys || !s || strlen(s)>96) return false;
+    Key k{};
+    strcpy(k.text,s);
+    return xQueueSend(keys,&k,0);
+}
+extern "C" void input_release() { release_now=true; }
+
+extern "C" void hid_input(bool mouse,const uint8_t *p,size_t len) {
+    if (!moves) return;
+    if (mouse && len>=3) {
+        Move m{(int8_t)p[1],(int8_t)p[2],p[0]&1,false,len>3?(int8_t)p[3]:0};
+        if (!xQueueSend(moves,&m,0)) release_now=true;
+    } else if (!mouse && len>=8) {
+        static portMUX_TYPE guard=portMUX_INITIALIZER_UNLOCKED;
+        static uint8_t last[6];
+        uint8_t before[6];
+        portENTER_CRITICAL(&guard);
+        memcpy(before,last,6);
+        memcpy(last,p+2,6);
+        portEXIT_CRITICAL(&guard);
+        for (int i=2;i<8;i++) {
+            uint8_t code=p[i];
+            if (code<4 || code>56 || memchr(before,code,6)) continue;
+            char s[2]={((p[0]&0x22)?shifted:normal)[code-4],0};
+            post_text(s);
+        }
+    }
+}
+
+static lv_obj_t *field(lv_obj_t *o) {
+    if (!o || lv_obj_has_flag(o,LV_OBJ_FLAG_HIDDEN)) return nullptr;
+    if (lv_obj_check_type(o,&lv_keyboard_class)) return lv_keyboard_get_textarea(o);
+    if (lv_obj_check_type(o,&lv_textarea_class) && lv_obj_has_state(o,LV_STATE_FOCUSED)) return o;
+    for (int i=(int)lv_obj_get_child_count(o)-1;i>=0;--i)
+        if (auto a=field(lv_obj_get_child(o,i))) return a;
+    return nullptr;
+}
+
+static void read_pointer(lv_indev_t *,lv_indev_data_t *d) {
+    static int x=512,y=300;
+    static bool down=false,phone=false;
+    static int64_t updated=0;
+    Move m;
+    if (release_now.exchange(false)) { xQueueReset(moves); down=false; }
+    if (xQueueReceive(moves,&m,0)) {
+        phone=m.absolute;
+        x=std::clamp(phone?m.x:x+(m.x*speed+(m.x>0?50:-50))/100,0,1023);
+        y=std::clamp(phone?m.y:y+(m.y*speed+(m.y>0?50:-50))/100,0,599);
+        down=m.down;
+        updated=esp_timer_get_time();
+        if (m.wheel) {
+            lv_point_t pt{x,y};
+            auto o=lv_indev_search_obj(lv_screen_active(),&pt);
+            while (o) {
+                if (lv_obj_has_flag(o,LV_OBJ_FLAG_SCROLLABLE) &&
+                    (lv_obj_get_scroll_top(o)>0 || lv_obj_get_scroll_bottom(o)>0)) {
+                    lv_obj_scroll_by(o,0,std::clamp(m.wheel,-4,4)*42,LV_ANIM_OFF);
+                    break;
+                }
+                o=lv_obj_get_parent(o);
+            }
+        }
+        if (phone) lv_obj_add_flag(cursor,LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_remove_flag(cursor,LV_OBJ_FLAG_HIDDEN);
+    }
+    if (phone && esp_timer_get_time()-updated>1500000) down=false;
+    d->point.x=x; d->point.y=y;
+    d->state=down?LV_INDEV_STATE_PRESSED:LV_INDEV_STATE_RELEASED;
+    d->continue_reading=uxQueueMessagesWaiting(moves)>0;
+}
+extern "C" void remote_start() {
+    moves=xQueueCreate(32,sizeof(Move));
+    keys=xQueueCreate(8,sizeof(Key));
+    if (!moves || !keys) return;
+    for (auto i=lv_indev_get_next(nullptr);i;i=lv_indev_get_next(i))
+        if (lv_indev_get_type(i)==LV_INDEV_TYPE_POINTER) { physical=i; break; }
+    auto in=lv_indev_create();
+    if (!in) return;
+    lv_indev_set_type(in,LV_INDEV_TYPE_POINTER);
+    lv_indev_set_read_cb(in,read_pointer);
+    cursor=lv_obj_create(lv_layer_sys());
+    lv_obj_remove_style_all(cursor);
+    lv_obj_set_size(cursor,18,18);
+    lv_obj_set_style_radius(cursor,9,0);
+    lv_obj_set_style_bg_color(cursor,lv_color_hex(0x008aff),0);
+    lv_obj_set_style_bg_opa(cursor,255,0);
+    lv_obj_set_style_border_color(cursor,lv_color_white(),0);
+    lv_obj_set_style_border_width(cursor,3,0);
+    lv_obj_remove_flag(cursor,LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(cursor,LV_OBJ_FLAG_HIDDEN);
+    lv_indev_set_cursor(in,cursor);
+    lv_timer_create([](lv_timer_t *){
+        Key k;
+        if (masked && usb_count()<=0 && physical) {lv_indev_enable(physical,true); masked=false;}
+        if (xQueueReceive(keys,&k,0)) {
+            auto a=field(lv_layer_top());
+            if (!a) a=field(lv_screen_active());
+            if (a && lv_obj_check_type(a,&lv_textarea_class)) {
+                if (!strcmp(k.text,"\b")) lv_textarea_delete_char(a);
+                else if (!strcmp(k.text,"\n")) lv_obj_send_event(a,LV_EVENT_READY,nullptr);
+                else if (k.text[0]>=32 || (unsigned char)k.text[0]>=128) lv_textarea_add_text(a,k.text);
+            }
+        }
+        mirror_tick();
+    },25,nullptr);
+    usb_start();
+}
+
+namespace esp_brookesia::apps {
+class Remote final: public systems::phone::App {
+    lv_obj_t *page=nullptr,*info=nullptr,*ble=nullptr,*usb=nullptr;
+    lv_timer_t *timer=nullptr;
+    lv_obj_t *label(int x,int y,const char *s,int size=20) {
+        auto o=lv_label_create(page);
+        lv_obj_set_style_text_font(o,size==30?&lv_font_montserrat_30:&lv_font_montserrat_20,0);
+        lv_obj_set_style_text_color(o,lv_color_hex(0xe4f4ff),0);
+        lv_label_set_text(o,s);
+        lv_obj_set_pos(o,x,y);
+        return o;
+    }
+    void button(int x,int y,int w,const char *s,lv_event_cb_t cb) {
+        auto o=lv_button_create(page);
+        lv_obj_set_size(o,w,54); lv_obj_set_pos(o,x,y);
+        lv_obj_set_style_radius(o,16,0);
+        lv_obj_set_style_bg_color(o,lv_color_hex(0x155bcd),0);
+        lv_obj_add_event_cb(o,cb,LV_EVENT_CLICKED,this);
+        auto l=lv_label_create(o); lv_label_set_text(l,s);
+        lv_obj_set_style_text_font(l,&lv_font_montserrat_18,0);
+        lv_obj_center(l);
+    }
+    void refresh() {
+        char buf[256];
+        mirror_info(buf,sizeof(buf)); lv_label_set_text(info,buf);
+        ble_info(buf,sizeof(buf)); lv_label_set_text(ble,buf);
+        snprintf(buf,sizeof(buf),"USB HID: %d    Pointer: %d%%    Touch: %s",usb_count(),speed,masked?"Off":"On");
+        lv_label_set_text(usb,usb_count()<0?"USB host unavailable":buf);
+    }
+public:
+    Remote():App("Remote",&remote_icon,true,false,false) {}
+    bool init() override {return true;}
+    bool deinit() override {return close();}
+    bool pause() override {if(timer) lv_timer_pause(timer); return true;}
+    bool resume() override {if(timer) lv_timer_resume(timer); return true;}
+    bool back() override {return notifyCoreClosed();}
+    bool close() override {
+        if(timer) lv_timer_delete(timer);
+        timer=nullptr;
+        if(page && lv_obj_is_valid(page)) lv_obj_delete(page);
+        page=nullptr;
+        return true;
+    }
+    bool run() override {
+        close();
+        page=lv_obj_create(lv_screen_active());
+        lv_obj_remove_style_all(page);
+        lv_obj_set_size(page,lv_pct(100),lv_pct(100));
+        lv_obj_set_style_bg_color(page,lv_color_hex(0x07172d),0);
+        lv_obj_set_style_bg_grad_color(page,lv_color_hex(0x102f58),0);
+        lv_obj_set_style_bg_grad_dir(page,LV_GRAD_DIR_HOR,0);
+        lv_obj_set_style_bg_opa(page,255,0);
+        label(44,30,"Remote Control",30);
+        button(830,20,148,"Home",[](lv_event_t *e){static_cast<Remote*>(lv_event_get_user_data(e))->back();});
+        label(44,103,"01    Screen mirror");
+        info=label(44,142,"");
+        button(733,123,245,"Start / Stop",[](lv_event_t *){mirror_toggle();});
+        label(44,234,"02    Bluetooth LE");
+        ble=label(44,278,"");
+        button(733,233,245,"Scan devices",[](lv_event_t *){ble_scan();});
+        button(733,303,110,"1",[](lv_event_t *){ble_choose(0);});
+        button(861,303,117,"2",[](lv_event_t *){ble_choose(1);});
+        label(44,407,"03    USB & pointer");
+        usb=label(44,450,"");
+        button(733,400,245,"Pointer speed",[](lv_event_t *){speed=speed==100?150:speed==150?75:100;});
+        button(733,470,245,"Touch on / off",[](lv_event_t *){
+            if (physical && (masked || usb_count()>0)) {
+                masked=!masked; lv_indev_enable(physical,!masked);
+            }
+        });
+        refresh();
+        timer=lv_timer_create([](lv_timer_t *t){static_cast<Remote*>(lv_timer_get_user_data(t))->refresh();},500,this);
+        return true;
+    }
+};
+ESP_UTILS_REGISTER_PLUGIN_WITH_CONSTRUCTOR(systems::base::App, Remote, "Remote", []()
+{
+    return std::make_shared<Remote>();
+})
+}
