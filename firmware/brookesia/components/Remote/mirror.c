@@ -94,6 +94,8 @@ static esp_err_t frame(httpd_req_t *r)
     return result;
 }
 
+#include "tf_manager.inc"
+
 static esp_err_t serve(httpd_req_t *r)
 {
     httpd_resp_set_hdr(r,"Cache-Control","no-store");
@@ -144,12 +146,14 @@ static void change(void *arg)
         if (!gate) gate=xSemaphoreCreateMutex();
         if (!ready) ready=xSemaphoreCreateBinary();
         httpd_config_t cfg=HTTPD_DEFAULT_CONFIG();
-        cfg.server_port=8091; cfg.ctrl_port=32791; cfg.stack_size=7168;
-        cfg.lru_purge_enable=true; cfg.recv_wait_timeout=2; cfg.send_wait_timeout=2;
+        cfg.server_port=8091; cfg.ctrl_port=32791; cfg.stack_size=12288;
+        cfg.lru_purge_enable=true; cfg.recv_wait_timeout=8; cfg.send_wait_timeout=8;
         httpd_uri_t home={.uri="/",.method=HTTP_GET,.handler=serve};
         httpd_uri_t api={.uri="/control",.method=HTTP_POST,.handler=serve};
+        httpd_uri_t files={.uri="/tf",.method=HTTP_POST,.handler=tf_serve};
         if (gate && ready && httpd_start(&server,&cfg)==ESP_OK &&
-            httpd_register_uri_handler(server,&home)==ESP_OK && httpd_register_uri_handler(server,&api)==ESP_OK) {
+            httpd_register_uri_handler(server,&home)==ESP_OK && httpd_register_uri_handler(server,&api)==ESP_OK &&
+            httpd_register_uri_handler(server,&files)==ESP_OK) {
             failures=0; paired=false; last=now_ms(); enabled=true;
         } else {
             if (server) httpd_stop(server);

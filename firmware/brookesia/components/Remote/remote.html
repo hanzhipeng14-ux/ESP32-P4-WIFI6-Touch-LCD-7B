@@ -7,10 +7,21 @@ main{width:min(92vw,400px);padding:28px;border-radius:26px;background:#122647;bo
 button,input{border:0;color:white;border-radius:12px;padding:12px 16px;font:inherit;background:#22437a}input{min-width:0;background:#07172f}
 main input,main button{width:100%;margin:6px 0}main input{text-align:center;letter-spacing:.24em;font-size:24px}main button{background:#1265ee}
 section{width:100%;text-align:center}img{display:block;margin:auto;touch-action:none;user-select:none;-webkit-touch-callout:none;width:min(100vw,calc((100dvh - 64px)*1.70666));aspect-ratio:1024/600;background:black}footer{display:flex;gap:6px;align-items:center;justify-content:center;padding:6px}footer button{padding:10px}footer input{width:min(32vw,250px)}span{color:#71deea;font-size:12px}
+[hidden]{display:none!important}footer{flex-wrap:wrap}#files{align-self:start;width:min(100%,940px);padding:16px;overflow-wrap:anywhere}#files b{font-size:22px}#path{flex:1;min-width:0}#files button{font-size:15px;padding:10px 14px}#files input[type=checkbox]{width:19px;height:19px;vertical-align:middle;accent-color:#18c6e1}#files small{letter-spacing:0}#files button:disabled{opacity:.4}#files .bar{display:flex;align-items:center;justify-content:space-between;gap:7px;margin-bottom:12px;flex-wrap:wrap}#files .bar:nth-child(n+3){justify-content:flex-start}#upload,#paste:enabled{background:#156ddd}#remove{color:#ffabab}#note{color:#8fe5dc;padding:8px 0}progress{width:100%}#rows{border-radius:16px;background:#081b32}#rows div{display:flex;gap:10px;align-items:center;padding:9px;border-bottom:1px solid #193553}#rows button{background:none;text-align:left;flex:1;min-width:0;overflow-wrap:anywhere}#rows span{white-space:nowrap}#rows .dir{color:#76dfff}
+
 </style>
 <main><small>P4 &nbsp; / &nbsp; REMOTE</small><h1>连接车载屏幕</h1><p>输入屏幕上显示的 4 位配对码。<br>仅在可信的局域网中使用。</p>
 <form><input aria-label="配对码" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" required autocomplete="off"><button>开始镜像</button></form><p id="err"></p></main>
-<section hidden><img draggable="false" alt="等待画面"><footer><span>连接中</span><input placeholder="输入文字" maxlength="32" autocomplete="off"><button id="send">发送</button><button id="del">⌫</button><button id="enter">回车</button><button id="full">全屏</button></footer></section>
+<section hidden><img draggable="false" alt="等待画面"><footer><span>连接中</span><input placeholder="输入文字" maxlength="32" autocomplete="off"><button id="send">发送</button><button id="del">⌫</button><button id="enter">回车</button><button id="tf">TF 卡</button><button id="full">全屏</button></footer></section>
+<article hidden id="files">
+<div class="bar"><b>TF 文件管理</b><button id="back">返回镜像</button></div>
+<div class="bar"><button id="parent">上一级</button><strong id="path"></strong><button id="reload">刷新</button></div>
+<div class="bar"><button id="new">新建文件夹</button><button id="upload">上传文件</button><button id="folder">上传文件夹</button>
+<input hidden type="file" multiple id="pick"><input hidden type="file" multiple webkitdirectory id="pickdir"></div>
+<div class="bar"><label><input type="checkbox" id="all"> 全选</label><small id="total"></small><button id="copy">复制</button><button id="paste" disabled>粘贴到此处</button><button id="download">下载</button><button id="remove">删除</button></div>
+<div id="note" role="status"></div><progress hidden></progress><div id="rows"></div>
+</article>
+
 <script>
 const $=s=>document.querySelector(s),screenImage=$('img'),statusText=$('span');
 let key='',held=false,point='',chain=Promise.resolve(),oldURL;
@@ -25,7 +36,7 @@ $('form').onsubmit=async e=>{
  catch(e){$('#err').textContent='请检查配对码。连续失败 5 次后需在 P4 重新开启镜像。'}
 };
 async function loop(){
- if(!document.hidden)try{
+ if(!document.hidden&&files.hidden)try{
  const url=URL.createObjectURL(await (await call('frame')).blob());
  screenImage.src=url;if(oldURL)URL.revokeObjectURL(oldURL);oldURL=url;statusText.textContent='在线'
  }catch(e){statusText.textContent=e.message}
@@ -46,4 +57,170 @@ setInterval(()=>{if(held)queue(point+1)},500);
 $('#send').onclick=()=>{let t=$('footer input');if(t.value&&new TextEncoder().encode(t.value).length<=96){queue('T'+t.value);t.value=''}};
 $('#del').onclick=()=>queue('T\b');$('#enter').onclick=()=>queue('T\n');
 $('#full').onclick=()=>document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen?.();
+
+const files=$('#files'),note=$('#note'),meter=$('progress'),enc=new TextEncoder();
+let dir='',entries=[],basket=[],busy=false;
+const selected=()=>entries.filter(e=>e.box.checked);
+const join=(p,n)=>p+'/'+n;
+const fmt=n=>n<1024?n+' B':n<1048576?(n/1024).toFixed(1)+' KB':(n/1048576).toFixed(2)+' MB';
+function controls(){
+ const n=selected().length;
+ files.querySelectorAll('button,input').forEach(o=>o.disabled=busy);
+ $('#all').checked=!!n&&n===entries.length;$('#all').indeterminate=n>0&&n<entries.length;
+ $('#total').textContent=n+' / '+entries.length+' 项';
+ for(const id of ['#copy','#download','#remove'])$(id).disabled=busy||!n;
+ $('#paste').disabled=busy||!basket.length;$('#parent').disabled=busy||!dir;
+}
+function packet(path,to='',file){
+ const a=enc.encode(path),b=enc.encode(to);
+ if(a.length>504||b.length>504)throw Error('路径过长');
+ return new Blob([new Uint8Array([a.length>>8,a.length,b.length>>8,b.length]),a,b,file||'']);
+}
+async function tf(op,path,to='',file){
+ const headers={'X-P4':key,'X-Op':op},body=packet(path,to,file);
+ if(file)return new Promise((resolve,reject)=>{
+   const x=new XMLHttpRequest();x.open('POST','/tf');
+   for(const [k,v] of Object.entries(headers))x.setRequestHeader(k,v);
+   x.upload.onprogress=e=>{meter.hidden=false;meter.max=e.total;meter.value=e.loaded};
+   x.onload=()=>x.status===200?resolve():reject(Error(x.responseText||'上传失败'));
+   x.onerror=()=>reject(Error('传输中断，请检查卡和网络'));x.send(body);
+ });
+ const r=await fetch('/tf',{method:'POST',headers,body});
+ if(!r.ok)throw Error(await r.text()||'TF 访问失败');
+ return r;
+}
+async function list(path){
+ const lines=(await (await tf('list',path)).text()).trim().split('\n').map(v=>JSON.parse(v));
+ if(lines.pop().length)throw Error('目录读取中断');
+ return lines.map(([name,d,size])=>({name,d,size,path:join(path,name)})).sort((a,b)=>b.d-a.d||a.name.localeCompare(b.name,'zh'));
+}
+async function browse(path){
+ const next=await list(path);dir=path;entries=next;
+ $('#path').textContent='TF'+(dir||'/');$('#rows').replaceChildren();
+ for(const e of entries){
+  const r=document.createElement('div'),b=document.createElement('button'),s=document.createElement('span');
+  e.box=document.createElement('input');e.box.type='checkbox';e.box.onchange=controls;
+  b.textContent=(e.d?'▸  ':'')+e.name;b.className=e.d?'dir':'';
+  s.textContent=e.d?'文件夹':fmt(e.size);
+  b.onclick=()=>run(()=>e.d?browse(e.path):download([e]));
+  r.append(e.box,b,s);$('#rows').append(r);
+ }
+ note.textContent=entries.length?'点击文件下载，勾选后可批量操作':'空文件夹';
+}
+async function run(fn){
+ if(busy)return;busy=true;controls();note.textContent='正在处理…';
+ try{await fn()}catch(e){note.textContent=e.message||'操作失败'}
+ finally{busy=false;meter.hidden=true;controls()}
+}
+function saveBlob(blob,name){
+ const link=document.createElement('a');link.href=URL.createObjectURL(blob);link.download=name;
+ link.click();setTimeout(()=>URL.revokeObjectURL(link.href),60000);
+}
+async function walk(items,fn,prefix=''){
+ for(const e of items){
+  const rel=prefix+e.name;
+  if(!e.d){await fn(e,rel);continue}
+  if(await fn(e,rel)!==false)await walk(await list(e.path),fn,rel+'/');
+ }
+}
+const crcTable=Uint32Array.from({length:256},(_,x)=>{
+ for(let j=0;j<8;j++)x=(x>>>1)^((x&1)?0xedb88320:0);return x>>>0;
+});
+function words(...values){
+ const out=new Uint8Array(values.reduce((n,v)=>n+(Array.isArray(v)?4:2),0)),v=new DataView(out.buffer);
+ let p=0;for(const x of values){if(Array.isArray(x)){v.setUint32(p,x[0],true);p+=4}else{v.setUint16(p,x,true);p+=2}}
+ return out;
+}
+// ZIP store mode with data descriptors. Keep file bytes off the P4 heap.
+async function download(items){
+ if(items.length===1&&!items[0].d){
+  const e=items[0],blob=await (await tf('read',e.path)).blob();
+  if(blob.size!==e.size)throw Error('文件长度变化，请刷新');
+  saveBlob(blob,e.name);note.textContent='已提交下载';return;
+ }
+ const name='P4-TF-'+Date.now()+'.zip',chunks=[],index=[];
+ const stream=window.showSaveFilePicker?await (await showSaveFilePicker({suggestedName:name})).createWritable():null;
+ let pos=0,count=0;
+ async function write(data){
+  pos+=data.length;if(pos>=0xffffffff)throw Error('ZIP 超过 4 GB，请分批下载');
+  if(stream)await stream.write(data);else chunks.push(data);
+ }
+ try{
+  await walk(items,async(e,path)=>{
+   if(++count>=65535)throw Error('文件过多，请分批下载');
+   const n=enc.encode(path+(e.d?'/':'')),offset=pos;
+   if(n.length>65535)throw Error('文件名过长');
+   note.textContent='打包第 '+count+' 项  '+path;
+   await write(words([0x04034b50],20,0x808,0,0,33,[0],[0],[0],n.length,0));await write(n);
+   let crc=0xffffffff,size=0;
+   if(!e.d){
+    const reader=(await tf('read',e.path)).body.getReader();
+    for(;;){
+     const {done,value}=await reader.read();if(done)break;
+     for(const b of value)crc=(crc>>>8)^crcTable[(crc^b)&255];
+     size+=value.length;await write(value);
+    }
+    if(size!==e.size)throw Error('文件长度变化，请刷新');
+   }
+   crc=(crc^0xffffffff)>>>0;
+   await write(words([0x08074b50],[crc],[size],[size]));
+   index.push(words([0x02014b50],20,20,0x808,0,0,33,[crc],[size],[size],n.length,0,0,0,0,[e.d?16:0],[offset]),n);
+  });
+  const start=pos;for(const data of index)await write(data);
+  await write(words([0x06054b50],0,0,count,count,[pos-start],[start],0));
+  if(stream)await stream.close();else saveBlob(new Blob(chunks,{type:'application/zip'}),name);
+  note.textContent='打包完成，共 '+count+' 项';
+ }catch(e){if(stream)await stream.abort();throw e}
+}
+$('#tf').onclick=()=>{up();$('section').hidden=true;files.hidden=false;run(()=>browse(dir))};
+$('#back').onclick=()=>{files.hidden=true;$('section').hidden=false};
+$('#reload').onclick=()=>run(()=>browse(dir));
+$('#parent').onclick=()=>run(()=>browse(dir.slice(0,dir.lastIndexOf('/'))));
+$('#all').onchange=e=>{for(const item of entries)item.box.checked=e.target.checked;controls()};
+$('#new').onclick=()=>{const n=prompt('新文件夹名称')?.trim();if(!n||n.includes('/'))return;
+ run(async()=>{await tf('mkdir',join(dir,n));await browse(dir)})};
+$('#copy').onclick=()=>{basket=selected();note.textContent='已选 '+basket.length+' 项，进入目标文件夹后点粘贴';controls()};
+$('#paste').onclick=()=>run(async()=>{
+ let ok=0,skip=0;
+ const existing=new Set(entries.map(e=>e.name.toLowerCase()));
+ for(const e of basket){
+  const src=e.path.toLowerCase(),dst=dir.toLowerCase();
+  if(existing.has(e.name.toLowerCase())||(e.d&&(dst===src||dst.startsWith(src+'/')))){skip++;continue}
+  await walk([e],async(v,path)=>{
+   note.textContent='复制中  '+path;
+   if(v.d)await tf('mkdir',join(dir,path));else await tf('copy',v.path,join(dir,path));ok++;
+  });
+ }
+ await browse(dir);note.textContent='复制完成 '+ok+' 项，跳过同名或无效目标 '+skip+' 项';
+});
+$('#download').onclick=()=>run(()=>download(selected()));
+$('#remove').onclick=()=>{
+ const items=selected();
+ if(!confirm('永久删除以下文件或空文件夹？非空文件夹将保留。\n'+items.slice(0,8).map(e=>e.path).join('\n')+'\n共 '+items.length+' 项'))return;
+ run(async()=>{let ok=0,failed=0;
+ for(const e of items){try{await tf('delete',e.path);ok++}catch(err){failed++}}
+ await browse(dir);note.textContent='已删除 '+ok+' 项，未删除 '+failed+' 项'});
+};
+$('#upload').onclick=()=>$('#pick').click();$('#folder').onclick=()=>$('#pickdir').click();
+for(const input of [$('#pick'),$('#pickdir')])input.onchange=()=>{
+ const picked=Array.from(input.files);input.value='';
+ run(async()=>{
+  const made=new Set(),existing=new Set(entries.map(e=>e.name.toLowerCase()));
+  let ok=0,skip=0;
+  for(const file of picked){
+   const parts=(file.webkitRelativePath||file.name).split('/');
+   if(existing.has(parts[0].toLowerCase())){skip++;continue}
+   let path=dir;
+   for(const part of parts.slice(0,-1)){
+    path=join(path,part);
+    if(!made.has(path)){await tf('mkdir',path);made.add(path)}
+   }
+   note.textContent='上传 '+(ok+skip+1)+' / '+picked.length+'  '+file.name;
+   await tf('upload',join(path,file.name),'',file);ok++;
+  }
+  await browse(dir);note.textContent='上传完成 '+ok+' 个，跳过同名 '+skip+' 个';
+ });
+};
+
+
 </script></html>

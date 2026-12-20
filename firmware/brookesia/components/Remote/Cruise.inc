@@ -18,6 +18,12 @@
 #include <string>
 
 extern "C" void cruise_ble(bool);
+extern "C" bool p4_card_take(void);
+extern "C" void p4_card_release(void);
+struct CardAccess {
+    bool held=p4_card_take();
+    ~CardAccess(){if(held)p4_card_release();}
+};
 #endif
 namespace cruise {
 using diagnostics::Fix;
@@ -250,6 +256,8 @@ static bool diskTile(Tile t,uint16_t *pixels,bool write){
     auto folder=desktop::folder();
     if(folder.empty()){errors++;return false;}
 #else
+    CardAccess access;
+    if(!access.held)return false;
     if(board_sdcard_mount()!=ESP_OK){errors++;return false;}
     std::string folder="/sdcard";
 #endif
@@ -374,6 +382,8 @@ static void lookup(Job &j){
 #ifdef _WIN32
     FILE *fp=fopen((desktop::folder()+"/villages.p4v").c_str(),"rb");
 #else
+    CardAccess access;
+    if(!access.held)return;
     const char *path="/sdcard/p4jk/admin/villages.p4v";
     FILE *fp=fopen(path,"rb");
     if(!fp&&board_sdcard_mount()==ESP_OK)fp=fopen(path,"rb");
