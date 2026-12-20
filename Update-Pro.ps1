@@ -1,4 +1,4 @@
-﻿param([switch]$CheckOnly,[switch]$WarmOnly,[switch]$FullFlash)
+﻿param([switch]$CheckOnly,[switch]$WarmOnly,[switch]$FullFlash,[switch]$Auto,[switch]$BuildOnly)
 $ErrorActionPreference='Stop'
 $project=Join-Path $PSScriptRoot 'firmware\brookesia'
 $sdk='C:\P4-Pro-SDK'
@@ -22,6 +22,7 @@ function Get-ProPort {
         $native+=$port
     }
     if($native.Count -eq 1){return $native[0]}
+    if($native.Count -eq 0 -and $Auto){return $null}
     throw '无法唯一识别绑定的 P4，请检查 USB TO UART 数据线和电源'
 }
 function Assert-ProIdle {
@@ -37,9 +38,10 @@ try {
     if(!$held){throw '更新窗口已经打开'}
     Write-Host '[1/4] 检查设备和工程' -ForegroundColor Cyan
     Assert-ProIdle
-    if(!$WarmOnly){
+    if(!$WarmOnly -and !$BuildOnly){
         $port=Get-ProPort
-        Write-Host "已识别 P4  $port"
+        if($port){Write-Host "已识别 P4  $port，编译通过后自动刷机"}
+        else {$BuildOnly=$true; Write-Host '未连接绑定的 P4，本次只预编译'}
     }
     Set-Location -LiteralPath $project
     if(!(Select-String -Path sdkconfig -Pattern '^CONFIG_ESP_BOARD_NAME="esp32_p4_wifi6_touch_lcd_7b"$' -Quiet) -or
@@ -101,9 +103,35 @@ try {
     Write-Host ('环境准备耗时 {0:N1} 秒' -f $started.Elapsed.TotalSeconds)
     if($CheckOnly -or $WarmOnly){Write-Host '检查通过，未编译、未刷机'} else {
         Write-Host '[3/4] 增量编译，请查看 [已完成/总数]' -ForegroundColor Cyan
-        & $py $idf build
+        $ready=Join-Path $dir 'prebuilt.txt'
+        $head=git rev-parse HEAD
+        if($LASTEXITCODE){throw '无法检查源码版本'}
+        $state=git status --porcelain --untracked-files=normal -- .
+        if($LASTEXITCODE){throw '无法检查工作区'}
+        if($Auto -and $state){throw '固件目录有未提交内容，停止自动更新'}
+        $fingerprint="$head|$((Get-FileHash sdkconfig).Hash)|$key"
+        $reuse=!$state -and (Test-Path $ready) -and (Test-Path build\build.ninja) -and
+               (Test-Path build\CMakeCache.txt) -and ([IO.File]::ReadAllText($ready) -ceq $fingerprint)
+        [IO.File]::WriteAllText($ready,'')
+        if($reuse){
+            Write-Host '命中预编译记录，使用 Ninja 检查依赖并补编变化文件'
+            & ninja.exe -C build
+        } else {
+            & $py $idf build
+        }
         if($LASTEXITCODE){throw '编译失败，未刷机'}
         if(!(Select-String -Path build\flash_args -Pattern '^0x1400000\s+.*cn22\.asset\s*$' -Quiet)){throw '刷机清单缺少字库，请检查分区配置'}
+        $currentHead=git rev-parse HEAD
+        if($LASTEXITCODE -or $currentHead -ne $head){throw '编译期间版本发生变化，已停止'}
+        $after=git status --porcelain --untracked-files=normal -- .
+        if($LASTEXITCODE -or (!$state -and $after)){throw '编译期间工程发生变化，已停止'}
+        if(!$state -and !$after -and $fingerprint -ceq "$head|$((Get-FileHash sdkconfig).Hash)|$key"){
+            [IO.File]::WriteAllText($ready,$fingerprint)
+        }
+        if($BuildOnly){
+            Write-Host '预编译完成。接板后双击一键更新即可。' -ForegroundColor Green
+            exit 0
+        }
         Assert-ProIdle
         if((Get-ProPort) -ne $port){throw '设备或串口发生变化，请重新运行'}
         $manifest=Get-Content build\flasher_args.json -Raw | ConvertFrom-Json
