@@ -322,6 +322,45 @@ lv_obj_t *mapBadge(lv_align_t anchor,int x,int y){
     lv_obj_align(box,anchor,x,y);
     return box;
 }
+void speedDigits(const char *num){
+    using namespace Gdiplus;
+    static uint32_t data[120][160];
+    static lv_image_dsc_t face{};
+    wchar_t digits[8]{};
+    MultiByteToWideChar(CP_UTF8,0,num,-1,digits,8);
+    Bitmap bitmap(160,120,640,PixelFormat32bppRGB,(BYTE*)data);
+    Graphics g(&bitmap);
+    g.Clear(Color(255,(dark>>16)&255,(dark>>8)&255,dark&255));
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    FontFamily family(L"Segoe UI");
+    GraphicsPath path;
+    path.AddString(digits,-1,&family,FontStyleBold,84.f,PointF(0,0),StringFormat::GenericTypographic());
+    RectF bounds;
+    path.GetBounds(&bounds);
+    if(bounds.Width<=0||bounds.Height<=0){
+        label(root,75,111,num,ink,&lv_font_montserrat_32);
+        label(root,75,188,"km/h",0x13bfff);
+        return;
+    }
+    float scale=std::min(142.f/bounds.Width,64.f/bounds.Height);
+    if(num[0]=='-')scale=1.f;
+    g.TranslateTransform(80.f-scale*(bounds.X+bounds.Width/2),38.f-scale*(bounds.Y+bounds.Height/2));
+    g.ScaleTransform(scale,scale);
+    SolidBrush brush(Color(255,245,250,255));
+    g.FillPath(&brush,&path);
+    g.ResetTransform();
+    path.Reset();
+    path.AddString(L"km/h",-1,&family,FontStyleBold,26.f,PointF(0,0),StringFormat::GenericTypographic());
+    path.GetBounds(&bounds);
+    g.TranslateTransform(80.f-bounds.X-bounds.Width/2,102.f-bounds.Y-bounds.Height/2);
+    brush.SetColor(Color(255,19,191,255));
+    g.FillPath(&brush,&path);
+    face.header.magic=LV_IMAGE_HEADER_MAGIC;face.header.cf=LV_COLOR_FORMAT_XRGB8888;
+    face.header.w=160;face.header.h=120;face.header.stride=640;
+    face.data_size=sizeof data;face.data=(uint8_t*)data;
+    auto display=lv_image_create(root);
+    lv_image_set_src(display,&face);lv_obj_set_pos(display,23,101);
+}
 void map(){
     tree=lv_image_create(root);
     tile.header.magic=LV_IMAGE_HEADER_MAGIC;tile.header.cf=LV_COLOR_FORMAT_XRGB8888;
@@ -336,11 +375,11 @@ void map(){
     },LV_EVENT_PRESSING,nullptr);
     paint();
     status=label(root,18,9,"");
-    panel(root,18,64,183,125,dark);
-    label(root,36,77,"车速",muted);label(root,102,138,"km/h",muted);
+    auto speedCard=panel(root,18,64,170,174,dark);
+    lv_obj_set_style_radius(speedCard,28,0);
     char num[40]="--";
     if(gps())snprintf(num,sizeof num,"%d",state==Moving?sensors[1].value:0);
-    label(root,36,124,num,ink,&lv_font_montserrat_32);
+    speedDigits(num);
     auto heading=mapBadge(LV_ALIGN_TOP_RIGHT,-18,64);
     const char* dirs[]={"北","东北","东","东南","南","西南","西","西北"};
     int h=sensors[0].value;
