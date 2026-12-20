@@ -379,10 +379,12 @@ void paint(){
     g.ScaleTransform(zoom/100.f,zoom/100.f);
     g.TranslateTransform(-9.f,0.f);
     SolidBrush block(col(day?0xf6f4ed:style==1?0x304938:0x21394b)),park(col(day?0x9fdbb3:0x10483e));
-    for(int x=-18;x<18;x++)for(int y=-15;y<15;y++){
+    const int extent=100000/zoom+350;
+    const int stride=zoom<24?4:zoom<45?2:1;
+    for(int x=-extent/106-stride;x<=extent/106;x+=stride)for(int y=-extent/74-stride;y<=extent/74;y+=stride){
         int xx=x*106+12, yy=y*74+8;
-        g.FillRectangle((x+y)%9?&block:&park,xx,yy,90,58);
-        if(style==1)for(int j=0;j<4;j++)g.FillRectangle(&park,xx+6+20*j,yy+6,11,44);
+        g.FillRectangle((x+y)%9?&block:&park,xx,yy,106*stride-16,74*stride-16);
+        if(style==1&&stride==1)for(int j=0;j<4;j++)g.FillRectangle(&park,xx+6+20*j,yy+6,11,44);
     }
     if(style==2){
         Pen contour(col(0x39605a),2);
@@ -391,17 +393,17 @@ void paint(){
     auto road=[&](int x1,int y1,int x2,int y2,float width,int rgb){
         Pen p(col(rgb),width);g.DrawLine(&p,x1,y1,x2,y2);
     };
-    for(int i=-7;i<=7;i++){
-        road(-1500,i*222+6,1500,i*222+6,8,0x354f64);
-        road(i*318+4,-900,i*318+4,900,9,0x354f64);
+    for(int i=-extent/222;i<=extent/222;i++){
+        road(-extent,i*222+6,extent,i*222+6,8,0x354f64);
+        road(i*318+4,-extent,i*318+4,extent,9,0x354f64);
     }
     Pen river(col(0x0a5978),62);
     g.DrawBezier(&river,-1500,240,-370,-640,-315,660,1500,80);
-    road(-1500,290,1500,-670,22,0x56687b);
-    road(-1500,-146,1500,-146,31,0x53697e);
-    road(-1500,-146,1500,-146,2,0x95a1a6);
-    road(0,-920,0,920,51,0x5e7485);
-    road(0,-920,0,920,43,0x304459);
+    road(-extent,extent*32/100-190,extent,-extent*32/100-190,22,0x56687b);
+    road(-extent,-146,extent,-146,31,0x53697e);
+    road(-extent,-146,extent,-146,2,0x95a1a6);
+    road(0,-extent,0,extent,51,0x5e7485);
+    road(0,-extent,0,extent,43,0x304459);
     for(int y=-900;y<900;y+=24)road(-10,y,-10,y+11,2,0x7792a7);
     if(trail){road(9,0,9,920,13,0x114788);road(9,0,9,920,7,0x31bffa);}
     if(names){
@@ -696,10 +698,12 @@ void menu(){
         },LV_EVENT_VALUE_CHANGED,flags[i]);
     }
 }
-constexpr int zoomSteps[]={60,70,80,100,120,140,160,180};
+constexpr int zoomSteps[]={12,14,16,18,21,24,28,32,36,41,47,53,60,70,80,100,120,140,160,180};
+constexpr int lastZoomIndex=sizeof(zoomSteps)/sizeof(zoomSteps[0])-1;
+static_assert(zoomSteps[13-1]==60 && zoomSteps[15-1]==80);
 int zoomIndex(){
     int i=0;
-    while(i<7 && zoom*2>=zoomSteps[i]+zoomSteps[i+1])++i;
+    while(i<lastZoomIndex && zoom*2>=zoomSteps[i]+zoomSteps[i+1])++i;
     return i;
 }
 lv_obj_t *zoomBadge,*zoomText,*zoomLevel;
@@ -707,8 +711,8 @@ lv_timer_t *zoomHide=nullptr;
 void applyZoom(int index){
     zoom=zoomSteps[index];
     paint();
-    lv_label_set_text_fmt(zoomLevel,"Z%d",13+index);
-    lv_label_set_text_fmt(zoomText,"缩放 %d 级",13+index);
+    lv_label_set_text_fmt(zoomLevel,"Z%d",1+index);
+    lv_label_set_text_fmt(zoomText,"缩放 %d 级",1+index);
     lv_obj_remove_flag(zoomBadge,LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(zoomBadge);
     lv_timer_reset(zoomHide);
@@ -716,7 +720,7 @@ void applyZoom(int index){
 }
 void changeZoom(int delta){
     manualUntil=GetTickCount64()+30000;
-    applyZoom(std::clamp(zoomIndex()+delta,0,7));
+    applyZoom(std::clamp(zoomIndex()+delta,0,lastZoomIndex));
 }
 constexpr int speedLevel(int speed){
     return speed<=0?17:speed<=30?16:speed<=60?15:speed<=90?14:13;
@@ -731,7 +735,7 @@ void followZoom(){
     if(now-stableSince>=5000)stableLevel=target;
     if(screen!=Map||!stableLevel||now<manualUntil)return;
     int level=stableLevel+(junctionKm>distanceKm&&stableLevel<17?1:0);
-    if(level!=13+zoomIndex())applyZoom(level-13);
+    if(level!=1+zoomIndex())applyZoom(level-1);
 }
 void toolbar(){
     int x=wide?943:674;
@@ -754,7 +758,7 @@ void toolbar(){
     for(int v:{11,40}){stroke(b,28,v,3,9);stroke(b,v,28,9,3);}
     stroke(b,27,27,6,6);
     zoomLevel=label(root,x+10,450,"");
-    lv_label_set_text_fmt(zoomLevel,"Z%d",13+zoomIndex());
+    lv_label_set_text_fmt(zoomLevel,"Z%d",1+zoomIndex());
     zoomBadge=panel(root,x-150,259,138,48,dark);
     zoomText=label(zoomBadge,0,0,"",mint);
     lv_obj_center(zoomText);
