@@ -128,14 +128,65 @@ void metrics(){
     }
     MEMORYSTATUSEX m{sizeof m};if(GlobalMemoryStatusEx(&m))ram=m.dwMemoryLoad;
 }
+static uint32_t strip[44][1024];
+static lv_image_dsc_t stripImage{};
+void createStatus(){
+    stripImage.header.magic=LV_IMAGE_HEADER_MAGIC;
+    stripImage.header.cf=LV_COLOR_FORMAT_XRGB8888;
+    stripImage.header.w=1024;stripImage.header.h=44;stripImage.header.stride=4096;
+    stripImage.data_size=sizeof strip;stripImage.data=(uint8_t*)strip;
+    status=lv_image_create(root);lv_image_set_src(status,&stripImage);
+}
+void drawStatus(){
+    using namespace Gdiplus;
+    Bitmap bitmap(1024,44,4096,PixelFormat32bppRGB,(BYTE*)strip);
+    Graphics g(&bitmap);
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+    auto rgb=[](int v){return Color(255,v>>16,(v>>8)&255,v&255);};
+    constexpr int white=0xf6faff,sky=0x19bfff,track=0x253d56;
+    g.Clear(rgb(0x0c1929));
+    FontFamily latin(L"Segoe UI"),cn(L"Microsoft YaHei");
+    auto text=[&](float x,float y,const wchar_t*s,int size,int tint,bool bold,bool right=false,bool chinese=false){
+        Gdiplus::Font font(chinese?&cn:&latin,(float)size,bold?FontStyleBold:FontStyleRegular,UnitPixel);
+        StringFormat fmt;fmt.SetAlignment(right?StringAlignmentFar:StringAlignmentNear);
+        fmt.SetLineAlignment(StringAlignmentCenter);SolidBrush brush(rgb(tint));
+        g.DrawString(s,-1,&font,PointF(x,y),&fmt,&brush);
+    };
+    SYSTEMTIME now;GetLocalTime(&now);
+    wchar_t value[24];swprintf_s(value,L"%02d:%02d",now.wHour,now.wMinute);
+    text(2,21,value,25,white,true);
+    Point arrow[]={{92,10},{100,31},{92,27},{84,31}};
+    SolidBrush nav(rgb(gps()?sky:muted)),dot(rgb(tracking&&gps()?0xff6273:muted));
+    g.FillPolygon(&nav,arrow,4);
+    text(105,22,!gps()?L"未定位":mobile()?L"手机 GPS":L"模拟 GPS",16,white,true,false,true);
+    g.FillEllipse(&dot,199,16,11,11);
+    text(215,22,!tracking?L"关闭":gps()?L"记录":L"暂停",16,muted,false,false,true);
+    const int edges[]={275,386,499,638,753,843};
+    const wchar_t *names[]={L"CPU",L"RAM",L"PSRAM",L"Flash",L"TF"};
+    const int usage[]={cpu,ram,-1,-1,-1};
+    for(int i=0;i<5;i++){
+        const int x=edges[i],end=edges[i+1]-17,n=usage[i];
+        text(x,20,names[i],16,muted,false);
+        if(n>=0)swprintf_s(value,L"%d%%",n);else wcscpy_s(value,L"--");
+        text(end+3,19,value,20,white,true,true);
+        Pen bar(rgb(track),3);bar.SetLineCap(LineCapRound,LineCapRound,DashCapRound);
+        g.DrawLine(&bar,x,35,end,35);
+        if(n>0){bar.SetColor(rgb(i%2?mint:sky));g.DrawLine(&bar,x,35,x+(end-x)*n/100,35);}
+    }
+    Pen signal(rgb(muted),3);signal.SetLineCap(LineCapRound,LineCapRound,DashCapRound);
+    for(int r:{19,12,5})g.DrawArc(&signal,856-r,31-r,2*r,2*r,225.f,90.f);
+    text(880,22,L"--",18,muted,false);
+    text(968,22,L"--",20,white,true,true);
+    Pen shell(rgb(muted),2);g.DrawRectangle(&shell,976,14,32,16);
+    SolidBrush cap(rgb(muted));g.FillRectangle(&cap,1011,18,3,8);
+    Pen divider(rgb(track));g.DrawLine(&divider,0,43,1023,43);
+    lv_obj_invalidate(status);
+}
 void update(){
     if(screen==Rest)drawRest();
     if(screen==Map||screen==Rest||screen==Guard||screen==Trip||screen==Attitude){
-        SYSTEMTIME now;GetLocalTime(&now);
-        char a[16]="--",b[16]="--";
-        if(cpu>=0)snprintf(a,sizeof a,"%d%%",cpu);
-        if(ram>=0)snprintf(b,sizeof b,"%d%%",ram);
-        lv_label_set_text_fmt(status,"%02d:%02d     PC   CPU %s    RAM %s    PSRAM --    Flash --    TF --     %s    Wi-Fi --",now.wHour,now.wMinute,a,b,!gps()?"定位中断":mobile()?"手机模拟":"GPS 模拟");
+        drawStatus();
     }
     if(screen==Map||screen==Reminder){
         if(screen==Reminder){
@@ -480,7 +531,7 @@ void background(){
     tile.header.w=1024;tile.header.h=556;tile.header.stride=4096;
     tile.data_size=sizeof pixels;tile.data=(uint8_t*)pixels;
     tree=lv_image_create(root);lv_image_set_src(tree,&tile);lv_obj_set_pos(tree,0,44);
-    status=label(root,18,9,"");
+    createStatus();
 }
 void top(Canvas &d,const wchar_t* title,const wchar_t* subtitle){
     d.text(20,36,title,28);d.text(185,37,subtitle,17,muted);
@@ -749,7 +800,7 @@ void map(){
         dx=std::clamp(dx+v.x,-410,410);dy=std::clamp(dy+v.y,-245,245);paint();
     },LV_EVENT_PRESSING,nullptr);
     paint();
-    status=label(root,18,9,"");
+    createStatus();
     char num[40]="--";
     if(gps())snprintf(num,sizeof num,"%d",state==Moving?sensors[1].value:0);
     speedDigits(num);
