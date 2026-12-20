@@ -687,7 +687,7 @@ void northDial(lv_obj_t *parent,int heading,bool online){
     dial.header.magic=LV_IMAGE_HEADER_MAGIC;dial.header.cf=LV_COLOR_FORMAT_XRGB8888;
     dial.header.w=88;dial.header.h=88;dial.header.stride=352;
     dial.data_size=sizeof buffer;dial.data=(uint8_t*)buffer;
-    auto icon=lv_image_create(parent);lv_image_set_src(icon,&dial);lv_obj_set_pos(icon,81,32);
+    auto icon=lv_image_create(parent);lv_image_set_src(icon,&dial);lv_obj_set_pos(icon,81,12);
 }
 struct StationSpec {int peakKW;enum Access{Unknown,Allowed,Denied} access;};
 constexpr StationSpec demoStations[]={{480,StationSpec::Allowed},{180,StationSpec::Denied}};
@@ -704,13 +704,12 @@ void stationSpec(lv_obj_t *box,int i,int x,int y,bool full){
 void sidebar(const char*dir,int h){
     auto p=panel(root,754,44,270,556,0x0c1929);
     lv_obj_set_style_radius(p,0,0);
-    label(p,18,5,"车头方向",muted);label(p,161,5,"九轴模拟",muted);
     auto name=label(p,0,0,sensors[0].online?dir:"--");
-    lv_obj_set_pos(name,sensors[0].online&&strlen(dir)>3?18:29,63);
+    lv_obj_set_pos(name,sensors[0].online&&strlen(dir)>3?18:29,43);
     northDial(p,h,sensors[0].online);
     char deg[24]="--";if(sensors[0].online)snprintf(deg,sizeof deg,"%03d°",h);
-    label(p,187,63,deg,0x13bfff);
-    label(p,90,119,"车头向上",muted);
+    label(p,187,43,deg,0x13bfff);
+    label(p,90,106,"车头向上",muted);
     panel(p,17,145,236,1,0x243b52);
     label(p,18,151,"前方充电站");label(p,195,151,"模拟",muted);
     for(int i=0;i<2;i++){
