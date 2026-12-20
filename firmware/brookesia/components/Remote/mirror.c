@@ -24,7 +24,7 @@ static SemaphoreHandle_t ready,gate;
 static bool request;
 static uint8_t *pixels;
 static atomic_int failures;
-static _Atomic(const char *) state="Off";
+static _Atomic(const char *) state="已关闭";
 #define RAW (1024*600*2)
 #define JPEG_LIMIT (512*1024)
 
@@ -37,11 +37,11 @@ static bool address(esp_netif_ip_info_t *ip)
 void mirror_info(char *out,size_t size)
 {
     esp_netif_ip_info_t ip;
-    if (!enabled) snprintf(out,size,"%s",starting?"Please wait...":atomic_load(&state));
-    else if (failures>=5) snprintf(out,size,"Locked - stop and restart");
-    else if (!address(&ip)) snprintf(out,size,"Connect Wi-Fi in Settings");
+    if (!enabled) snprintf(out,size,"%s",starting?"请稍候...":atomic_load(&state));
+    else if (failures>=5) snprintf(out,size,"已锁定，请关闭后重新开启");
+    else if (!address(&ip)) snprintf(out,size,"请先在设置中连接无线网络");
     else snprintf(out,size,"http://" IPSTR ":8091/\n%s%s",IP2STR(&ip.ip),
-        paired?"Paired  /  Stop to disconnect":"Pairing code   ",paired?"":pin);
+        paired?"已配对，停止即可断开":"配对码   ",paired?"":pin);
 }
 
 // LVGL and all screenshots stay on the display thread. The HTTP task owns the buffers.
@@ -138,7 +138,7 @@ static void change(void *arg)
     if (server) {
         httpd_stop(server); server=NULL;
         free(in); free(out); in=out=NULL;
-        paired=false; input_release(); state="Off";
+        paired=false; input_release(); state="已关闭";
     } else {
         if (!gate) gate=xSemaphoreCreateMutex();
         if (!ready) ready=xSemaphoreCreateBinary();
@@ -153,7 +153,7 @@ static void change(void *arg)
             failures=0; paired=false; last=now_ms(); enabled=true;
         } else {
             if (server) httpd_stop(server);
-            server=NULL; state="Server unavailable";
+            server=NULL; state="镜像服务不可用";
         }
     }
     starting=false;
@@ -165,9 +165,9 @@ void mirror_toggle(void)
     if (enabled) enabled=false;
     else {
         esp_netif_ip_info_t ip;
-        if (!address(&ip)) {state="Connect Wi-Fi in Settings"; starting=false; return;}
+        if (!address(&ip)) {state="请先在设置中连接无线网络"; starting=false; return;}
     }
     if (xTaskCreate(change,"mirror",4096,NULL,3,NULL)!=pdPASS) {
-        enabled=server!=NULL; state="Low memory"; starting=false;
+        enabled=server!=NULL; state="内存不足"; starting=false;
     }
 }

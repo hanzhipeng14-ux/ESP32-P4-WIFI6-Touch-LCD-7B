@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lvgl.h"
+extern "C" const lv_font_t *p4_font();
 
 namespace esp_brookesia::apps::settings_ui {
 
@@ -80,7 +81,7 @@ inline lv_obj_t *create_header(
     lv_obj_t *title_label = lv_label_create(header);
     lv_label_set_text(title_label, title);
     lv_label_set_long_mode(title_label, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_style_text_font(title_label, &lv_font_montserrat_30, LV_PART_MAIN);
+    lv_obj_set_style_text_font(title_label, p4_font(), LV_PART_MAIN);
     lv_obj_set_style_text_color(title_label, lv_color_hex(COLOR_PRIMARY_TEXT), LV_PART_MAIN);
 
     lv_obj_update_layout(page);
@@ -135,11 +136,11 @@ inline void init_list_styles(
     lv_style_set_radius(&row, 6);
     lv_style_set_bg_color(&row, lv_color_hex(COLOR_SURFACE));
     lv_style_set_bg_opa(&row, LV_OPA_COVER);
-    lv_style_set_text_font(&row, &lv_font_montserrat_26);
+    lv_style_set_text_font(&row, p4_font());
     lv_style_set_text_color(&row, lv_color_hex(COLOR_PRIMARY_TEXT));
 
     lv_style_init(&section);
-    lv_style_set_text_font(&section, &lv_font_montserrat_20);
+    lv_style_set_text_font(&section, p4_font());
     lv_style_set_text_color(&section, lv_color_hex(COLOR_SECONDARY_TEXT));
     lv_style_set_bg_color(&section, lv_color_hex(COLOR_BACKGROUND));
     lv_style_set_bg_opa(&section, LV_OPA_TRANSP);
@@ -202,7 +203,7 @@ inline lv_obj_t *add_info_row(
     lv_label_set_text(name_label, name);
     lv_label_set_long_mode(name_label, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_flex_grow(name_label, 1);
-    lv_obj_set_style_text_font(name_label, &lv_font_montserrat_24, LV_PART_MAIN);
+    lv_obj_set_style_text_font(name_label, p4_font(), LV_PART_MAIN);
     lv_obj_set_style_text_color(name_label, lv_color_hex(COLOR_PRIMARY_TEXT), LV_PART_MAIN);
 
     lv_obj_t *value_label = lv_label_create(row);
@@ -210,7 +211,7 @@ inline lv_obj_t *add_info_row(
     lv_label_set_long_mode(value_label, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_width(value_label, lv_pct(52));
     lv_obj_set_style_text_align(value_label, LV_TEXT_ALIGN_RIGHT, LV_PART_MAIN);
-    lv_obj_set_style_text_font(value_label, &lv_font_montserrat_20, LV_PART_MAIN);
+    lv_obj_set_style_text_font(value_label, p4_font(), LV_PART_MAIN);
     lv_obj_set_style_text_color(value_label, lv_color_hex(COLOR_SECONDARY_TEXT), LV_PART_MAIN);
     return row;
 }

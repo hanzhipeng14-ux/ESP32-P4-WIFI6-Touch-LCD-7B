@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "esp_brookesia_systems_internal.h"
+extern "C" const lv_font_t *p4_font();
+extern "C" const char *p4_title(const char *);
 #if !ESP_BROOKESIA_PHONE_APP_LAUNCHER_ENABLE_DEBUG_LOG
 #   define ESP_BROOKESIA_UTILS_DISABLE_DEBUG_LOG
 #endif
@@ -91,7 +93,7 @@ bool AppLauncherIcon::begin(lv_obj_t *parent)
     lv_obj_add_event_cb(icon_image_obj.get(), onIconTouchEventCallback, LV_EVENT_CLICKED, this);
     // Name
     lv_obj_add_style(name_label.get(), _system_context.getDisplay().getCoreContainerStyle(), 0);
-    lv_label_set_text_static(name_label.get(), _info.name);
+    lv_label_set_text_static(name_label.get(), p4_title(_info.name));
 
     /* Save objects */
     _main_obj = main_obj;
@@ -155,7 +157,7 @@ bool AppLauncherIcon::updateByNewData(void)
     // Icon
     lv_obj_set_size(_icon_main_obj.get(), _data.image.default_size.width, _data.image.default_size.height);
     // Label
-    lv_obj_set_style_text_font(_name_label.get(), (lv_font_t *)_data.label.text_font.font_resource, 0);
+    lv_obj_set_style_text_font(_name_label.get(), p4_font(), 0);
     lv_obj_set_style_text_color(_name_label.get(), lv_color_hex(_data.label.text_color.color), 0);
     lv_obj_set_style_text_opa(_name_label.get(), _data.label.text_color.opacity, 0);
     // Image

@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "esp_brookesia_systems_internal.h"
+extern "C" const lv_font_t *p4_font();
+extern "C" const char *p4_title(const char *);
 #if !ESP_BROOKESIA_PHONE_RECENTS_SCREEN_ENABLE_DEBUG_LOG
 #   define ESP_BROOKESIA_UTILS_DISABLE_DEBUG_LOG
 #endif
@@ -88,7 +90,7 @@ bool RecentsScreenSnapshot::begin(lv_obj_t *parent)
     lv_img_set_src(title_icon.get(), _conf.icon_image_resource);
     // Tile label
     lv_obj_add_style(title_label.get(), _system_context.getDisplay().getCoreContainerStyle(), 0);
-    lv_label_set_text_static(title_label.get(), _conf.name);
+    lv_label_set_text_static(title_label.get(), p4_title(_conf.name));
     // Snapshot
     lv_obj_add_style(snapshot_obj.get(), _system_context.getDisplay().getCoreContainerStyle(), 0);
     lv_obj_align(snapshot_obj.get(), LV_ALIGN_BOTTOM_MID, 0, 0);
@@ -179,7 +181,7 @@ bool RecentsScreenSnapshot::updateByNewData(void)
     lv_obj_set_size(_title_icon.get(), _data.title.icon_size.width, _data.title.icon_size.height);
     lv_obj_refr_size(_title_icon.get());
     // Title label
-    lv_obj_set_style_text_font(_title_label.get(), (lv_font_t *)_data.title.text_font.font_resource, 0);
+    lv_obj_set_style_text_font(_title_label.get(), p4_font(), 0);
     lv_obj_set_style_text_color(_title_label.get(), lv_color_hex(_data.title.text_color.color), 0);
     lv_obj_set_style_text_opa(_title_label.get(), _data.title.text_color.opacity, 0);
     // Snapshot

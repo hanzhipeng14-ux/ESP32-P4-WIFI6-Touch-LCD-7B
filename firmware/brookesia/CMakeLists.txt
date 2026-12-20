@@ -18,3 +18,5 @@ endif()
 #         $<$<COMPILE_LANGUAGE:CXX>:-Wno-error=deprecated-variadic-comma-omission>
 #     )
 # endif()
+
+esptool_py_flash_to_partition(flash cnfont "${CMAKE_CURRENT_SOURCE_DIR}/components/Remote/cn22.asset")

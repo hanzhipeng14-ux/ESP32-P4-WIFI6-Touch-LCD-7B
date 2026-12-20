@@ -36,7 +36,7 @@ namespace esp_brookesia::apps
         lv_obj_clean(lv_scr_act());
 
         page_root = settings_ui::create_page(lv_scr_act(), Settings::requestInstance()->getContentTopInset());
-        settings_ui::create_header(page_root, "Sound", [](lv_event_t *e) {
+        settings_ui::create_header(page_root, "声音", [](lv_event_t *e) {
             (void)e;
             lv_async_call([](void *param) {
                 (void)param;
@@ -58,8 +58,8 @@ namespace esp_brookesia::apps
         lv_obj_clear_flag(slider_container, LV_OBJ_FLAG_SCROLLABLE);
 
         lv_obj_t *title = lv_label_create(slider_container);
-        lv_label_set_text(title, "Media volume");
-        lv_obj_set_style_text_font(title, &lv_font_montserrat_24, LV_PART_MAIN);
+        lv_label_set_text(title, "媒体音量");
+        lv_obj_set_style_text_font(title, p4_font(), LV_PART_MAIN);
         lv_obj_set_style_text_color(title, lv_color_hex(settings_ui::COLOR_PRIMARY_TEXT), LV_PART_MAIN);
         lv_obj_align(title, LV_ALIGN_TOP_LEFT, 0, 0);
 
@@ -70,7 +70,7 @@ namespace esp_brookesia::apps
 
         label = lv_label_create(slider_container);
         lv_label_set_text_fmt(label, "%lu%%", static_cast<unsigned long>(value));
-        lv_obj_set_style_text_font(label, &lv_font_montserrat_22, LV_PART_MAIN);
+        lv_obj_set_style_text_font(label, p4_font(), LV_PART_MAIN);
         lv_obj_set_style_text_color(label, lv_color_hex(settings_ui::COLOR_ACCENT), LV_PART_MAIN);
         lv_obj_align(label, LV_ALIGN_TOP_RIGHT, 0, 1);
 

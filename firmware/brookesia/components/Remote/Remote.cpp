@@ -11,6 +11,7 @@
 #include <memory>
 #include <atomic>
 
+extern "C" const lv_font_t *p4_font();
 LV_IMG_DECLARE(remote_icon);
 namespace {
 struct Move {int x,y,down; bool absolute; int wheel=0;};
@@ -70,10 +71,21 @@ static lv_obj_t *field(lv_obj_t *o) {
     return nullptr;
 }
 
-static void read_pointer(lv_indev_t *,lv_indev_data_t *d) {
+static lv_indev_read_cb_t panel_read;
+static void read_pointer(lv_indev_t *dev,lv_indev_data_t *d) {
     static int x=512,y=300;
     static bool down=false,phone=false;
     static int64_t updated=0;
+    // Brookesia polls the original touch device. Keep one owner until release.
+    static bool panel_down=false;
+    if (panel_read && !masked && !down && (panel_down || !uxQueueMessagesWaiting(moves))) {
+        panel_read(dev,d);
+        if (panel_down || d->state==LV_INDEV_STATE_PRESSED) {
+            panel_down=d->state==LV_INDEV_STATE_PRESSED;
+            lv_obj_add_flag(cursor,LV_OBJ_FLAG_HIDDEN);
+            return;
+        }
+    }
     Move m;
     if (release_now.exchange(false)) { xQueueReset(moves); down=false; }
     if (xQueueReceive(moves,&m,0)) {
@@ -95,22 +107,28 @@ static void read_pointer(lv_indev_t *,lv_indev_data_t *d) {
             }
         }
         if (phone) lv_obj_add_flag(cursor,LV_OBJ_FLAG_HIDDEN);
-        else lv_obj_remove_flag(cursor,LV_OBJ_FLAG_HIDDEN);
+        else {
+            lv_obj_set_pos(cursor,x,y);
+            lv_obj_remove_flag(cursor,LV_OBJ_FLAG_HIDDEN);
+        }
     }
     if (phone && esp_timer_get_time()-updated>1500000) down=false;
     d->point.x=x; d->point.y=y;
     d->state=down?LV_INDEV_STATE_PRESSED:LV_INDEV_STATE_RELEASED;
-    d->continue_reading=uxQueueMessagesWaiting(moves)>0;
+    // Let the desktop gesture timer see a held press before processing a queued release.
+    Move next{};
+    d->continue_reading=xQueuePeek(moves,&next,0) && (!down || next.down);
 }
 extern "C" void remote_start() {
-    moves=xQueueCreate(32,sizeof(Move));
+    moves=xQueueCreate(128,sizeof(Move));
     keys=xQueueCreate(8,sizeof(Key));
     if (!moves || !keys) return;
     for (auto i=lv_indev_get_next(nullptr);i;i=lv_indev_get_next(i))
         if (lv_indev_get_type(i)==LV_INDEV_TYPE_POINTER) { physical=i; break; }
-    auto in=lv_indev_create();
+    auto in=physical ? physical : lv_indev_create();
     if (!in) return;
-    lv_indev_set_type(in,LV_INDEV_TYPE_POINTER);
+    if (physical) panel_read=lv_indev_get_read_cb(physical);
+    else lv_indev_set_type(in,LV_INDEV_TYPE_POINTER);
     lv_indev_set_read_cb(in,read_pointer);
     cursor=lv_obj_create(lv_layer_sys());
     lv_obj_remove_style_all(cursor);
@@ -122,10 +140,10 @@ extern "C" void remote_start() {
     lv_obj_set_style_border_width(cursor,3,0);
     lv_obj_remove_flag(cursor,LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(cursor,LV_OBJ_FLAG_HIDDEN);
-    lv_indev_set_cursor(in,cursor);
+    lv_obj_remove_flag(cursor,LV_OBJ_FLAG_SCROLLABLE);
     lv_timer_create([](lv_timer_t *){
         Key k;
-        if (masked && usb_count()<=0 && physical) {lv_indev_enable(physical,true); masked=false;}
+        if (masked && usb_count()<=0 && physical) {masked=false;}
         if (xQueueReceive(keys,&k,0)) {
             auto a=field(lv_layer_top());
             if (!a) a=field(lv_screen_active());
@@ -144,10 +162,12 @@ namespace esp_brookesia::apps {
 class Remote final: public systems::phone::App {
     lv_obj_t *page=nullptr,*info=nullptr,*ble=nullptr,*usb=nullptr;
     lv_timer_t *timer=nullptr;
-    lv_obj_t *label(int x,int y,const char *s,int size=20) {
+    lv_obj_t *label(int x,int y,const char *s) {
         auto o=lv_label_create(page);
-        lv_obj_set_style_text_font(o,size==30?&lv_font_montserrat_30:&lv_font_montserrat_20,0);
+        lv_obj_set_style_text_font(o,p4_font(),0);
         lv_obj_set_style_text_color(o,lv_color_hex(0xe4f4ff),0);
+        lv_obj_set_width(o,665);
+        lv_label_set_long_mode(o,LV_LABEL_LONG_MODE_CLIP);
         lv_label_set_text(o,s);
         lv_obj_set_pos(o,x,y);
         return o;
@@ -159,15 +179,15 @@ class Remote final: public systems::phone::App {
         lv_obj_set_style_bg_color(o,lv_color_hex(0x155bcd),0);
         lv_obj_add_event_cb(o,cb,LV_EVENT_CLICKED,this);
         auto l=lv_label_create(o); lv_label_set_text(l,s);
-        lv_obj_set_style_text_font(l,&lv_font_montserrat_18,0);
+        lv_obj_set_style_text_font(l,p4_font(),0);
         lv_obj_center(l);
     }
     void refresh() {
         char buf[256];
         mirror_info(buf,sizeof(buf)); lv_label_set_text(info,buf);
         ble_info(buf,sizeof(buf)); lv_label_set_text(ble,buf);
-        snprintf(buf,sizeof(buf),"USB HID: %d    Pointer: %d%%    Touch: %s",usb_count(),speed,masked?"Off":"On");
-        lv_label_set_text(usb,usb_count()<0?"USB host unavailable":buf);
+        snprintf(buf,sizeof(buf),"USB 设备 %d    指针 %d%%    触屏 %s",usb_count(),speed,masked?"已关闭":"已开启");
+        lv_label_set_text(usb,usb_count()<0?"USB 主机不可用":buf);
     }
 public:
     Remote():App("Remote",&remote_icon,true,false,false) {}
@@ -192,22 +212,22 @@ public:
         lv_obj_set_style_bg_grad_color(page,lv_color_hex(0x102f58),0);
         lv_obj_set_style_bg_grad_dir(page,LV_GRAD_DIR_HOR,0);
         lv_obj_set_style_bg_opa(page,255,0);
-        label(44,30,"Remote Control",30);
-        button(830,20,148,"Home",[](lv_event_t *e){static_cast<Remote*>(lv_event_get_user_data(e))->back();});
-        label(44,103,"01    Screen mirror");
+        label(44,30,"远程控制");
+        button(830,20,148,"返回桌面",[](lv_event_t *e){static_cast<Remote*>(lv_event_get_user_data(e))->back();});
+        label(44,103,"01    屏幕镜像");
         info=label(44,142,"");
-        button(733,123,245,"Start / Stop",[](lv_event_t *){mirror_toggle();});
-        label(44,234,"02    Bluetooth LE");
-        ble=label(44,278,"");
-        button(733,233,245,"Scan devices",[](lv_event_t *){ble_scan();});
+        button(733,123,245,"开启 / 停止",[](lv_event_t *){mirror_toggle();});
+        label(44,234,"02    低功耗蓝牙");
+        ble=label(44,268,"");
+        button(733,233,245,"扫描设备",[](lv_event_t *){ble_scan();});
         button(733,303,110,"1",[](lv_event_t *){ble_choose(0);});
         button(861,303,117,"2",[](lv_event_t *){ble_choose(1);});
-        label(44,407,"03    USB & pointer");
+        label(44,407,"03    USB 与鼠标");
         usb=label(44,450,"");
-        button(733,400,245,"Pointer speed",[](lv_event_t *){speed=speed==100?150:speed==150?75:100;});
-        button(733,470,245,"Touch on / off",[](lv_event_t *){
+        button(733,400,245,"鼠标速度",[](lv_event_t *){speed=speed==100?150:speed==150?75:100;});
+        button(733,470,245,"触屏开关",[](lv_event_t *){
             if (physical && (masked || usb_count()>0)) {
-                masked=!masked; lv_indev_enable(physical,!masked);
+                masked=!masked;
             }
         });
         refresh();

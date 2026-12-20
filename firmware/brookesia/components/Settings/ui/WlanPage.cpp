@@ -171,7 +171,7 @@ namespace esp_brookesia::apps
         lv_obj_clean(lv_scr_act());
 
         page_root = settings_ui::create_page(lv_scr_act(), Settings::requestInstance()->getContentTopInset());
-        lv_obj_t *back_btn = settings_ui::create_header(page_root, "WLAN", [](lv_event_t *e) {
+        lv_obj_t *back_btn = settings_ui::create_header(page_root, "无线网络", [](lv_event_t *e) {
             (void)e;
             lv_async_call([](void *param) {
                 (void)param;
@@ -204,7 +204,7 @@ namespace esp_brookesia::apps
         list1 = settings_ui::create_content_list(page_root);
         lv_obj_add_style(list1, &style_list, LV_PART_MAIN);
 
-        settings_ui::add_section(list1, "Network", style_list_text);
+        settings_ui::add_section(list1, "网络", style_list_text);
 
         lv_obj_t *wlan_btn = lv_list_add_button(list1, nullptr, "Wi-Fi");
         lv_obj_add_style(wlan_btn, &style_list_btn, LV_PART_MAIN);
@@ -230,10 +230,10 @@ namespace esp_brookesia::apps
         }
 
         password_title = lv_label_create(page_root);
-        lv_label_set_text(password_title, "Connect to network");
+        lv_label_set_text(password_title, "连接无线网络");
         lv_label_set_long_mode(password_title, LV_LABEL_LONG_MODE_DOTS);
         lv_obj_set_width(password_title, content_width);
-        lv_obj_set_style_text_font(password_title, &lv_font_montserrat_24, LV_PART_MAIN);
+        lv_obj_set_style_text_font(password_title, p4_font(), LV_PART_MAIN);
         lv_obj_set_style_text_color(password_title, lv_color_hex(settings_ui::COLOR_PRIMARY_TEXT), LV_PART_MAIN);
         lv_obj_align(password_title, LV_ALIGN_TOP_MID, 0, settings_ui::PAGE_HEADER_HEIGHT + 16);
         lv_obj_add_flag(password_title, LV_OBJ_FLAG_HIDDEN);
@@ -247,7 +247,7 @@ namespace esp_brookesia::apps
         lv_textarea_set_password_mode(ta, true);
         lv_textarea_set_max_length(ta, sizeof(wifi_pwd) - 1);
         lv_textarea_set_password_show_time(ta, 1500);
-        lv_textarea_set_placeholder_text(ta, "Enter password...");
+        lv_textarea_set_placeholder_text(ta, "请输入密码");
         lv_obj_set_style_bg_color(ta, lv_color_hex(settings_ui::COLOR_SURFACE), LV_PART_MAIN);
         lv_obj_set_style_bg_opa(ta, LV_OPA_COVER, LV_PART_MAIN);
         lv_obj_set_style_border_color(ta, lv_color_hex(settings_ui::COLOR_BORDER), LV_PART_MAIN);
@@ -255,8 +255,8 @@ namespace esp_brookesia::apps
         lv_obj_set_style_radius(ta, 6, LV_PART_MAIN);
         lv_obj_set_style_text_color(ta, lv_color_hex(settings_ui::COLOR_PRIMARY_TEXT), LV_PART_MAIN);
         lv_obj_set_style_text_color(ta, lv_color_hex(settings_ui::COLOR_SECONDARY_TEXT), LV_PART_TEXTAREA_PLACEHOLDER);
-        lv_obj_set_style_text_font(ta, &lv_font_montserrat_20, LV_PART_MAIN);
-        lv_obj_set_style_text_font(ta, &lv_font_montserrat_20, LV_PART_TEXTAREA_PLACEHOLDER);
+        lv_obj_set_style_text_font(ta, p4_font(), LV_PART_MAIN);
+        lv_obj_set_style_text_font(ta, p4_font(), LV_PART_TEXTAREA_PLACEHOLDER);
         lv_obj_set_style_bg_color(ta, lv_color_white(), LV_PART_CURSOR);
         lv_obj_set_style_bg_opa(ta, LV_OPA_COVER, LV_PART_CURSOR);
 
@@ -385,7 +385,7 @@ namespace esp_brookesia::apps
     {
         lv_obj_t *status = lv_label_create(row);
         lv_label_set_text(status, text);
-        lv_obj_set_style_text_font(status, &lv_font_montserrat_20, LV_PART_MAIN);
+        lv_obj_set_style_text_font(status, p4_font(), LV_PART_MAIN);
         lv_obj_set_style_text_color(status, lv_color_hex(settings_ui::COLOR_SECONDARY_TEXT), LV_PART_MAIN);
         create_inline_spinner(row);
     }
@@ -412,11 +412,11 @@ namespace esp_brookesia::apps
         // page opened is listed too.
         const char *link_ssid = connecting ? connecting_ssid : link.ssid;
         if (connecting || link.state != BOARD_WIFI_LINK_IDLE) {
-            connected_text = settings_ui::add_section(list1, "Connected WLAN", style_list_text);
+            connected_text = settings_ui::add_section(list1, "已连接的网络", style_list_text);
             conn_btn = addListRow(link_ssid);
             if (connecting || link.state == BOARD_WIFI_LINK_CONNECTING) {
                 lv_obj_remove_flag(conn_btn, LV_OBJ_FLAG_CLICKABLE);
-                addRowProgress(conn_btn, "Connecting...");
+                addRowProgress(conn_btn, "正在连接...");
             } else {
                 lv_obj_add_event_cb(conn_btn, conn_btn_event_cb, LV_EVENT_CLICKED, this);
                 if (link.state == BOARD_WIFI_LINK_GOT_IP) {
@@ -425,16 +425,16 @@ namespace esp_brookesia::apps
                     lv_obj_set_style_text_font(state_icon, &lv_font_montserrat_26, LV_PART_MAIN);
                 } else {
                     // Associated but still waiting for an address.
-                    addRowProgress(conn_btn, "Obtaining IP...");
+                    addRowProgress(conn_btn, "正在获取地址...");
                 }
             }
         }
 
-        available_text = settings_ui::add_section(list1, "Available WLAN", style_list_text);
+        available_text = settings_ui::add_section(list1, "可用网络", style_list_text);
 
         // Previous results stay visible while a new scan runs, so say that one is in progress.
         if (scanning) {
-            lv_obj_t *hint = lv_list_add_text(list1, scan_deferred ? "Waiting for connection to finish..." : "Scanning...");
+            lv_obj_t *hint = lv_list_add_text(list1, scan_deferred ? "正在等待连接完成..." : "正在扫描...");
             lv_obj_add_style(hint, &style_list_text, LV_PART_MAIN);
             wifi_btns.push_back(hint);
         }
@@ -460,7 +460,7 @@ namespace esp_brookesia::apps
         }
 
         if (shown == 0 && !scanning) {
-            lv_obj_t *hint = lv_list_add_text(list1, connecting ? "Connecting to network..." : "No networks found");
+            lv_obj_t *hint = lv_list_add_text(list1, connecting ? "正在连接网络..." : "未找到无线网络");
             lv_obj_add_style(hint, &style_list_text, LV_PART_MAIN);
             wifi_btns.push_back(hint);
         }
@@ -475,7 +475,7 @@ namespace esp_brookesia::apps
         selected_ap = ap;
         setUiState(UiState::Password);
 
-        lv_label_set_text_fmt(password_title, "Connect to %s", ap.ssid);
+        lv_label_set_text_fmt(password_title, "连接 %s", ap.ssid);
         lv_obj_remove_flag(password_title, LV_OBJ_FLAG_HIDDEN);
         lv_textarea_set_text(ta, "");
         lv_obj_remove_flag(ta, LV_OBJ_FLAG_HIDDEN);
@@ -538,14 +538,14 @@ namespace esp_brookesia::apps
         lv_label_set_text(title_label, title);
         lv_label_set_long_mode(title_label, LV_LABEL_LONG_MODE_DOTS);
         lv_obj_set_width(title_label, lv_pct(100));
-        lv_obj_set_style_text_font(title_label, &lv_font_montserrat_26, LV_PART_MAIN);
+        lv_obj_set_style_text_font(title_label, p4_font(), LV_PART_MAIN);
         lv_obj_set_style_text_color(title_label, lv_color_hex(settings_ui::COLOR_PRIMARY_TEXT), LV_PART_MAIN);
 
         lv_obj_t *text_label = lv_label_create(panel);
         lv_label_set_text(text_label, text);
         lv_label_set_long_mode(text_label, LV_LABEL_LONG_MODE_WRAP);
         lv_obj_set_width(text_label, lv_pct(100));
-        lv_obj_set_style_text_font(text_label, &lv_font_montserrat_20, LV_PART_MAIN);
+        lv_obj_set_style_text_font(text_label, p4_font(), LV_PART_MAIN);
         lv_obj_set_style_text_color(text_label, lv_color_hex(settings_ui::COLOR_SECONDARY_TEXT), LV_PART_MAIN);
 
         dialog_footer = lv_obj_create(panel);
@@ -581,7 +581,7 @@ namespace esp_brookesia::apps
 
         lv_obj_t *label = lv_label_create(btn);
         lv_label_set_text(label, text);
-        lv_obj_set_style_text_font(label, &lv_font_montserrat_22, LV_PART_MAIN);
+        lv_obj_set_style_text_font(label, p4_font(), LV_PART_MAIN);
         lv_obj_set_style_text_color(label, lv_color_hex(settings_ui::COLOR_PRIMARY_TEXT), LV_PART_MAIN);
         lv_obj_center(label);
     }
@@ -615,7 +615,7 @@ namespace esp_brookesia::apps
             return;
         }
 
-        createDialog(link.ssid, "Forget this network? The saved password will be removed.");
+        createDialog(link.ssid, "忘记此网络后将删除已保存的密码，是否继续？");
         addDialogButton("Cancel", DIALOG_ACTION_DISMISS, false);
         addDialogButton("Forget", DIALOG_ACTION_FORGET, true);
     }
@@ -651,7 +651,7 @@ namespace esp_brookesia::apps
     {
         esp_wifi_service_profile_mgr_t profile_mgr = board_wifi_service_get_profile_manager();
         if (profile_mgr == nullptr) {
-            showMessage("Wi-Fi unavailable", "The Wi-Fi service is not running.");
+            showMessage("无线网络不可用", "无线网络服务未运行");
             setUiState(UiState::Idle);
             return;
         }
@@ -711,8 +711,8 @@ namespace esp_brookesia::apps
             }
 
             char text[96];
-            snprintf(text, sizeof(text), "Unable to connect to %s. Check the password and try again.", connecting_ssid);
-            showMessage("Connection failed", text);
+            snprintf(text, sizeof(text), "无法连接 %s，请检查密码后重试", connecting_ssid);
+            showMessage("连接失败", text);
         }
 
         memset(&previous_profile, 0, sizeof(previous_profile));
@@ -929,7 +929,7 @@ namespace esp_brookesia::apps
         } else {
             self->setUiState(UiState::Off);
             if (enable) {
-                self->showMessage("Wi-Fi unavailable", "Unable to turn on Wi-Fi.");
+                self->showMessage("无线网络不可用", "无法开启无线网络");
             }
         }
     }
@@ -1007,7 +1007,7 @@ namespace esp_brookesia::apps
             const size_t password_len = strlen(password);
             ESP_UTILS_LOGI("Wi-Fi password length: %u", static_cast<unsigned>(password_len));
             if (password_len < 8) {
-                lv_label_set_text(self->password_title, "Password must be at least 8 characters");
+                lv_label_set_text(self->password_title, "密码至少需要 8 个字符");
                 return;
             }
             self->startConnect(self->selected_ap, password);

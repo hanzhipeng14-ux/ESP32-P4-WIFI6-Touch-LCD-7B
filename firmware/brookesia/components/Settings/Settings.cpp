@@ -97,21 +97,21 @@ namespace esp_brookesia::apps
         lv_obj_clean(lv_scr_act());
 
         page_root = settings_ui::create_page(lv_scr_act(), getContentTopInset());
-        settings_ui::create_header(page_root, "Settings");
+        settings_ui::create_header(page_root, "设置");
         settings_ui::init_list_styles(style_list, style_list_btn, style_list_text, style_list_btn_pressed);
 
         list1 = settings_ui::create_content_list(page_root);
         lv_obj_add_style(list1, &style_list, LV_PART_MAIN);
 
-        settings_ui::add_section(list1, "Wireless", style_list_text);
-        add_button_with_arrow(&WIFI, "WLAN");
+        settings_ui::add_section(list1, "无线连接", style_list_text);
+        add_button_with_arrow(&WIFI, "无线网络");
 
-        settings_ui::add_section(list1, "Media", style_list_text);
-        add_button_with_arrow(&sound, "Sound");
-        add_button_with_arrow(&backlights, "Display");
+        settings_ui::add_section(list1, "媒体", style_list_text);
+        add_button_with_arrow(&sound, "声音");
+        add_button_with_arrow(&backlights, "显示");
 
-        settings_ui::add_section(list1, "More", style_list_text);
-        add_button_with_arrow(&info, "About");
+        settings_ui::add_section(list1, "更多", style_list_text);
+        add_button_with_arrow(&info, "关于");
     }
 
     void Settings::destroy_settings_ui()
@@ -166,19 +166,19 @@ namespace esp_brookesia::apps
         const char *txt = lv_list_get_button_text(list1, obj);
         ESP_UTILS_LOGI("Clicked: %s", txt);
 
-        if (strcmp(txt, "WLAN") == 0)
+        if (strcmp(txt, "无线网络") == 0)
         {
             lv_async_call(open_page_async_cb, (void *)"WLAN");
         }
-        else if (strcmp(txt, "Sound") == 0)
+        else if (strcmp(txt, "声音") == 0)
         {
             lv_async_call(open_page_async_cb, (void *)"Sound");
         }
-        else if (strcmp(txt, "Display") == 0)
+        else if (strcmp(txt, "显示") == 0)
         {
             lv_async_call(open_page_async_cb, (void *)"Display");
         }
-        else if (strcmp(txt, "About") == 0)
+        else if (strcmp(txt, "关于") == 0)
         {
             lv_async_call(open_page_async_cb, (void *)"About");
         }

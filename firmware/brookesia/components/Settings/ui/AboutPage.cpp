@@ -31,7 +31,7 @@ const esp_board_info_t &board_info()
 
 const char *or_unknown(const char *value)
 {
-    return (value != nullptr && value[0] != '\0') ? value : "Unknown";
+    return (value != nullptr && value[0] != '\0') ? value : "未知";
 }
 
 const char *product_name()
@@ -93,7 +93,7 @@ const char *coprocessor_firmware()
     board_wifi_coprocessor_info_t info = {};
     board_wifi_get_coprocessor_info(&info);
     if (!info.valid) {
-        return "Unknown";
+        return "未知";
     }
     std::snprintf(version, sizeof(version), "%lu.%lu.%lu", static_cast<unsigned long>(info.major),
                   static_cast<unsigned long>(info.minor), static_cast<unsigned long>(info.patch));
@@ -105,7 +105,7 @@ const char *display_resolution()
     static char resolution[16] = {};
     lv_display_t *disp = lv_display_get_default();
     if (disp == nullptr) {
-        return "Unknown";
+        return "未知";
     }
     std::snprintf(resolution, sizeof(resolution), "%ld x %ld",
                   static_cast<long>(lv_display_get_horizontal_resolution(disp)),
@@ -127,7 +127,7 @@ const char *firmware_version()
     int year = 0;
     if (std::sscanf(date, "%3s %d %d", month_name, &day, &year) != 3 ||
         day < 1 || day > 31 || year < 0) {
-        return "Unknown";
+        return "未知";
     }
     static const char *months[] = {
         "Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -139,7 +139,7 @@ const char *firmware_version()
             return version;
         }
     }
-    return "Unknown";
+    return "未知";
 }
 
 } // namespace
@@ -173,7 +173,7 @@ namespace esp_brookesia::apps
         lv_obj_clean(lv_scr_act());
 
         page_root = settings_ui::create_page(lv_scr_act(), Settings::requestInstance()->getContentTopInset());
-        settings_ui::create_header(page_root, "About", [](lv_event_t *e) {
+        settings_ui::create_header(page_root, "关于", [](lv_event_t *e) {
             (void)e;
             lv_async_call([](void *param) {
                 (void)param;
@@ -185,19 +185,19 @@ namespace esp_brookesia::apps
         list1 = settings_ui::create_content_list(page_root);
         lv_obj_add_style(list1, &style_list, LV_PART_MAIN);
 
-        settings_ui::add_section(list1, "Device", style_list_text);
-        settings_ui::add_info_row(list1, &logo, "Manufacturer", or_unknown(board_info().manufacturer), style_list_btn);
-        settings_ui::add_info_row(list1, nullptr, "Product", product_name(), style_list_btn);
-        settings_ui::add_info_row(list1, nullptr, "Board Version", or_unknown(board_info().version), style_list_btn);
-        settings_ui::add_info_row(list1, nullptr, "Chip", chip_name(), style_list_btn);
-        settings_ui::add_info_row(list1, nullptr, "Wi-Fi Chip", coprocessor_name(), style_list_btn);
-        settings_ui::add_info_row(list1, nullptr, "Display", display_resolution(), style_list_btn);
+        settings_ui::add_section(list1, "设备信息", style_list_text);
+        settings_ui::add_info_row(list1, &logo, "制造商", or_unknown(board_info().manufacturer), style_list_btn);
+        settings_ui::add_info_row(list1, nullptr, "产品名称", product_name(), style_list_btn);
+        settings_ui::add_info_row(list1, nullptr, "开发板版本", or_unknown(board_info().version), style_list_btn);
+        settings_ui::add_info_row(list1, nullptr, "主控芯片", chip_name(), style_list_btn);
+        settings_ui::add_info_row(list1, nullptr, "无线芯片", coprocessor_name(), style_list_btn);
+        settings_ui::add_info_row(list1, nullptr, "显示", display_resolution(), style_list_btn);
 
-        settings_ui::add_section(list1, "Software", style_list_text);
+        settings_ui::add_section(list1, "软件信息", style_list_text);
         settings_ui::add_info_row(list1, nullptr, "Version", firmware_version(), style_list_btn);
         settings_ui::add_info_row(list1, nullptr, "ESP-IDF", esp_get_idf_version(), style_list_btn);
-        settings_ui::add_info_row(list1, nullptr, "Wi-Fi Firmware", coprocessor_firmware(), style_list_btn);
-        settings_ui::add_info_row(list1, nullptr, "UI Framework", "ESP-Brookesia", style_list_btn);
+        settings_ui::add_info_row(list1, nullptr, "无线固件", coprocessor_firmware(), style_list_btn);
+        settings_ui::add_info_row(list1, nullptr, "界面框架", "ESP-Brookesia", style_list_btn);
         return true;
     }
 
