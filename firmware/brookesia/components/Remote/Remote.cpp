@@ -158,8 +158,61 @@ extern "C" void remote_start() {
     usb_start();
 }
 
+#include "SensorCheck.inc"
 namespace esp_brookesia::apps {
 class Remote final: public systems::phone::App {
+    lv_obj_t *overlay=nullptr,*values[7]{},*hint=nullptr;
+    void stopDetection(){
+        diagnostics::wanted=false;
+        diagnostics::enableWire=false;
+        diagnostics::calibrating=false;
+        if(overlay&&lv_obj_is_valid(overlay))lv_obj_delete(overlay);
+        overlay=nullptr;
+    }
+    void detect(){
+        if(overlay)return;
+        auto original=page;
+        overlay=page=lv_obj_create(original);
+        lv_obj_remove_style_all(page);
+        lv_obj_set_size(page,lv_pct(100),lv_pct(100));
+        lv_obj_set_style_bg_opa(page,255,0);
+        lv_obj_set_style_bg_color(page,lv_color_hex(0x081421),0);
+        label(26,24,"硬件检测中心");
+        button(365,10,142,"重新检测",[](lv_event_t*){
+            diagnostics::retry=true;
+            if(!diagnostics::running)diagnostics::start();
+        });
+        button(520,10,138,"九轴校准",[](lv_event_t*){diagnostics::calibrating=!diagnostics::calibrating;});
+        button(672,10,160,"启用探头",[](lv_event_t*){diagnostics::enableWire=true;});
+        button(846,10,148,"返回",[](lv_event_t*e){static_cast<Remote*>(lv_event_get_user_data(e))->stopDetection();});
+        const char* titles[]={"九轴姿态   BNO055","GPS   RX28 / 9600","气压   BMP390 / 388","车内温湿度   SHT4x","车外温度   DS18B20","环境光   VEML7700","电压与电流   INA226"};
+        for(int i=0;i<7;i++){
+            int x=24+(i%2)*492,y=80+(i/2)*108;
+            auto card=lv_obj_create(page);
+            lv_obj_remove_style_all(card);
+            lv_obj_set_pos(card,x,y);lv_obj_set_size(card,476,98);
+            lv_obj_set_style_bg_color(card,lv_color_hex(0x12283e),0);
+            lv_obj_set_style_bg_opa(card,255,0);lv_obj_set_style_radius(card,16,0);
+            lv_obj_remove_flag(card,LV_OBJ_FLAG_SCROLLABLE);
+            auto name=label(x+18,y+12,titles[i]);
+            lv_obj_set_width(name,444);
+            values[i]=label(x+18,y+52,"检测中");
+            lv_obj_set_width(values[i],444);
+            lv_obj_set_style_text_color(values[i],lv_color_hex(0x55e2c4),0);
+        }
+        hint=label(532,418,"");
+        lv_obj_set_width(hint,450);
+        lv_obj_set_height(hint,94);
+        lv_obj_set_style_text_color(hint,lv_color_hex(0xffc574),0);
+        page=original;
+        diagnostics::Snapshot blank{};
+        for(auto &v:blank.row)strcpy(v,"检测中");
+        portENTER_CRITICAL(&diagnostics::guard);
+        diagnostics::latest=blank;
+        portEXIT_CRITICAL(&diagnostics::guard);
+        diagnostics::start();
+        refresh();
+    }
     lv_obj_t *page=nullptr,*info=nullptr,*ble=nullptr,*usb=nullptr;
     lv_timer_t *timer=nullptr;
     lv_obj_t *label(int x,int y,const char *s) {
@@ -183,6 +236,17 @@ class Remote final: public systems::phone::App {
         lv_obj_center(l);
     }
     void refresh() {
+        if(overlay){
+            diagnostics::Snapshot data;
+            portENTER_CRITICAL(&diagnostics::guard);
+            data=diagnostics::latest;
+            portEXIT_CRITICAL(&diagnostics::guard);
+            for(int i=0;i<7;i++)lv_label_set_text(values[i],data.row[i]);
+            lv_label_set_text(hint,!diagnostics::running?"采样停止，请点重新检测":
+                diagnostics::calibrating?"停车后缓慢转动模块，分别静置六面\n各项最高 3 级，再点校准返回":
+                diagnostics::enableWire?"探头已启用 · 电流按 10 mΩ 换算":"确认 GPIO29 未接 GPS 后启用探头\n电流按 10 mΩ 换算");
+            return;
+        }
         char buf[256];
         mirror_info(buf,sizeof(buf)); lv_label_set_text(info,buf);
         ble_info(buf,sizeof(buf)); lv_label_set_text(ble,buf);
@@ -193,10 +257,11 @@ public:
     Remote():App("Remote",&remote_icon,true,false,false) {}
     bool init() override {return true;}
     bool deinit() override {return close();}
-    bool pause() override {if(timer) lv_timer_pause(timer); return true;}
+    bool pause() override {stopDetection();if(timer) lv_timer_pause(timer); return true;}
     bool resume() override {if(timer) lv_timer_resume(timer); return true;}
     bool back() override {return notifyCoreClosed();}
     bool close() override {
+        stopDetection();
         if(timer) lv_timer_delete(timer);
         timer=nullptr;
         if(page && lv_obj_is_valid(page)) lv_obj_delete(page);
@@ -213,6 +278,7 @@ public:
         lv_obj_set_style_bg_grad_dir(page,LV_GRAD_DIR_HOR,0);
         lv_obj_set_style_bg_opa(page,255,0);
         label(44,30,"远程控制");
+        button(598,20,210,"硬件检测",[](lv_event_t *e){static_cast<Remote*>(lv_event_get_user_data(e))->detect();});
         button(830,20,148,"返回桌面",[](lv_event_t *e){static_cast<Remote*>(lv_event_get_user_data(e))->back();});
         label(44,103,"01    屏幕镜像");
         info=label(44,142,"");
