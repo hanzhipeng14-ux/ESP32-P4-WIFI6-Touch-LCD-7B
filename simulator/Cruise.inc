@@ -21,7 +21,7 @@ void toggleVoice(){
 }
 constexpr int dark=0x091722,card=0x152c40,blue=0x176bde,amber=0xffc16a;
 Screen screen=Map;
-lv_obj_t *progress,*remaining;
+lv_obj_t *progress;
 lv_obj_t *root,*status,*drive,*clockLabel,*detail,*tree,*field,*message,*token,*device;
 int style=0,zoom=100,dx=0,dy=0,source=0,interval=15,stopped=300;
 bool names=true,cache=true,alerts=true,report=false,phone=true;
@@ -138,18 +138,22 @@ void update(){
         lv_label_set_text_fmt(status,"%02d:%02d     PC   CPU %s    RAM %s    PSRAM --    Flash --    TF --     %s    Wi-Fi --",now.wHour,now.wMinute,a,b,!gps()?"定位中断":mobile()?"手机模拟":"GPS 模拟");
     }
     if(screen==Map||screen==Reminder){
-        lv_label_set_text_fmt(clockLabel,"%02d:%02d:%02d",elapsed/3600,elapsed/60%60,elapsed%60);
-        lv_label_set_text(drive,warning());
+        if(screen==Reminder){
+            lv_label_set_text_fmt(clockLabel,"%02d:%02d:%02d",elapsed/3600,elapsed/60%60,elapsed%60);
+            lv_label_set_text(drive,warning());
+        }
         lv_obj_set_style_text_color(drive,color(!gps()||elapsed>=13800?0xff826a:elapsed>=3600?amber:mint),0);
         if(screen==Map){
             bool parked=gps()&&state==Parked;
             int limit=parked?1200:14400;
             int value=std::min(limit,parked?rest:elapsed);
-            int left=limit-value;
-            if(parked)lv_label_set_text_fmt(clockLabel,"%02d:%02d",rest/60,rest%60);
-            if(!gps())lv_label_set_text(remaining,"保留进度");
-            else if(parked)lv_label_set_text_fmt(remaining,"还需 %02d:%02d",left/60,left%60);
-            else lv_label_set_text_fmt(remaining,"距 4 小时 %02d:%02d",left/3600,left/60%60);
+            int t=parked?rest:elapsed;
+            if(t<3600)lv_label_set_text_fmt(clockLabel,"%02d:%02d",t/60,t%60);
+            else lv_label_set_text_fmt(clockLabel,"%d:%02d:%02d",t/3600,t/60%60,t%60);
+            const char *caption=!gps()?"定位暂停":parked?(rest>=1200?"休息完成":"休息"):
+                !alerts?"提醒关":elapsed>=14400?"安全停车":elapsed>=13800?"尽快休息":
+                elapsed>=7200?"建议休息":state==Traffic?"等灯":"驾驶";
+            lv_label_set_text(drive,caption);
             lv_bar_set_range(progress,0,limit);
             lv_bar_set_value(progress,value,LV_ANIM_OFF);
             lv_obj_set_style_bg_color(progress,color(!gps()?muted:parked?mint:elapsed>=13800?0xff826a:elapsed>=10800?amber:mint),LV_PART_INDICATOR);
@@ -717,16 +721,17 @@ void map(){
     }
     toolbar();
     auto box=mapBadge(LV_ALIGN_BOTTOM_LEFT,18,-76);
-    lv_obj_set_style_pad_bottom(box,30,0);
+    lv_obj_set_style_pad_column(box,10,0);
+    lv_obj_set_style_pad_ver(box,5,0);
+    lv_obj_set_style_pad_bottom(box,16,0);
     lv_obj_add_flag(box,LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(box,[](lv_event_t*){go(Rest);},LV_EVENT_CLICKED,nullptr);
     drive=label(box,0,0,"");clockLabel=label(box,0,0,"",ink,&lv_font_montserrat_32);
-    remaining=label(box,0,0,"",muted);
     progress=lv_bar_create(box);
     lv_obj_add_flag(progress,LV_OBJ_FLAG_IGNORE_LAYOUT);
     lv_obj_remove_flag(progress,LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_size(progress,lv_pct(100),9);
-    lv_obj_align(progress,LV_ALIGN_BOTTOM_MID,0,17);
+    lv_obj_set_size(progress,lv_pct(100),5);
+    lv_obj_align(progress,LV_ALIGN_BOTTOM_MID,0,8);
     lv_obj_set_style_bg_opa(progress,255,0);
     lv_obj_set_style_bg_color(progress,color(0x375269),0);
     auto address=mapBadge(LV_ALIGN_BOTTOM_LEFT,18,-18);
