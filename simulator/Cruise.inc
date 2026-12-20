@@ -4,7 +4,7 @@
 #pragma comment(lib,"ole32.lib")
 namespace cruise {
 enum Screen {Map,Settings,Service,Location,Report,Reminder,Monitor,Hardware,Rest,Attitude,Trip,Guard};
-bool wide=false,tracking=true,trail=true,village=true,day=false,home=false,voice=false,dense=true,gforce=false,armed=false;
+bool wide=true,tracking=true,trail=true,village=true,day=false,home=false,voice=false,dense=true,gforce=false,armed=false;
 int sensitivity=1,station=-1,baseX=0,baseY=0,baseZoom=100;
 double distanceKm=0;
 int samples=0;
