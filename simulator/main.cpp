@@ -127,11 +127,26 @@ void build_ui(){
 int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){
     SetProcessDPIAware();
     lv_init();
-    auto display=lv_windows_create_display(L"P4JK Pro  |  传感器模拟器",1024,600,100,false,true);
+    auto display=lv_windows_create_display(L"P4JK Pro  |  传感器模拟器",1024,600,100,true,false);
     if(!display)return 1;
-    lv_lock();
+    // The Windows backend allocates the frame buffer on its first display timer tick.
+    const auto start=GetTickCount64();
+    for(;;){
+        lv_timer_handler();
+        lv_lock();
+        if(lv_display_get_buf_active(display)) break;
+        lv_unlock();
+        if(GetTickCount64()-start>3000){
+            MessageBoxW(nullptr,L"显示缓冲区初始化超时",L"P4JK Pro",MB_ICONERROR);
+            return 2;
+        }
+        Sleep(5);
+    }
+    lv_display_set_dpi(display,160);
     lv_windows_acquire_pointer_indev(display);
     build_ui();
+    lv_obj_invalidate(lv_screen_active());
+    lv_refr_now(display);
     lv_unlock();
     for(;;)Sleep(std::clamp<uint32_t>(lv_timer_handler(),1,16));
 }
