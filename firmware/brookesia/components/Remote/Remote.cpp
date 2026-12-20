@@ -119,7 +119,9 @@ static void read_pointer(lv_indev_t *dev,lv_indev_data_t *d) {
     Move next{};
     d->continue_reading=xQueuePeek(moves,&next,0) && (!down || next.down);
 }
+namespace cruise { static void start(); }
 extern "C" void remote_start() {
+    cruise::start();
     moves=xQueueCreate(128,sizeof(Move));
     keys=xQueueCreate(8,sizeof(Key));
     if (!moves || !keys) return;
@@ -163,7 +165,7 @@ namespace esp_brookesia::apps {
 class Remote final: public systems::phone::App {
     lv_obj_t *overlay=nullptr,*values[7]{},*hint=nullptr;
     void stopDetection(){
-        diagnostics::wanted=false;
+        if(!diagnostics::tracking)diagnostics::wanted=false;
         diagnostics::enableWire=false;
         diagnostics::calibrating=false;
         if(overlay&&lv_obj_is_valid(overlay))lv_obj_delete(overlay);
@@ -206,7 +208,7 @@ class Remote final: public systems::phone::App {
         lv_obj_set_style_text_color(hint,lv_color_hex(0xffc574),0);
         page=original;
         diagnostics::Snapshot blank{};
-        for(auto &v:blank.row)strcpy(v,"检测中");
+        for(auto &v:blank.row)strcpy(v,"--");
         portENTER_CRITICAL(&diagnostics::guard);
         diagnostics::latest=blank;
         portEXIT_CRITICAL(&diagnostics::guard);
@@ -241,7 +243,7 @@ class Remote final: public systems::phone::App {
             portENTER_CRITICAL(&diagnostics::guard);
             data=diagnostics::latest;
             portEXIT_CRITICAL(&diagnostics::guard);
-            for(int i=0;i<7;i++)lv_label_set_text(values[i],data.row[i]);
+            for(int i=0;i<7;i++)lv_label_set_text(values[i],data.stamp&&esp_timer_get_time()-data.stamp<3500000?data.row[i]:"--");
             lv_label_set_text(hint,!diagnostics::running?"采样停止，请点重新检测":
                 diagnostics::calibrating?"停车后缓慢转动模块，分别静置六面\n各项最高 3 级，再点校准返回":
                 diagnostics::enableWire?"探头已启用 · 电流按 10 mΩ 换算":"确认 GPIO29 未接 GPS 后启用探头\n电流按 10 mΩ 换算");
@@ -306,3 +308,4 @@ ESP_UTILS_REGISTER_PLUGIN_WITH_CONSTRUCTOR(systems::base::App, Remote, "Remote",
     return std::make_shared<Remote>();
 })
 }
+#include "Cruise.inc"

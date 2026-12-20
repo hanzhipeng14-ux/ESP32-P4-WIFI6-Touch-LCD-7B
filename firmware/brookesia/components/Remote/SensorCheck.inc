@@ -6,7 +6,9 @@
 #include <cstdlib>
 
 namespace diagnostics {
-struct Snapshot { char row[7][100]; };
+struct Fix { double lat{},lon{},speed{-1},course{-1},accuracy{-1}; int64_t stamp{}; };
+struct Snapshot { char row[7][100]; Fix fix; int64_t stamp{}; };
+static std::atomic<bool> tracking{};
 static Snapshot latest{};
 static portMUX_TYPE guard=portMUX_INITIALIZER_UNLOCKED;
 static std::atomic<bool> wanted{}, running{}, retry{}, enableWire{}, calibrating{};
@@ -163,6 +165,7 @@ static void finish(char *s){
 }
 }
 struct Gps {
+    Fix fix;
     static constexpr auto port=UART_NUM_2;
     bool owned=false;
     char line[120]{},result[96]{};
@@ -189,9 +192,10 @@ struct Gps {
         if(strtoul(end+1,&tail,16)!=sum||*tail)return;
         *end=0;
         char *p=line;
-        char *f[8];
+        char *f[9];
         for(auto &v:f){v=strsep(&p,",");if(!v)return;}
         last=esp_timer_get_time();
+        fix={};
         strcpy(result,"已通信 · 未定位");
         if(strcmp(f[2],"A")||!*f[3]||!*f[5])return;
         auto lat=strtod(f[3],&tail);
@@ -201,9 +205,16 @@ struct Gps {
         if((strcmp(f[4],"N")&&strcmp(f[4],"S"))||(strcmp(f[6],"E")&&strcmp(f[6],"W")))return;
         auto deg=[](double x){return int(x/100)+fmod(x,100)/60.;};
         double speed=strtod(f[7],&tail)*1.852;
+        fix.lat=deg(lat)*(f[4][0]=='S'?-1:1);
+        fix.lon=deg(lon)*(f[6][0]=='W'?-1:1);
+        fix.stamp=last;
+        if(*f[7]&&!*tail&&speed>=0&&speed<1000)fix.speed=speed;
+        char *stop;
+        double course=strtod(f[8],&stop);
+        if(*f[8]&&!*stop&&course>=0&&course<360&&fix.speed>3)fix.course=course;
         if(*f[7]&&!*tail&&speed>=0&&speed<1000)
             snprintf(result,sizeof(result),"%s%.5f  %s%.5f  %.1f km/h",f[4],deg(lat),f[6],deg(lon),speed);
-        else snprintf(result,sizeof(result),"%s%.5f  %s%.5f",f[4],deg(lat),f[6],deg(lon));
+        else snprintf(result,sizeof(result),"%s%.5f  %s%.5f  -- km/h",f[4],deg(lat),f[6],deg(lon));
     }
     void sample(char *s){
         if(!owned){strcpy(s,"串口不可用");return;}
@@ -253,6 +264,10 @@ static void scan(){
         if(converting)wire::finish(snap.row[4]);
         else strcpy(snap.row[4],active?"未响应":"未启用 · GPIO29");
         gps.sample(snap.row[1]);
+        snap.fix=gps.fix;
+        snap.stamp=esp_timer_get_time();
+        for(auto &r:snap.row)
+            if(!*r||(!strchr("0123456789-NS",r[0])&&strncmp(r,"约 ",4)&&strncmp(r,"系统",6)))strcpy(r,"--");
         portENTER_CRITICAL(&guard);latest=snap;portEXIT_CRITICAL(&guard);
         while(wanted&&!retry&&esp_timer_get_time()-begin<1000000)waitMs(50);
     }while(wanted);

@@ -99,7 +99,7 @@ extern "C" const lv_font_t *p4_font() {
 extern "C" const char *p4_title(const char *name) {
     if (!name) return "";
     static const struct {const char *id, *text;} names[] = {
-        {"Remote","远程控制"},{"Settings","设置"},{"DrawPanel","画板"},
+        {"Cruise","巡航地图"},{"Remote","远程控制"},{"Settings","设置"},{"DrawPanel","画板"},
         {"Squareline","界面演示"},{"Calculator","计算器"},{"SpecAnalyzer","频谱分析"},
         {"MusicPlayer","音乐播放"},{"VideoPlayer","视频播放"},{"Camera","相机"},
         {"Xiaozhi","小智"},{"WLAN","无线网络"},{"CAN","CAN 总线"},{"RS485","RS485"}
