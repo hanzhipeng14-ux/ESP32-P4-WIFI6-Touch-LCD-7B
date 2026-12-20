@@ -3,6 +3,7 @@ namespace cruise {
 enum Screen {Map,Settings,Service,Location,Report,Reminder,Monitor,Hardware};
 constexpr int dark=0x091722,card=0x152c40,blue=0x176bde,amber=0xffc16a;
 Screen screen=Map;
+lv_obj_t *progress,*remaining;
 lv_obj_t *root,*status,*drive,*clockLabel,*detail,*tree,*field,*message,*token,*device;
 int style=0,zoom=100,dx=0,dy=0,source=0,interval=15,stopped=300;
 bool names=true,cache=true,alerts=true,report=false,phone=true;
@@ -99,6 +100,19 @@ void update(){
         lv_label_set_text_fmt(clockLabel,"%02d:%02d:%02d",elapsed/3600,elapsed/60%60,elapsed%60);
         lv_label_set_text(drive,warning());
         lv_obj_set_style_text_color(drive,color(!gps()||elapsed>=13800?0xff826a:elapsed>=3600?amber:mint),0);
+        if(screen==Map){
+            bool parked=gps()&&state==Parked;
+            int limit=parked?1200:14400;
+            int value=std::min(limit,parked?rest:elapsed);
+            int left=limit-value;
+            if(parked)lv_label_set_text_fmt(clockLabel,"%02d:%02d",rest/60,rest%60);
+            if(!gps())lv_label_set_text(remaining,"保留进度");
+            else if(parked)lv_label_set_text_fmt(remaining,"还需 %02d:%02d",left/60,left%60);
+            else lv_label_set_text_fmt(remaining,"距 4 小时 %02d:%02d",left/3600,left/60%60);
+            lv_bar_set_range(progress,0,limit);
+            lv_bar_set_value(progress,value,LV_ANIM_OFF);
+            lv_obj_set_style_bg_color(progress,color(!gps()?muted:parked?mint:elapsed>=13800?0xff826a:elapsed>=10800?amber:mint),LV_PART_INDICATOR);
+        }
         if(screen==Reminder)lv_label_set_text_fmt(detail,"%s    有效休息 %02d:%02d / 20:00",states[state],rest/60,rest%60);
     }
     if(screen==Monitor)lv_label_set_text_fmt(detail,"CPU   %d%%        RAM   %d%%",cpu,ram);
@@ -297,6 +311,17 @@ void paint(){
     }
     lv_obj_invalidate(tree);
 }
+lv_obj_t *mapBadge(lv_align_t anchor,int x,int y){
+    auto box=panel(root,0,0,LV_SIZE_CONTENT,LV_SIZE_CONTENT,dark);
+    lv_obj_set_style_radius(box,12,0);
+    lv_obj_set_style_pad_hor(box,14,0);
+    lv_obj_set_style_pad_ver(box,10,0);
+    lv_obj_set_style_pad_column(box,18,0);
+    lv_obj_set_flex_flow(box,LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(box,LV_FLEX_ALIGN_START,LV_FLEX_ALIGN_CENTER,LV_FLEX_ALIGN_CENTER);
+    lv_obj_align(box,anchor,x,y);
+    return box;
+}
 void map(){
     tree=lv_image_create(root);
     tile.header.magic=LV_IMAGE_HEADER_MAGIC;tile.header.cf=LV_COLOR_FORMAT_XRGB8888;
@@ -316,22 +341,35 @@ void map(){
     char num[40]="--";
     if(gps())snprintf(num,sizeof num,"%d",state==Moving?sensors[1].value:0);
     label(root,36,124,num,ink,&lv_font_montserrat_32);
-    panel(root,802,64,204,75,dark);
+    auto heading=mapBadge(LV_ALIGN_TOP_RIGHT,-18,64);
     const char* dirs[]={"北","东北","东","东南","南","西南","西","西北"};
     int h=sensors[0].value;
     snprintf(num,sizeof num,"%s   %03d°",dirs[((h+22)/45)%8],h);
-    label(root,830,87,sensors[0].online?num:"航向 --",mint);
+    label(heading,0,0,sensors[0].online?num:"航向 --",mint);
     btn(910,156,96,"+",[]{zoom=std::min(180,zoom+20);paint();});
     btn(910,213,96,"-",[]{zoom=std::max(70,zoom-20);paint();});
     btn(910,270,96,"回中",[]{dx=dy=0;paint();});
     btn(910,327,96,styles[style],[]{style=(style+1)%3;save();go(Map);});
     btn(910,384,96,"演练",[]{go(Reminder);});
-    auto box=panel(root,18,379,296,122,dark);
+    auto box=mapBadge(LV_ALIGN_BOTTOM_LEFT,18,-76);
+    lv_obj_set_style_pad_bottom(box,30,0);
     lv_obj_add_flag(box,LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(box,[](lv_event_t*){go(Reminder);},LV_EVENT_CLICKED,nullptr);
-    drive=label(box,18,15,"");clockLabel=label(box,18,58,"",ink,&lv_font_montserrat_32);
-    panel(root,18,512,570,70,dark);
-    label(root,36,534,"西环路    /    锦山街附近",ink);label(root,335,534,"离线示意 · 模拟位置",amber);
+    drive=label(box,0,0,"");clockLabel=label(box,0,0,"",ink,&lv_font_montserrat_32);
+    remaining=label(box,0,0,"",muted);
+    progress=lv_bar_create(box);
+    lv_obj_add_flag(progress,LV_OBJ_FLAG_IGNORE_LAYOUT);
+    lv_obj_remove_flag(progress,LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_size(progress,lv_pct(100),9);
+    lv_obj_align(progress,LV_ALIGN_BOTTOM_MID,0,17);
+    lv_obj_set_style_bg_opa(progress,255,0);
+    lv_obj_set_style_bg_color(progress,color(0x375269),0);
+    auto address=mapBadge(LV_ALIGN_BOTTOM_LEFT,18,-18);
+    auto road=label(address,0,0,"西环路 / 锦山街附近",ink);
+    lv_obj_set_style_max_width(road,350,0);
+    lv_obj_set_height(road,p4_font()->line_height);
+    lv_label_set_long_mode(road,LV_LABEL_LONG_MODE_DOTS);
+    label(address,0,0,"离线示意 / 模拟位置",amber);
     btn(643,524,164,"传感器",[]{go(Hardware);});
     btn(822,524,184,"设置",[]{go(Settings);},blue);
 }
