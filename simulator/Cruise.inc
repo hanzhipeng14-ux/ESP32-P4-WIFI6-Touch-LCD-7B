@@ -659,14 +659,15 @@ void toolbar(){
 }
 void northDial(lv_obj_t *parent,int heading,bool online){
     using namespace Gdiplus;
-    static uint32_t buffer[88][88];
+    constexpr int size=136;
+    static uint32_t buffer[size][size];
     static lv_image_dsc_t dial{};
-    Bitmap bitmap(88,88,352,PixelFormat32bppRGB,(BYTE*)buffer);
+    Bitmap bitmap(size,size,sizeof buffer[0],PixelFormat32bppRGB,(BYTE*)buffer);
     Graphics g(&bitmap);
     g.Clear(instruments::c(0x0c1929));
     g.SetSmoothingMode(SmoothingModeAntiAlias);
-    g.TranslateTransform(44,44);
-    g.ScaleTransform(88.f/76,88.f/76);
+    g.TranslateTransform(size/2.f,size/2.f);
+    g.ScaleTransform(size/76.f,size/76.f);
     SolidBrush face(instruments::c(card)),north(instruments::c(0xff686a)),south(instruments::c(ink));
     g.FillEllipse(&face,-37,-37,74,74);
     if(online)g.RotateTransform(-float(heading));
@@ -685,9 +686,9 @@ void northDial(lv_obj_t *parent,int heading,bool online){
         g.DrawString(L"N",1,&font,PointF(0,-30),&format,&north);
     }else g.DrawLine(&marks,-7,0,7,0);
     dial.header.magic=LV_IMAGE_HEADER_MAGIC;dial.header.cf=LV_COLOR_FORMAT_XRGB8888;
-    dial.header.w=88;dial.header.h=88;dial.header.stride=352;
+    dial.header.w=size;dial.header.h=size;dial.header.stride=sizeof buffer[0];
     dial.data_size=sizeof buffer;dial.data=(uint8_t*)buffer;
-    auto icon=lv_image_create(parent);lv_image_set_src(icon,&dial);lv_obj_set_pos(icon,81,12);
+    auto icon=lv_image_create(parent);lv_image_set_src(icon,&dial);lv_obj_align(icon,LV_ALIGN_TOP_MID,0,4);
 }
 struct StationSpec {int peakKW;enum Access{Unknown,Allowed,Denied} access;};
 constexpr StationSpec demoStations[]={{480,StationSpec::Allowed},{180,StationSpec::Denied}};
@@ -704,12 +705,10 @@ void stationSpec(lv_obj_t *box,int i,int x,int y,bool full){
 void sidebar(const char*dir,int h){
     auto p=panel(root,754,44,270,556,0x0c1929);
     lv_obj_set_style_radius(p,0,0);
-    auto name=label(p,0,0,sensors[0].online?dir:"--");
-    lv_obj_set_pos(name,sensors[0].online&&strlen(dir)>3?18:29,43);
     northDial(p,h,sensors[0].online);
+    label(p,18,111,sensors[0].online?dir:"--");
     char deg[24]="--";if(sensors[0].online)snprintf(deg,sizeof deg,"%03d°",h);
-    label(p,187,43,deg,0x13bfff);
-    label(p,90,106,"车头向上",muted);
+    lv_obj_align(label(p,0,0,deg,0x13bfff),LV_ALIGN_TOP_RIGHT,-18,111);
     panel(p,17,145,236,1,0x243b52);
     label(p,18,151,"前方充电站");label(p,195,151,"模拟",muted);
     for(int i=0;i<2;i++){
