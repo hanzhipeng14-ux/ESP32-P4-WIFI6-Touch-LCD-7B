@@ -601,6 +601,7 @@ void menu(){
     auto sheet=panel(root,469,58,543,531,0x0c1929);
     lv_obj_add_flag(sheet,LV_OBJ_FLAG_CLICKABLE);
     label(sheet,32,29,"地图设置");
+    btn(762,76,152,"系统设置",[]{go(Settings);});
     btn(931,76,58,"X",[]{go(Map);},0x0c1929);
     const char*t[]={"手机 GPS","轨迹记录","显示轨迹","村界查询","位置上报","日间模式","设为默认位置"};
     bool *flags[]={&phone,&tracking,&trail,&village,&report,&day,&home};
@@ -650,7 +651,6 @@ void toolbar(){
         int p=wide?58-v:v;
         stroke(b,p,v==16?16:30,3,14);stroke(b,v==16?16:30,p,14,3);
     }
-    btn(wide?769:500,64,152,"系统设置",[]{go(Settings);});
     btn(wide?782:526,524,125,styles[style],[]{style=(style+1)%3;save();go(Map);});
 }
 void sidebar(const char*dir,int h){
