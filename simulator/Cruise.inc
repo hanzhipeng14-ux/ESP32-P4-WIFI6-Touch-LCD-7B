@@ -657,38 +657,84 @@ void toolbar(){
     }
     btn(wide?782:526,524,125,styles[style],[]{style=(style+1)%3;save();go(Map);});
 }
+void northDial(lv_obj_t *parent,int heading,bool online){
+    using namespace Gdiplus;
+    static uint32_t buffer[76][76];
+    static lv_image_dsc_t dial{};
+    Bitmap bitmap(76,76,304,PixelFormat32bppRGB,(BYTE*)buffer);
+    Graphics g(&bitmap);
+    g.Clear(instruments::c(0x0c1929));
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.TranslateTransform(38,38);
+    SolidBrush face(instruments::c(card)),north(instruments::c(0xff686a)),south(instruments::c(ink));
+    g.FillEllipse(&face,-37,-37,74,74);
+    if(online)g.RotateTransform(-float(heading));
+    Pen marks(instruments::c(muted),1.5f);
+    for(int i=0;i<24;i++){
+        if(i||!online)g.DrawLine(&marks,0,-34,0,i%6?-31:-27);
+        g.RotateTransform(15);
+    }
+    if(online){
+        Point a[]={{0,-21},{-6,0},{6,0}},b[]={{0,21},{-6,0},{6,0}};
+        g.FillPolygon(&north,a,3);g.FillPolygon(&south,b,3);
+        FontFamily family(L"Segoe UI");
+        Gdiplus::Font font(&family,13,FontStyleBold,UnitPixel);
+        StringFormat format;format.SetAlignment(StringAlignmentCenter);
+        format.SetLineAlignment(StringAlignmentCenter);
+        g.DrawString(L"N",1,&font,PointF(0,-29),&format,&north);
+    }else g.DrawLine(&marks,-7,0,7,0);
+    dial.header.magic=LV_IMAGE_HEADER_MAGIC;dial.header.cf=LV_COLOR_FORMAT_XRGB8888;
+    dial.header.w=76;dial.header.h=76;dial.header.stride=304;
+    dial.data_size=sizeof buffer;dial.data=(uint8_t*)buffer;
+    auto icon=lv_image_create(parent);lv_image_set_src(icon,&dial);lv_obj_set_pos(icon,75,39);
+}
+struct StationSpec {int peakKW;enum Access{Unknown,Allowed,Denied} access;};
+constexpr StationSpec demoStations[]={{480,StationSpec::Allowed},{180,StationSpec::Denied}};
+void stationSpec(lv_obj_t *box,int i,int x,int y,bool full){
+    auto spec=demoStations[i];
+    char power[48];
+    if(spec.peakKW>0)snprintf(power,sizeof power,"%s%d kW",full?"单枪最大 ":"",spec.peakKW);
+    else strcpy(power,"-- kW");
+    label(box,x,y,power,0x45caff);
+    label(box,x+(full?205:111),y,spec.access==StationSpec::Allowed?"重卡可用":
+        spec.access==StationSpec::Denied?"重卡不可用":"重卡待核实",
+        spec.access==StationSpec::Allowed?mint:spec.access==StationSpec::Denied?amber:muted);
+}
 void sidebar(const char*dir,int h){
     auto p=panel(root,754,44,270,556,0x0c1929);
     lv_obj_set_style_radius(p,0,0);
     label(p,18,14,"车头方向",muted);label(p,161,14,"九轴模拟",muted);
     auto name=label(p,0,0,sensors[0].online?dir:"--");
-    lv_obj_set_style_transform_scale(name,390,0);lv_obj_set_pos(name,35,62);
+    lv_obj_set_style_transform_scale(name,310,0);
+    lv_obj_set_pos(name,sensors[0].online&&strlen(dir)>3?13:27,62);
+    northDial(p,h,sensors[0].online);
     char deg[24]="--";if(sensors[0].online)snprintf(deg,sizeof deg,"%03d°",h);
-    auto bearing=label(p,135,58,deg,0x13bfff,&lv_font_montserrat_32);
-    lv_obj_set_style_transform_scale(bearing,288,0);
-    label(p,90,116,"车头向上",muted);
-    panel(p,17,155,236,1,0x243b52);
-    label(p,18,168,"前方充电站");label(p,195,168,"模拟",muted);
+    label(p,160,58,deg,0x13bfff,&lv_font_montserrat_32);
+    label(p,90,115,"车头向上",muted);
+    panel(p,17,145,236,1,0x243b52);
+    label(p,18,151,"前方充电站");label(p,195,151,"模拟",muted);
     for(int i=0;i<2;i++){
-        auto box=panel(p,14,206+95*i,242,85,station==i?0x185489:card);
+        auto box=panel(p,14,183+112*i,242,104,station==i?0x185489:card);
         lv_obj_add_flag(box,LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(box,[](lv_event_t*e){
             int n=int(intptr_t(lv_event_get_user_data(e)));station=n==station?-1:n;go(Map);
         },LV_EVENT_CLICKED,(void*)intptr_t(i));
-        label(box,11,10,i?"860 m":"420 m");
-        label(box,98,10,i?"左侧 河西超充":"右侧 锦山快充",muted);
-        label(box,11,48,i?"空闲 3/8":"空闲 5/12",mint);
-        label(box,134,48,i?"0.96元/度":"1.08元/度");
+        label(box,11,7,i?"860 m":"420 m");
+        label(box,94,7,i?"左侧 河西超充":"右侧 锦山快充",muted);
+        label(box,11,39,i?"空闲 3/8":"空闲 5/12",mint);
+        label(box,130,39,i?"0.96元/度":"1.08元/度");
+        stationSpec(box,i,11,71,false);
     }
-    panel(p,17,401,236,1,0x243b52);
+    panel(p,17,409,236,1,0x243b52);
     char km[40];snprintf(km,sizeof km,"%.1f km",distanceKm);
     label(p,18,419,km);label(p,130,419,gps()?"海拔 128 m":"海拔 --",muted);
     lv_obj_set_height(btn(772,520,109,"姿态",[]{go(Attitude);},blue),58);
     lv_obj_set_height(btn(895,520,109,"报告",[]{go(Trip);}),58);
     if(station>=0){
-        auto tip=panel(root,199,215,370,101,dark);
+        auto tip=panel(root,199,215,370,138,dark);
         label(tip,16,12,station?"河西超充 / 左侧 860 m":"锦山快充 / 右侧 420 m");
         label(tip,16,55,station?"空闲 3/8    0.96元/度":"空闲 5/12    1.08元/度",mint);
+        stationSpec(tip,station,16,96,true);
         btn(502,240,53,"X",[]{station=-1;go(Map);});
     }
 }
