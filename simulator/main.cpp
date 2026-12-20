@@ -6,8 +6,7 @@
 #include <wincrypt.h>
 using std::min;
 using std::max;
-#include <gdiplus.h>
-#pragma comment(lib,"gdiplus.lib")
+
 #pragma comment(lib,"crypt32.lib")
 extern "C" const lv_font_t *p4_font();
 extern "C" const lv_image_dsc_t remote_icon;
@@ -131,14 +130,76 @@ void build_ui(){
     label(note,16,170,"1024 x 600",muted);
 }
 }
-#include "Cruise.inc"
-int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){
-    Gdiplus::GdiplusStartupInput gdi;
-    ULONG_PTR handle;
-    if(Gdiplus::GdiplusStartup(&handle,&gdi,nullptr)!=Gdiplus::Ok)return 3;
+#include "../firmware/brookesia/components/Remote/Cruise.inc"
+static void preview(){
+    cruise::openMap();
+    cruise::button(cruise::root,916,528,94,"返回",[](lv_event_t*){
+        cruise::closeMap();
+    });
+}
+// Run only with a new disposable LOCALAPPDATA directory.
+static int verifyCruise(){
+    using namespace cruise;
+    if(desktop::folder().empty()||GetFileAttributesA((desktop::folder()+"\\settings.bin").c_str())!=INVALID_FILE_ATTRIBUTES)return 10;
+    Sampling test;
+    if(!test.due(0,85,358)||test.due(3000,85,1)||!test.due(5000,85,1))return 21;
+    if(!test.due(6000,85,20)||!test.due(7000,68,20))return 22;
+    if(test.due(8000,0,20)||!test.due(10000,0,20)||test.due(12000,0,21))return 23;
+    if(!test.due(13000,35,21)||test.due(15000,35,21)||!test.due(16000,35,21))return 24;
+    if(test.due(17000,-1,-1)||!test.due(19000,35,201))return 25;
+    cfg.on[6]=true;
+    options.interval=60;
+    if(!save()||!saveOptions())return 11;
+    Config c{};Options o{};
+    if(!get("settings",&c,sizeof c)||!get("options",&o,sizeof o)||!c.on[6]||o.interval!=60)return 12;
+    strcpy(cfg.key,"test");
+    resetQuota();
+    Job j{};j.settings=cfg;j.day=quota.day;j.online=true;j.attempt[0]=true;
+    account(j);
+    if(quota.calls[0]!=1||quota.calls[1]||blocked[0]<=now())return 13;
+    auto before=count;
+    sampling.lastWrite=now()-3000;
+    lastSample=0;sample();
+    if(!fix.stamp||count!=before+1)return 14;
+    flushTrack();
+    Block disk{};
+    if(!get("track0",&disk,sizeof disk)||disk.seq!=count)return 15;
+    sensors[1].online=false;lastSample=0;sample();
+    if(fix.stamp||count!=before+1)return 16;
+    caching=true;
+    std::vector<uint16_t> data(65536,123),copy(65536,0);
+    if(!diskTile(j.tile,data.data(),true)||!diskTile(j.tile,copy.data(),false)||data!=copy)return 17;
+    caching=false;if(diskTile(j.tile,copy.data(),false))return 18;
+    j.success[0]=true;account(j);
+    if(blocked[0]||quota.calls[0]!=2)return 19;
+    cfg.key[0]=0;
+    auto paint=[](){lv_refr_now(lv_display_get_default());};
+    settings();paint();more();paint();quotaView();paint();edit();paint();dismiss();
+    for(int i=1;i<=3;i++){details(i);paint();dismiss();}
+    visible(side,true);paint();closeMap();
+    return 0;
+}
+int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR args,int){
+    bool testing=args&&!wcscmp(args,L"--self-test");
+    if(testing){
+        char tmp[MAX_PATH]{},dir[MAX_PATH]{};
+        if(!GetTempPathA(MAX_PATH,tmp))return 4;
+        snprintf(dir,sizeof dir,"%sP4JK-selftest-%lu-%llu",tmp,GetCurrentProcessId(),GetTickCount64());
+        if(!CreateDirectoryA(dir,nullptr)||!SetEnvironmentVariableA("LOCALAPPDATA",dir))return 5;
+    }
+
     SetProcessDPIAware();
     lv_init();
-    auto display=lv_windows_create_display(L"P4JK Pro  |  巡航模拟器",1024,600,100,true,false);
+    if(testing){
+        static uint32_t buffer[1024*600];
+        auto screen=lv_display_create(1024,600);
+        lv_display_set_buffers(screen,buffer,nullptr,sizeof buffer,LV_DISPLAY_RENDER_MODE_FULL);
+        lv_display_set_flush_cb(screen,[](lv_display_t *d,const lv_area_t*,uint8_t*){lv_display_flush_ready(d);});
+        lv_display_set_dpi(screen,160);
+        preview();
+        return verifyCruise();
+    }
+    auto display=lv_windows_create_display(L"P4JK Pro  |  巡航模拟器",1024,600,100,true,true);
     if(!display)return 1;
     // The Windows backend allocates the frame buffer on its first display timer tick.
     const auto start=GetTickCount64();
@@ -156,7 +217,9 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){
     lv_display_set_dpi(display,160);
     lv_windows_acquire_pointer_indev(display);
     lv_windows_acquire_keypad_indev(display);
-    cruise::init();
+    build_ui();
+    button(lv_screen_active(),788,550,210,"返回巡航",[](lv_event_t*){preview();});
+    preview();
     lv_obj_invalidate(lv_screen_active());
     lv_refr_now(display);
     lv_unlock();

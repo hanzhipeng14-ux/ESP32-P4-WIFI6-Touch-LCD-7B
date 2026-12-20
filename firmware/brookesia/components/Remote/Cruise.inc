@@ -1,3 +1,7 @@
+#include <cerrno>
+#ifdef _WIN32
+#include "desktop.inc"
+#else
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
 #include "esp_sntp.h"
@@ -5,6 +9,7 @@
 #include "esp_heap_caps.h"
 #include "esp_jpeg_dec.h"
 #include "board_storage.h"
+#include <sys/stat.h>
 #include "png.h"
 #include "cJSON.h"
 #include "nvs.h"
@@ -13,11 +18,13 @@
 #include <string>
 
 extern "C" void cruise_ble(bool);
+#endif
 namespace cruise {
 using diagnostics::Fix;
 static Fix phone;
 static std::atomic<bool> accept{};
 static int64_t now(){return esp_timer_get_time()/1000;}
+#ifndef _WIN32
 extern "C" void cruise_packet(const uint8_t *p){
     if(!accept||p[0]!=0x50||p[1]!=1)return;
     auto u=[&](int i){return p[i]+256*p[i+1];};
@@ -30,6 +37,7 @@ extern "C" void cruise_packet(const uint8_t *p){
     phone=f;
     portEXIT_CRITICAL(&diagnostics::guard);
 }
+#endif
 struct Config {
     bool on[8]={false,true,true,true,false,false,false,false};
     int style{};
@@ -37,57 +45,148 @@ struct Config {
     char key[65]{},url[192]{},token[160]{},device[49]{};
 };
 static Config cfg;
+struct Options {
+    bool cache=false,names=true,alerts=true;
+    int interval=15,stopped=300,source=0,sensitivity=1;
+};
+static Options options;
+static std::atomic<bool> caching{};
+static std::atomic<unsigned> readErrors{},writeErrors{},villageErrors{},hits{},writes{};
+
+#ifdef _WIN32
+static bool put(const char *k,const void *data,size_t n){return desktop::store(k,data,n);}
+static bool get(const char *k,void *data,size_t n){return desktop::read(k,data,n);}
+#else
 static nvs_handle_t nv;
+static bool put(const char *k,const void *data,size_t n){
+    return nv&&nvs_set_blob(nv,k,data,n)==ESP_OK&&nvs_commit(nv)==ESP_OK;
+}
+static bool get(const char *k,void *data,size_t n){
+    size_t len=n;
+    return nv&&nvs_get_blob(nv,k,data,&len)==ESP_OK&&len==n;
+}
+#endif
 static const char *notice="";
+static bool saveOptions(){
+    bool ok=put("options",&options,sizeof options);
+    notice=ok?"已保存":"保存失败";
+    return ok;
+}
 static bool save(){
-    bool ok=nv&&nvs_set_blob(nv,"settings",&cfg,sizeof(cfg))==ESP_OK&&nvs_commit(nv)==ESP_OK;
+    bool ok=put("settings",&cfg,sizeof cfg);
     notice=ok?"已保存":"保存失败";
     return ok;
 }
 struct Point {int32_t lat,lon;uint32_t ts;};
 struct Block {uint32_t seq;Point p[16];};
+static constexpr unsigned blocks=512,capacity=blocks*16;
 static Block *history;
+struct Projection {int32_t x,y;};
+static Projection *projected;
+static Projection project(Point p){
+    double y=asinh(tan(std::clamp(p.lat/1e7,-85.,85.)*3.141592653589793/180))/3.141592653589793;
+    return {(int32_t)lround((p.lon/1e7+180)/360*67108864.),(int32_t)lround((1-y)*33554432.)};
+}
 static unsigned count;
-static bool dirty;
+static bool dirty,writeFault;
+static int64_t dirtySince;
+struct Sampling {
+    bool stopped=false,started=false,havePrevious=false;
+    int64_t lastWrite=-1,previousTime=0,intenseUntil=0,slowSince=-1;
+    double previousSpeed=0,previousCourse=-1,lastCourse=-1;
+    static double turn(double a,double b){
+        if(a<0||b<0)return 0;
+        auto d=fabs(a-b);return std::min(d,360.-d);
+    }
+    bool due(int64_t t,double speed,double course){
+        if(speed<0){havePrevious=false;slowSince=-1;return false;}
+        if(speed<1){
+            if(slowSince<0)slowSince=t;
+            if(stopped||t-slowSince<2000)return false;
+            stopped=true;havePrevious=false;lastWrite=t;
+            return true;
+        }
+        slowSince=-1;
+        if(speed<3)return false;
+        bool depart=stopped||!started;
+        stopped=false;started=true;
+        auto dt=t-previousTime;
+        if(havePrevious&&dt>0&&dt<=3500){
+            double accel=fabs(speed-previousSpeed)*1000./(3.6*dt);
+            if(accel>=2.5||turn(course,previousCourse)>=10||turn(course,lastCourse)>=15)
+                intenseUntil=t+3000;
+        }
+        previousTime=t;previousSpeed=speed;previousCourse=course;havePrevious=true;
+        int interval=t<intenseUntil?1000:speed>=80?5000:3000;
+        if(!depart&&lastWrite>=0&&t-lastWrite<interval)return false;
+        lastWrite=t;lastCourse=course;
+        return true;
+    }
+};
+static Sampling sampling;
 static void flushTrack(){
-    if(!dirty||!nv||!count)return;
-    unsigned i=((count-1)/16)%64;
+    if(!dirty||!history||!count)return;
+    unsigned i=((count-1)/16)%blocks;
     char k[12];snprintf(k,sizeof(k),"track%u",i);
     auto &b=history[i];b.seq=count;
-    if(nvs_set_blob(nv,k,&b,sizeof b)==ESP_OK&&nvs_commit(nv)==ESP_OK)dirty=false;
+    writeFault=!put(k,&b,sizeof b);
+    if(!writeFault){dirty=false;dirtySince=0;}
     else notice="轨迹保存失败";
 }
 static void load(){
     static bool loaded;
     if(loaded)return;
+#ifdef _WIN32
+    history=(Block*)calloc(blocks,sizeof(Block));
+    if(!history){notice="轨迹内存不足";return;}
+#else
     if(nvs_open("cruise",NVS_READWRITE,&nv)!=ESP_OK){notice="存储不可用";return;}
-    history=(Block*)heap_caps_calloc(64,sizeof(Block),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    history=(Block*)heap_caps_calloc(blocks,sizeof(Block),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
     if(!history){nvs_close(nv);nv=0;notice="轨迹内存不足";return;}
+#endif
+    projected=(Projection*)heap_caps_malloc(capacity*sizeof(Projection),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
     loaded=true;
-    size_t n=sizeof cfg;
     Config tmp;
-    if(nvs_get_blob(nv,"settings",&tmp,&n)==ESP_OK&&n==sizeof tmp)cfg=tmp;
-    for(unsigned i=0;i<64;i++){
-        char k[12];snprintf(k,sizeof k,"track%u",i);n=sizeof(Block);
-        if(nvs_get_blob(nv,k,&history[i],&n)==ESP_OK)count=std::max<unsigned>(count,history[i].seq);
+    if(get("settings",&tmp,sizeof tmp)&&tmp.style>=0&&tmp.style<3)cfg=tmp;
+    get("options",&options,sizeof options);
+    if(options.source<0||options.source>2)options={};
+    for(unsigned i=0;i<blocks;i++){
+        char k[12];snprintf(k,sizeof k,"track%u",i);
+        if(get(k,&history[i],sizeof(Block))&&history[i].seq<=capacity)
+            count=std::max<unsigned>(count,history[i].seq);
     }
+    if(projected)for(unsigned i=0;i<std::min(count,capacity);i++)projected[i]=project(history[i/16].p[i%16]);
     accept=cfg.on[0];
     if(accept)cruise_ble(true);
 }
 static double world(int z){return 256.*(1<<z);}
 static double px(double lon,int z){return (lon+180)/360*world(z);}
-static double py(double lat,int z){return (1-asinh(tan(std::clamp(lat,-85.,85.)*M_PI/180))/M_PI)*.5*world(z);}
+static double py(double lat,int z){return (1-asinh(tan(std::clamp(lat,-85.,85.)*3.141592653589793/180))/3.141592653589793)*.5*world(z);}
 struct Tile {int x,y,z,style;uint16_t *pixels;};
 struct Job {
     int kind;
     Tile tile;
     Config settings;
+    Options opts;
+    bool online;
+    uint32_t day;
+    bool attempt[2],success[2],skipNames;
     Fix fix;
     char result[100];
 };
+#ifdef _WIN32
+static std::future<Job> pending;
+static bool jobs=true;
+#else
 static QueueHandle_t jobs,done;
 
+#endif
 static std::atomic<bool> reporting{},villages{};
+#ifdef _WIN32
+static void *ram(size_t bytes){return malloc(bytes);}
+using desktop::decode;
+static int request(const char *url,uint8_t *buf,int cap){return desktop::download(url,buf,cap);}
+#else
 static int request(const char *url,uint8_t *buf,int cap,const char *body=nullptr,const char *token=nullptr){
     esp_http_client_config_t opt{};
     opt.url=url;opt.timeout_ms=4500;opt.crt_bundle_attach=esp_crt_bundle_attach;
@@ -136,17 +235,116 @@ static bool decode(uint8_t *src,int len,uint16_t *dst,bool overlay){
         !jpeg_dec_get_outbuf_len(h,&bytes)&&bytes==131072&&!jpeg_dec_process(h,&io);
     jpeg_dec_close(h);return ok;
 }
+#endif
+// Fixed-size direct-mapped cache. Only the IO worker opens files.
+struct TileHeader { uint32_t magic,x,y,z,style,checksum; };
+static uint32_t checksum(const uint16_t *p){
+    uint32_t h=2166136261u;
+    for(int i=0;i<65536;i++)h=(h^p[i])*16777619u;
+    return h;
+}
+static bool diskTile(Tile t,uint16_t *pixels,bool write){
+    if(!caching||!pixels)return false;
+    auto &errors=write?writeErrors:readErrors;
+#ifdef _WIN32
+    auto folder=desktop::folder();
+    if(folder.empty()){errors++;return false;}
+#else
+    if(board_sdcard_mount()!=ESP_OK){errors++;return false;}
+    std::string folder="/sdcard";
+#endif
+    TileHeader h{0x504d3031u,unsigned(t.x),unsigned(t.y),unsigned(t.z),unsigned(t.style),0};
+    unsigned slot=(h.x+31*h.y+59*h.z+97*h.style)%256;
+    char name[24];snprintf(name,sizeof name,"/PM%03u.BIN",slot);
+    folder+="/P4MAP01";
+#ifdef _WIN32
+    if(_mkdir(folder.c_str())&&errno!=EEXIST){errors++;return false;}
+#else
+    if(mkdir(folder.c_str(),0755)&&errno!=EEXIST){errors++;return false;}
+#endif
+    auto path=folder+name;
+    if(!caching)return false;
+    FILE *fp=fopen(path.c_str(),write?"wb":"rb");
+    if(!fp){if(write||errno!=ENOENT)errors++;return false;}
+    bool ok=true;
+    if(write){
+        h.checksum=checksum(pixels);
+        ok=fwrite(&h,sizeof h,1,fp)==1;
+    }else{
+        TileHeader old{};
+        ok=fread(&old,sizeof old,1,fp)==1;
+        if(ok&&memcmp(&h,&old,offsetof(TileHeader,checksum))){fclose(fp);return false;}
+        h=old;
+    }
+    for(int n=0;ok&&caching&&n<65536;n+=2048){
+        auto p=pixels+n;
+        ok=(write?fwrite(p,4096,1,fp):fread(p,4096,1,fp))==1;
+    }
+    if(fclose(fp))ok=false;
+    if(!caching)return false;
+    if(!ok||(!write&&checksum(pixels)!=h.checksum)){errors++;return false;}
+    if(write)writes++;else hits++;
+    return true;
+}
+// Counts map HTTP attempts only. All edits happen on the single map worker.
+struct Quota { uint32_t day,key,calls[6]; };
+static uint32_t dayNumber(){
+    auto utc=time(nullptr);
+    return utc>1700000000?uint32_t((utc+8*3600)/86400):0;
+}
+static uint32_t keyId(const char *s){
+    uint32_t h=2166136261u;
+    while(*s)h=(h^uint8_t(*s++))*16777619u;
+    return h;
+}
+static Quota quota{};
+static uint32_t savedCalls;
+static int64_t blocked[6];
+static unsigned failures[6];
+static void resetQuota(){
+    auto id=keyId(cfg.key),day=dayNumber();
+    if(!day||!cfg.key[0]||(id==quota.key&&day==quota.day))return;
+    char name[16];snprintf(name,sizeof name,"q%08x",unsigned(id));
+    Quota prior{};
+    if(get(name,&prior,sizeof prior)&&prior.day==day&&prior.key==id)quota=prior;
+    else quota={day,id,{}};
+    savedCalls=0;
+    for(int i=0;i<6;i++){blocked[i]=0;failures[i]=0;}
+}
+static void account(Job &j){
+    if(!j.online||!quota.day||strcmp(j.settings.key,cfg.key)||j.day!=quota.day)return;
+    for(int i=0;i<2;i++)if(j.attempt[i]){
+        int k=(j.tile.style%3)*2+i;
+        quota.calls[k]++;savedCalls++;
+        if(j.success[i]){failures[k]=0;blocked[k]=0;}
+        else{
+            failures[k]=std::min(7u,failures[k]+1);
+            blocked[k]=now()+(3000LL<<failures[k]);
+        }
+    }
+    if(savedCalls>=8){
+        char name[16];snprintf(name,sizeof name,"q%08x",unsigned(quota.key));
+        if(put(name,&quota,sizeof quota))savedCalls=0;
+    }
+}
 static void fetch(Job &j){
     auto &t=j.tile;
     static const char *layers[][2]={{"vec","cva"},{"img","cia"},{"ter","cta"}};
-    auto src=(uint8_t*)ram(262144);
     auto dst=(uint16_t*)ram(131072);
-    if(src&&dst)for(int i=0;i<2;i++){
-        char url[450];auto l=layers[t.style][i];
+    if(j.opts.cache&&diskTile(t,dst,false)){t.pixels=dst;return;}
+    auto src=(uint8_t*)ram(262144);
+    bool complete=false;
+    if(src&&dst&&j.online)for(int i=0;i<(j.opts.names?2:1);i++){
+        char url[450];auto l=layers[t.style%3][i];
         snprintf(url,sizeof url,"https://t0.tianditu.gov.cn/%s_w/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=%s&STYLE=default&TILEMATRIXSET=w&FORMAT=tiles&TILEMATRIX=%d&TILEROW=%d&TILECOL=%d&tk=%s",l,l,t.z,t.y,t.x,j.settings.key);
-        if(!decode(src,request(url,src,262144),dst,i))break;
+        if(i&&j.skipNames)break;
+        j.attempt[i]=true;
+        j.success[i]=decode(src,request(url,src,262144),dst,i);
+        if(!j.success[i])break;
         t.pixels=dst;
+        complete=!j.opts.names||i==1;
     }
+    if(j.opts.cache&&complete)diskTile(t,dst,true);
     free(src);if(!t.pixels)free(dst);
 }
 
@@ -173,23 +371,29 @@ static bool inside(FILE *fp,int x,int y,long end,char *name){
 static void lookup(Job &j){
     strcpy(j.result,"村界 --");
     if(!villages)return;
+#ifdef _WIN32
+    FILE *fp=fopen((desktop::folder()+"/villages.p4v").c_str(),"rb");
+#else
     const char *path="/sdcard/p4jk/admin/villages.p4v";
     FILE *fp=fopen(path,"rb");
     if(!fp&&board_sdcard_mount()==ESP_OK)fp=fopen(path,"rb");
-    if(!fp)return;
+#endif
+    if(!fp){villageErrors++;return;}
     int x=lround(j.fix.lon*1e5),y=lround(j.fix.lat*1e5);
     char magic[8],name[100];int32_t h[5];
-    if(fread(magic,8,1,fp)&&!memcmp(magic,"P4VILL01",8)){
+    if(fread(magic,8,1,fp)!=1||memcmp(magic,"P4VILL01",8)){villageErrors++;fclose(fp);return;}
+    {
         while(villages&&fread(h,20,1,fp)){
             auto pos=ftell(fp);
-            if(pos<0||pos>1000000000||h[4]<6||h[4]>16000000)break;
+            if(pos<0||pos>1000000000||h[4]<6||h[4]>16000000){villageErrors++;break;}
             long end=pos+h[4];
             if(x>=h[0]&&x<=h[2]&&y>=h[1]&&y<=h[3]&&inside(fp,x,y,end,name)){
                 strcpy(j.result,name);break;
             }
-            if(fseek(fp,end,SEEK_SET))break;
+            if(fseek(fp,end,SEEK_SET)){villageErrors++;break;}
         }
     }
+    if(ferror(fp))villageErrors++;
     fclose(fp);
 }
 static bool configured(const Config &s){
@@ -197,6 +401,16 @@ static bool configured(const Config &s){
         !strpbrk(s.url," \r\n?#@")&&!strpbrk(s.token,"\r\n")&&
         strspn(s.device,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")==strlen(s.device);
 }
+#ifdef _WIN32
+static Job simulate(Job j){
+    auto hr=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+    if(j.kind==2)lookup(j);
+    else if(j.kind==1)strcpy(j.result,"模拟不上传");
+    else fetch(j);
+    if(SUCCEEDED(hr))CoUninitialize();
+    return j;
+}
+#else
 static void sendFix(Job &j){
     strcpy(j.result,"上报未确认");
     auto &s=j.settings;auto f=j.fix;
@@ -224,51 +438,73 @@ static void sendFix(Job &j){
         cJSON_GetNumberValue(cJSON_GetArrayItem(cJSON_GetObjectItem(root,"acked_ids"),0))==id)strcpy(j.result,"上报成功");
     cJSON_Delete(root);
 }
+static QueueHandle_t uploads,receipts;
+static void uploadWorker(void*){
+    Job j{};
+    while(xQueueReceive(uploads,&j,portMAX_DELAY)){
+        sendFix(j);
+        xQueueOverwrite(receipts,&j);
+    }
+}
 static void worker(void*){
     Job job{};
     while(xQueueReceive(jobs,&job,portMAX_DELAY)){
         if(job.kind==2)lookup(job);
-        else if(job.kind==1)sendFix(job);
         else fetch(job);
         xQueueSend(done,&job,portMAX_DELAY);
     }
 }
+#endif
 static Fix fix;
 static bool fromPhone;
 static char village[100]="--",report[100]="--";
 static int drive,rest;
-static int64_t lastSample,recordAt,reportAt,villageAt;
+static char readings[7][100];
+static double km;
+
+static int64_t lastSample,reportAt,villageAt;
 static bool busy;
 static void sample(){
     auto t=now();
-    diagnostics::Snapshot data;
+    diagnostics::Snapshot data{};
     Fix mobile;
+#ifdef _WIN32
+    if(sensors[1].online)data.fix={36.6512,117.1201,double(sensors[1].value),-1,-1,esp_timer_get_time()};
+    for(int i=0;i<7;i++)if(sensors[i].online)
+        snprintf(data.row[i],100,"%.2f %s",sensors[i].value/(i==6?100.:1.),sensors[i].unit);
+    data.stamp=esp_timer_get_time();
+#else
     portENTER_CRITICAL(&diagnostics::guard);
     data=diagnostics::latest;mobile=phone;
     portEXIT_CRITICAL(&diagnostics::guard);
+#endif
     auto fresh=[](Fix f){return f.stamp&&esp_timer_get_time()-f.stamp<3500000;};
-    fromPhone=cfg.on[0]&&fresh(mobile);
-    fix=fromPhone?mobile:fresh(data.fix)?data.fix:Fix{};
+    fromPhone=cfg.on[0]&&options.source!=1&&fresh(mobile);
+    fix=fromPhone?mobile:options.source!=2&&fresh(data.fix)?data.fix:Fix{};
     if(data.stamp&&esp_timer_get_time()-data.stamp<3500000&&!strstr(data.row[0],"待校准")){
         double a;
         if(sscanf(data.row[0],"%lf",&a)==1&&a>=0&&a<360)fix.course=a;
     }
+    for(int i=0;i<7;i++)snprintf(readings[i],100,"%s",data.stamp&&esp_timer_get_time()-data.stamp<3500000&&*data.row[i]?data.row[i]:"--");
     if(t-lastSample<1000)return;
     int dt=lastSample&&t-lastSample<3000?(t-lastSample)/1000:0;
     lastSample=dt?lastSample+dt*1000:t;
-    if(fix.speed>=3){drive+=dt;rest=0;}
+    if(fix.speed>=3){drive+=dt;km+=dt*fix.speed/3600.;rest=0;}
     else if(fix.speed>=0&&fix.speed<1){rest+=dt;if(rest>=1200)drive=0;}
     else rest=0;
-    if(!fix.stamp){strcpy(village,"--");strcpy(report,"--");villageAt=0;return;}
-    if(history&&cfg.on[2]&&t>=recordAt){
+    if(dirty&&t-dirtySince>=30000){flushTrack();if(dirty)dirtySince=t;}
+    if(!fix.stamp){sampling.havePrevious=false;sampling.slowSince=-1;strcpy(village,"--");strcpy(report,"--");villageAt=0;return;}
+    if(history&&cfg.on[2]&&count<capacity&&sampling.due(lastSample,fix.speed,fix.course)){
         if(count%16==0)flushTrack();
         if(!dirty||count%16){
-            auto &p=history[count/16%64].p[count%16];
+            auto &p=history[count/16%blocks].p[count%16];
             p={(int32_t)lround(fix.lat*1e7),(int32_t)lround(fix.lon*1e7),(uint32_t)time(nullptr)};
+            if(projected)projected[count%capacity]=project(p);
+            if(!dirty)dirtySince=t;
             count++;dirty=true;
-            if(!(count%4))flushTrack();
+            if(!(count%16)||sampling.stopped)flushTrack();
         }
-        recordAt=t+15000;
+
     }
 }
 
@@ -276,9 +512,12 @@ struct Slot {
     Tile tile{};
     lv_image_dsc_t img{};
     lv_obj_t *view{};
-    int64_t used{};
+    int64_t used{},expires{};
 };
 static Slot slots[32];
+struct Miss {Tile tile;int64_t until;};
+static Miss missing[32];
+static int cursorMiss;
 static lv_obj_t *root,*base,*trail,*mark,*hud,*speed,*bearing,*driveBox,*progress,*address,*style,*zoom,*panel,*keyboard,*hint;
 static lv_obj_t *fields[4];
 static lv_timer_t *timer;
@@ -309,9 +548,57 @@ static lv_obj_t *button(lv_obj_t *parent,int x,int y,int w,const char *s,lv_even
 static void visible(lv_obj_t *o,bool show){
     if(show)lv_obj_remove_flag(o,LV_OBJ_FLAG_HIDDEN);else lv_obj_add_flag(o,LV_OBJ_FLAG_HIDDEN);
 }
+static bool quotaOpen;
+static int detail;
+static lv_obj_t *dial,*compassText,*tripText,*detailText,*side;
+static void needle(lv_event_t *e){
+    auto layer=lv_event_get_layer(e);
+    lv_area_t a;lv_obj_get_coords(dial,&a);
+    int x=a.x1+65,y=a.y1+65;
+    lv_draw_line_dsc_t d;lv_draw_line_dsc_init(&d);
+    for(int i=0;i<36;i++){
+        double r=i*3.14159265/18;
+        int len=i%9?54:48;
+        d.width=i%9?2:4;d.color=lv_color_hex(i?0x9ab4cc:0xff6565);
+        d.p1.x=x+lround(sin(r)*len);d.p1.y=y-lround(cos(r)*len);
+        d.p2.x=x+lround(sin(r)*60);d.p2.y=y-lround(cos(r)*60);
+        lv_draw_line(layer,&d);
+    }
+    if(fix.course<0)return;
+    double r=-fix.course*3.14159265/180;
+    for(int i=-1;i<=1;i+=2){
+        d.color=lv_color_hex(i==1?0xff6464:0xe9f7ff);
+        for(int k=0;k<46;k++){
+            d.width=std::max(2,18-k*18/46);
+            d.p1.x=x+lround(i*sin(r)*k);d.p1.y=y-lround(i*cos(r)*k);
+            d.p2.x=x+lround(i*sin(r)*(k+2));d.p2.y=y-lround(i*cos(r)*(k+2));
+            lv_draw_line(layer,&d);
+        }
+    }
+}
 static void dismiss(){
+    quotaOpen=false;detail=0;
     if(panel&&lv_obj_is_valid(panel))lv_obj_delete(panel);
     panel=nullptr;keyboard=nullptr;hint=nullptr;
+}
+static void start();
+static void updateDetails(){
+    if(!detail||!panel)return;
+    char b[640];
+    if(detail==1)snprintf(b,sizeof b,"九轴航向    %s\n\n气压    %s\n\n车内    %s       车外    %s\n\n光照    %s       电源    %s",
+        readings[0],readings[2],readings[3],readings[4],readings[5],readings[6]);
+    if(detail==2)snprintf(b,sizeof b,"本次里程    %.2f km\n\n已保留轨迹    %u / %u 点\n\n位置上报    %s\n\n村界    %s\n\n地图缓存命中    %u 次",
+        km,std::min(count,capacity),capacity,reporting?report:"关闭",villages?village:"关闭",hits.load());
+    if(detail==3)snprintf(b,sizeof b,"累计驾驶    %02d:%02d:%02d       距 4 小时    %02d:%02d\n\n停车休息    %02d:%02d    /    20 分钟\n\n1 小时    首次提醒         2 小时    安排休息\n\n3 小时    注意休息         3 小时 50 分    尽快休息\n\n4 小时    请安全停车休息",
+        drive/3600,drive/60%60,drive%60,std::max(0,14400-drive)/3600,std::max(0,14400-drive)/60%60,rest/60,rest%60);
+    lv_label_set_text(detailText,b);
+}
+static void details(int mode){
+    dismiss();detail=mode;
+    panel=box(root,68,40,888,482);
+    label(panel,36,34,mode==1?"车辆姿态与传感器":mode==2?"行程报告":"驾驶休息",0x46ebca);
+    button(panel,692,20,162,"返回地图",[](lv_event_t*){dismiss();});
+    detailText=label(panel,36,105,"");lv_obj_set_width(detailText,812);updateDetails();
 }
 static void settings();
 static void edit(){
@@ -345,20 +632,80 @@ static void edit(){
     keyboard=lv_keyboard_create(panel);lv_obj_set_size(keyboard,1024,302);
     lv_obj_align(keyboard,LV_ALIGN_BOTTOM_MID,0,0);lv_keyboard_set_textarea(keyboard,fields[0]);
 }
+static void more();
+static lv_obj_t *quotaRows[6]{};
+
+static void refreshQuota(){
+    static const char *names[]={"矢量底图","矢量注记","影像底图","影像注记","地形底图","地形注记"};
+    for(int i=0;i<6;i++){
+        unsigned n=quota.calls[i];
+        if(!*cfg.key||!dayNumber())lv_label_set_text_fmt(quotaRows[i],"%s     --",names[i]);
+        else lv_label_set_text_fmt(quotaRows[i],"%s      %u 次       估剩 %u / 10000   %s",names[i],n,n>=10000?0:10000-n,now()<blocked[i]?"稍后重试":"");
+    }
+}
+static void quotaView(){
+    dismiss();quotaOpen=true;
+    panel=box(root,180,8,814,544);
+    label(panel,24,22,"天地图  /  本机今日请求与估算剩余量");
+    button(panel,670,10,118,"返回",[](lv_event_t*){more();});
+    for(int i=0;i<6;i++)quotaRows[i]=label(panel,32,92+i*56,"",i/2==cfg.style?0x45ebca:0xf5faff);
+    label(panel,24,444,"北京时间零点重计，缓存命中不计次。",0x92bad9);
+    label(panel,24,480,"不含其他设备。实际余额请以天地图控制台为准。",0x92bad9);
+    refreshQuota();
+}
+static void more(){
+    dismiss();
+    panel=box(root,346,4,668,552);
+    label(panel,24,18,"系统设置");
+    button(panel,158,8,180,"API 剩余量",[](lv_event_t*){quotaView();});
+    button(panel,354,8,170,"接口设置",[](lv_event_t*){edit();});
+    button(panel,544,8,100,"返回",[](lv_event_t*){settings();});
+    const char *items[]={"定位来源","行驶上报","停车上报","地图注记","驾驶提醒"};
+    const char *sources[]={"自动选择","板载 GPS","仅手机 GPS"};
+    for(int i=0;i<5;i++){
+        label(panel,30,84+i*60,items[i]);
+        const char *val=i==0?sources[options.source]:i==1?(options.interval==15?"15 秒":options.interval==30?"30 秒":"60 秒"):
+            i==2?(options.stopped==300?"5 分钟":"10 分钟"):(i==3?options.names:options.alerts)?"开启":"关闭";
+        button(panel,355,72+i*60,288,val,[](lv_event_t *e){
+            int k=(intptr_t)lv_event_get_user_data(e);
+            auto old=options;
+            if(k==0)options.source=(options.source+1)%3;
+            if(k==1)options.interval=options.interval==15?30:options.interval==30?60:15;
+            if(k==2)options.stopped=options.stopped==300?600:300;
+            if(k==3)options.names=!options.names;
+            if(k==4)options.alerts=!options.alerts;
+            if(!saveOptions())options=old;
+            reportAt=0;retry=0;more();
+        },i);
+    }
+    label(panel,26,385,"TF 诊断   /   本次开机累计",0x45ebca);
+    auto stat=label(panel,26,424,"");
+    lv_label_set_text_fmt(stat,"缓存命中 %u   写入 %u   读错 %u   写错 %u\n村界错误 %u    关缓存和村界可停用地图读卡",
+        hits.load(),writes.load(),readErrors.load(),writeErrors.load(),villageErrors.load());
+    label(panel,26,502,options.source==2&&!cfg.on[0]?"仅手机定位需打开手机 GPS":notice,0xffbf70);
+}
 static void settings(){
     dismiss();
     panel=box(root,420,4,596,544);
     label(panel,24,20,"地图设置");
-    button(panel,286,8,194,"接口设置",[](lv_event_t*){edit();});
+    button(panel,286,8,194,"系统设置",[](lv_event_t*){more();});
     button(panel,496,8,76,"X",[](lv_event_t*){dismiss();});
-    static const char *names[]={"手机 GPS","自动缩放","轨迹记录","显示轨迹","村界查询","位置上报","日间模式","设为默认位置"};
-    for(int i=0;i<8;i++){
-        label(panel,28,76+53*i,names[i]);
-        auto sw=lv_switch_create(panel);lv_obj_set_size(sw,66,34);lv_obj_set_pos(sw,490,72+53*i);
-        if(cfg.on[i])lv_obj_add_state(sw,LV_STATE_CHECKED);
+    static const char *names[]={"手机 GPS","自动缩放","轨迹记录","显示轨迹","村界查询","位置上报","日间模式","设为默认位置","地图缓存"};
+    for(int i=0;i<9;i++){
+        label(panel,28,72+47*i,names[i]);
+        auto sw=lv_switch_create(panel);lv_obj_set_size(sw,66,34);lv_obj_set_pos(sw,490,68+47*i);
+        if(i==8?options.cache:cfg.on[i])lv_obj_add_state(sw,LV_STATE_CHECKED);
         lv_obj_add_event_cb(sw,[](lv_event_t *e){
             int k=(intptr_t)lv_event_get_user_data(e);auto o=(lv_obj_t*)lv_event_get_target(e);
             bool on=lv_obj_has_state(o,LV_STATE_CHECKED);
+            if(k==8){
+                options.cache=on;
+                if(!saveOptions())options.cache=!on;
+                caching=options.cache;retry=0;for(auto &m:missing)m.until=0;
+                if(options.cache)lv_obj_add_state(o,LV_STATE_CHECKED);else lv_obj_remove_state(o,LV_STATE_CHECKED);
+                lv_label_set_text(hint,options.cache==on?(on?"按需读写缓存":"缓存关闭，村界查询单独控制"):notice);
+                return;
+            }
             auto prev=cfg;
             if(k==7&&on&&!fix.stamp)notice="等待有效定位";
             else if(k==5&&on&&!configured(cfg))notice="请先填写上报服务、设备编号和令牌";
@@ -368,13 +715,15 @@ static void settings(){
                 if(save()){
                     if(k==0){
                         accept=on;cruise_ble(on);
+                        #ifndef _WIN32
                         portENTER_CRITICAL(&diagnostics::guard);phone={};portEXIT_CRITICAL(&diagnostics::guard);
+                        #endif
                         if(on)notice="手机连接 P4JK-GPS 后发送定位";
                     }
                     if(k==1)manual=0;
-                    if(k==2&&!on)flushTrack();
+                    if(k==2){sampling={};if(!on)flushTrack();}
                     if(k==4){villages=on;villageAt=0;strcpy(village,"--");}
-                    if(k==5){reporting=on;reportAt=0;strcpy(report,"--");}
+                    if(k==5){reporting=on;if(on)start();reportAt=0;strcpy(report,"--");}
                 }else cfg=prev;
             }
             if(cfg.on[k])lv_obj_add_state(o,LV_STATE_CHECKED);else lv_obj_remove_state(o,LV_STATE_CHECKED);
@@ -388,30 +737,45 @@ static void change(int z){
     retry=0;
 }
 static void drawTrail(lv_event_t *e){
-    if(!cfg.on[3]||count<2)return;
+    if(!cfg.on[3]||count<2||!history)return;
     auto layer=lv_event_get_layer(e);
     lv_area_t area;lv_obj_get_coords(trail,&area);
     lv_draw_line_dsc_t d;lv_draw_line_dsc_init(&d);d.color=lv_color_hex(0x00c6ff);d.width=5;
     Point prev{};
-    for(unsigned i=count>1024?count-1024:0;i<count;i++){
-        auto p=history[i/16%64].p[i%16];
-        int x=lround(px(p.lon/1e7,level)-centerX*world(level))+512+area.x1;
-        int y=lround(py(p.lat/1e7,level)-centerY*world(level))+348+area.y1;
+    int cx=lround(centerX*world(level)),cy=lround(centerY*world(level));
+    int shift=18-level;
+    for(unsigned i=count>capacity?count-capacity:0;i<count;i++){
+        auto p=history[i/16%blocks].p[i%16];
+        auto v=projected?projected[i%capacity]:project(p);
+        int x=(v.x>>shift)-cx+512+area.x1;
+        int y=(v.y>>shift)-cy+348+area.y1;
         d.p2.x=x;d.p2.y=y;
-        if(prev.ts&&p.ts>=prev.ts&&p.ts-prev.ts<=60&&abs(x-d.p1.x)<1800&&abs(y-d.p1.y)<1800)
+        if(!(x<area.x1&&d.p1.x<area.x1)&&!(x>area.x2&&d.p1.x>area.x2)&&
+           !(y<area.y1&&d.p1.y<area.y1)&&!(y>area.y2&&d.p1.y>area.y2)&&
+           (x!=d.p1.x||y!=d.p1.y)&&prev.ts&&p.ts>=prev.ts&&p.ts-prev.ts<=60&&abs(x-d.p1.x)<1800&&abs(y-d.p1.y)<1800)
             lv_draw_line(layer,&d);
         prev=p;d.p1=d.p2;
     }
 }
 static bool submit(Job &j){
     if(!jobs||busy)return false;
-    j.settings=cfg;j.fix=fix;
+    j.settings=cfg;j.opts=options;j.fix=fix;
+#ifdef _WIN32
+    pending=std::async(std::launch::async,simulate,j);
+    busy=true;
+#else
     busy=xQueueSend(jobs,&j,0)==pdTRUE;
+#endif
     return busy;
 }
 static void result(){
     Job j{};
+#ifdef _WIN32
+    if(!busy||pending.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
+    j=pending.get();
+#else
     if(!done||!xQueueReceive(done,&j,0))return;
+#endif
     busy=false;
     if(j.kind==1){if(reporting&&fix.stamp&&!strcmp(cfg.url,j.settings.url))strcpy(report,j.result);return;}
     if(j.kind==2){
@@ -419,11 +783,27 @@ static void result(){
         else strcpy(village,"--");
         return;
     }
-    if(!j.tile.pixels){retry=now()+6000;mapState="地图加载失败";return;}
-    auto &s=*std::min_element(slots,slots+32,[](auto &a,auto &b){return a.used<b.used;});
+    account(j);
+    if(!j.tile.pixels){
+        retry=now()+(j.online?3000:0);
+        if(!j.online)missing[cursorMiss++%32]={j.tile,now()+60000};
+        mapState=j.online?"地图加载失败":"无离线瓦片";
+        return;
+    }
+    auto selected=std::min_element(slots,slots+32,[](auto &a,auto &b){return a.used<b.used;});
+    for(auto &slot:slots)if(slot.tile.pixels&&slot.tile.x==j.tile.x&&slot.tile.y==j.tile.y&&
+        slot.tile.z==j.tile.z&&slot.tile.style==j.tile.style)selected=&slot;
+    auto &s=*selected;
     if(s.view&&lv_obj_is_valid(s.view))lv_obj_delete(s.view);
-    if(s.tile.pixels){lv_image_cache_drop(&s.img);free(s.tile.pixels);}
+    if(s.tile.pixels){
+#if LV_CACHE_DEF_SIZE > 0
+        lv_image_cache_drop(&s.img);
+#endif
+        free(s.tile.pixels);
+    }
     s={};s.tile=j.tile;s.used=now();
+    if(j.opts.names&&j.online&&!j.success[1])
+        s.expires=std::max<int64_t>(now()+60000,blocked[2*(j.tile.style%3)+1]);
     auto &img=s.img;
     img.header.magic=LV_IMAGE_HEADER_MAGIC;img.header.cf=LV_COLOR_FORMAT_RGB565;
     img.header.w=256;img.header.h=256;img.header.stride=512;
@@ -433,6 +813,8 @@ static void result(){
 
 static void render(bool net){
     bool positioned=fix.stamp||cfg.on[7];
+    int layer=cfg.style*2;
+    bool allowed=net&&*cfg.key&&now()>=blocked[layer];
     if(follow&&positioned){
         centerX=px(fix.stamp?fix.lon:cfg.lon,0)/256.;
         centerY=py(fix.stamp?fix.lat:cfg.lat,0)/256.;
@@ -450,7 +832,7 @@ static void render(bool net){
         if(!s.tile.pixels)continue;
         auto &a=s.tile;
         int x=a.x*256-left,y=a.y*256-top;
-        bool show=positioned&&a.z==level&&a.style==cfg.style&&x> -256&&x<1024&&y> -256&&y<600;
+        bool show=positioned&&a.z==level&&a.style==cfg.style+3*int(options.names)&&x> -256&&x<1024&&y> -256&&y<600;
         if(show){
             if(!s.view){s.view=lv_image_create(base);lv_image_set_src(s.view,&s.img);lv_obj_remove_flag(s.view,LV_OBJ_FLAG_CLICKABLE);}
             s.used=t;lv_obj_set_pos(s.view,x,y);
@@ -459,13 +841,16 @@ static void render(bool net){
         }
         if(s.view)visible(s.view,show);
     }
-    if(positioned&&net&&!busy&&t>=retry&&*cfg.key){
+    if(positioned&&(caching||allowed)&&!busy&&t>=retry){
+        j.online=allowed;j.day=quota.day;j.skipNames=now()<blocked[layer+1];
         for(int x=std::max(0,left/256);x<(1<<level)&&x*256<left+1024;x++)
         for(int y=std::max(0,top/256);y<(1<<level)&&y*256<top+600;y++){
             bool have=false;
-            for(auto &s:slots)if(s.tile.pixels&&s.tile.x==x&&s.tile.y==y&&s.tile.z==level&&s.tile.style==cfg.style)have=true;
+            for(auto &s:slots)if(s.tile.pixels&&(!s.expires||s.expires>t||!allowed)&&s.tile.x==x&&s.tile.y==y&&s.tile.z==level&&s.tile.style==cfg.style+3*int(options.names))have=true;
+            if(!j.online)for(auto &m:missing)
+                if(t<m.until&&m.tile.x==x&&m.tile.y==y&&m.tile.z==level&&m.tile.style==cfg.style+3*int(options.names))have=true;
             int d=abs(x*256-left-384)+abs(y*256-top-220);
-            if(!have&&d<best){j.tile={x,y,level,cfg.style,nullptr};best=d;}
+            if(!have&&d<best){j.tile={x,y,level,cfg.style+3*int(options.names),nullptr};best=d;}
         }
         if(best<INT_MAX)submit(j);
     }
@@ -481,7 +866,11 @@ static void render(bool net){
     if(fix.course<0)lv_label_set_text(bearing,"--");
     else lv_label_set_text_fmt(bearing,"%s  %03d°",dir[int((fix.course+22.5)/45)%8],int(lround(fix.course))%360);
     lv_obj_center(bearing);
-    const char *alert=drive>=14400?"请停车休息":drive>=13800?"尽快休息":drive>=10800?"注意休息":drive>=7200?"安排休息":drive>=3600?"已驾驶":"驾驶";
+    lv_label_set_text(compassText,lv_label_get_text(bearing));
+    lv_obj_invalidate(dial);
+    char dist[64];snprintf(dist,sizeof dist,"%.1f km     海拔 --",km);lv_label_set_text(tripText,dist);
+    updateDetails();
+    const char *alert=!options.alerts?"驾驶":drive>=14400?"请停车休息":drive>=13800?"尽快休息":drive>=10800?"注意休息":drive>=7200?"安排休息":drive>=3600?"已驾驶":"驾驶";
     if(fix.speed<0)lv_label_set_text(driveBox,"驾驶  --");
     else lv_label_set_text_fmt(driveBox,"%s  %02d:%02d",alert,drive/3600,drive/60%60);
     lv_obj_set_style_bg_color(progress,lv_color_hex(drive>=10800?0xff8956:0x42ecc5),0);
@@ -492,8 +881,12 @@ static void render(bool net){
     lv_label_set_text_fmt(address,"%s  %s  %s  %s",cfg.on[4]?village:"",pos,fix.stamp?"":positioned?"默认位置":"",status);
 }
 static void tick(lv_timer_t*){
-    result();sample();
+    resetQuota();result();sample();
     auto t=now();
+#ifdef _WIN32
+    time_t utc=time(nullptr);
+    bool wifi=true,synced=true;
+#else
     wifi_ap_record_t info{};
     bool wifi=esp_wifi_sta_get_ap_info(&info)==ESP_OK;
     time_t utc=time(nullptr);
@@ -502,17 +895,34 @@ static void tick(lv_timer_t*){
         esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
         esp_sntp_setservername(0,"ntp.aliyun.com");esp_sntp_init();
     }
+#endif
     bool net=wifi&&synced;
-    if(!busy&&fix.stamp){
-        Job j{};
-        if(reporting&&net&&t>=reportAt){
-            j.kind=1;if(submit(j))reportAt=t+15000;
-        }else if(villages&&t>=villageAt){
-            j.kind=2;if(submit(j))villageAt=t+30000;
-        }
+    Job update{};
+#ifndef _WIN32
+    if(receipts&&xQueueReceive(receipts,&update,0)&&reporting&&fix.stamp&&!strcmp(cfg.url,update.settings.url))
+        strcpy(report,update.result);
+#endif
+    if(reporting&&fix.stamp&&net&&t>=reportAt){
+#ifdef _WIN32
+        strcpy(report,"模拟不上传");
+#else
+        update.settings=cfg;update.fix=fix;
+        if(!uploads)strcpy(report,"上报启动失败");
+        else xQueueOverwrite(uploads,&update);
+#endif
+        reportAt=t+1000*(fix.speed>=0&&fix.speed<1?options.stopped:options.interval);
+    }
+    if(!busy&&fix.stamp&&villages&&t>=villageAt){
+        update.kind=2;if(submit(update))villageAt=t+30000;
     }
     if(!root||!lv_obj_is_valid(root))return;
     char clock[12]="--:--",signal[16]="--";
+#ifdef _WIN32
+    struct tm local{};localtime_s(&local,&utc);strftime(clock,sizeof clock,"%H:%M",&local);
+    MEMORYSTATUSEX m{};m.dwLength=sizeof m;GlobalMemoryStatusEx(&m);
+    int ramPercent=m.dwMemoryLoad;
+    char mem[24]="--";
+#else
     if(synced){utc+=28800;struct tm local{};gmtime_r(&utc,&local);strftime(clock,sizeof clock,"%H:%M",&local);}
     if(wifi)snprintf(signal,sizeof signal,"%d",info.rssi);
     auto usage=[](uint32_t caps){
@@ -520,15 +930,32 @@ static void tick(lv_timer_t*){
         return total?int((total-heap_caps_get_free_size(caps))*100ULL/total):-1;
     };
     char mem[24]="--";int used=usage(MALLOC_CAP_SPIRAM);
+    int ramPercent=usage(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
     if(used>=0)snprintf(mem,sizeof mem,"%d%%",used);
+#endif
+    const char *gps=fromPhone?"手机 GPS":fix.stamp?"板载 GPS":"GPS --";
+#ifdef _WIN32
+    gps=fix.stamp?"模拟 GPS":"GPS --";
+#endif
     lv_label_set_text_fmt(hud,"%s   %s   %s    RAM %d%%    PSRAM %s    Wi-Fi %s    %s",
-        clock,fromPhone?"手机 GPS":fix.stamp?"板载 GPS":"GPS --",
-        history&&cfg.on[2]&&fix.stamp?(dirty&&*notice&&!strcmp(notice,"轨迹保存失败")?"记录失败":"记录中"):"记录 --",
-        usage(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),mem,signal,reporting?(net?report:"上报 --"):"");
+        clock,gps,
+        cfg.on[2]?(!history||writeFault?"记录失败":count>=capacity?"轨迹已满":!fix.stamp||fix.speed<0?"记录 --":sampling.stopped?"已停车":count>=capacity*8/10?"容量不足":"记录中"):"记录关",
+        ramPercent,mem,signal,reporting?(net?report:"上报 --"):"");
+    if(quotaOpen&&panel)refreshQuota();
     render(net);
 }
 static void start(){
     load();villages=cfg.on[4];reporting=cfg.on[5]&&configured(cfg);
+    caching=options.cache;
+#ifndef _WIN32
+    if(reporting&&!uploads){
+        uploads=xQueueCreate(1,sizeof(Job));receipts=xQueueCreate(1,sizeof(Job));
+        if(!uploads||!receipts||xTaskCreate(uploadWorker,"cruise_report",14336,nullptr,3,nullptr)!=pdPASS){
+            if(uploads)vQueueDelete(uploads);
+            if(receipts)vQueueDelete(receipts);
+            uploads=receipts=nullptr;
+        }
+    }
     diagnostics::tracking=true;diagnostics::start();
     if(!jobs){
         jobs=xQueueCreate(1,sizeof(Job));done=xQueueCreate(1,sizeof(Job));
@@ -538,13 +965,14 @@ static void start(){
             jobs=done=nullptr;
         }
     }
+#endif
     if(!timer)timer=lv_timer_create(tick,500,nullptr);
 }
 static void openMap(){
     start();follow=true;change(15);
     root=box(lv_screen_active(),0,0,1024,600,0x112739,0);
     lv_obj_add_event_cb(root,[](lv_event_t*){
-        root=panel=keyboard=hint=nullptr;
+        root=panel=keyboard=hint=nullptr;detail=0;quotaOpen=false;
         for(auto &s:slots)s.view=nullptr;
     },LV_EVENT_DELETE,nullptr);
     base=box(root,0,0,1024,600,0x142b3c,0);
@@ -578,6 +1006,24 @@ static void openMap(){
     style=button(root,796,528,106,"矢量",[](lv_event_t*){
         cfg.style=(cfg.style+1)%3;change(level);save();render(false);
     });
+    lv_obj_add_event_cb(driveCard,[](lv_event_t*){details(3);},LV_EVENT_CLICKED,nullptr);
+    side=box(root,754,44,270,556,0x0b1929,0);
+    dial=box(side,70,4,130,130,0x152c40,65);
+    lv_obj_add_event_cb(dial,needle,LV_EVENT_DRAW_MAIN,nullptr);
+    compassText=label(side,12,122,"--",0x45ebca);
+    label(side,16,161,"前方充电站");
+    for(int i=0;i<2;i++){
+        auto station=box(side,14,196+110*i,242,100,0x152c40);
+        label(station,12,7,"距离 --     位置 --");
+        label(station,12,37,"空闲 --     价格 --",0x45ebca);
+        label(station,12,67,"功率 --     重卡 --",0x92bad9);
+    }
+    tripText=label(side,16,420,"--");
+    button(side,14,470,112,"姿态",[](lv_event_t*){details(1);});
+    button(side,140,470,112,"报告",[](lv_event_t*){details(2);});
+    button(side,199,6,62,"X",[](lv_event_t*){visible(side,false);});
+    visible(side,false);
+    button(root,924,122,86,"仪表",[](lv_event_t*){visible(side,true);lv_obj_move_to_index(side,-1);});
     tick(nullptr);
 }
 static void closeMap(){
@@ -588,6 +1034,7 @@ static void closeMap(){
     for(auto &s:slots)s.view=nullptr;
 }
 }
+#ifndef _WIN32
 namespace esp_brookesia::apps {
 class Cruise final:public systems::phone::App {
 public:
@@ -612,3 +1059,5 @@ ESP_UTILS_REGISTER_PLUGIN_WITH_CONSTRUCTOR(systems::base::App, Cruise, "Cruise",
     return std::make_shared<Cruise>();
 })
 }
+
+#endif
