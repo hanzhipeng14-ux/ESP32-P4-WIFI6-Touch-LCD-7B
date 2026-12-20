@@ -19,7 +19,8 @@ static atomic_uint last;
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time()/1000); }
 static uint8_t *in,*out;
 static size_t ni,no;
-static char pin[8],token[33];
+static const char pin[]="0000";
+static char token[33];
 static SemaphoreHandle_t ready,gate;
 static bool request;
 static uint8_t *pixels;
@@ -149,7 +150,6 @@ static void change(void *arg)
         httpd_uri_t api={.uri="/control",.method=HTTP_POST,.handler=serve};
         if (gate && ready && httpd_start(&server,&cfg)==ESP_OK &&
             httpd_register_uri_handler(server,&home)==ESP_OK && httpd_register_uri_handler(server,&api)==ESP_OK) {
-            snprintf(pin,sizeof(pin),"%06u",(unsigned)(esp_random()%1000000));
             failures=0; paired=false; last=now_ms(); enabled=true;
         } else {
             if (server) httpd_stop(server);

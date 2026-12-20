@@ -8,8 +8,8 @@ button,input{border:0;color:white;border-radius:12px;padding:12px 16px;font:inhe
 main input,main button{width:100%;margin:6px 0}main input{text-align:center;letter-spacing:.24em;font-size:24px}main button{background:#1265ee}
 section{width:100%;text-align:center}img{display:block;margin:auto;touch-action:none;user-select:none;-webkit-touch-callout:none;width:min(100vw,calc((100dvh - 64px)*1.70666));aspect-ratio:1024/600;background:black}footer{display:flex;gap:6px;align-items:center;justify-content:center;padding:6px}footer button{padding:10px}footer input{width:min(32vw,250px)}span{color:#71deea;font-size:12px}
 </style>
-<main><small>P4 &nbsp; / &nbsp; REMOTE</small><h1>连接车载屏幕</h1><p>输入屏幕上显示的 6 位配对码。<br>仅在可信的局域网中使用。</p>
-<form><input aria-label="配对码" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required autocomplete="off"><button>开始镜像</button></form><p id="err"></p></main>
+<main><small>P4 &nbsp; / &nbsp; REMOTE</small><h1>连接车载屏幕</h1><p>输入屏幕上显示的 4 位配对码。<br>仅在可信的局域网中使用。</p>
+<form><input aria-label="配对码" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" required autocomplete="off"><button>开始镜像</button></form><p id="err"></p></main>
 <section hidden><img draggable="false" alt="等待画面"><footer><span>连接中</span><input placeholder="输入文字" maxlength="32" autocomplete="off"><button id="send">发送</button><button id="del">⌫</button><button id="enter">回车</button><button id="full">全屏</button></footer></section>
 <script>
 const $=s=>document.querySelector(s),screenImage=$('img'),statusText=$('span');
