@@ -2,6 +2,13 @@
 #include "lvgl.h"
 #include <algorithm>
 #include <cstdio>
+#include <string>
+#include <wincrypt.h>
+using std::min;
+using std::max;
+#include <gdiplus.h>
+#pragma comment(lib,"gdiplus.lib")
+#pragma comment(lib,"crypt32.lib")
 extern "C" const lv_font_t *p4_font();
 extern "C" const lv_image_dsc_t remote_icon;
 
@@ -124,10 +131,14 @@ void build_ui(){
     label(note,16,170,"1024 x 600",muted);
 }
 }
+#include "Cruise.inc"
 int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){
+    Gdiplus::GdiplusStartupInput gdi;
+    ULONG_PTR handle;
+    if(Gdiplus::GdiplusStartup(&handle,&gdi,nullptr)!=Gdiplus::Ok)return 3;
     SetProcessDPIAware();
     lv_init();
-    auto display=lv_windows_create_display(L"P4JK Pro  |  传感器模拟器",1024,600,100,true,false);
+    auto display=lv_windows_create_display(L"P4JK Pro  |  巡航模拟器",1024,600,100,true,false);
     if(!display)return 1;
     // The Windows backend allocates the frame buffer on its first display timer tick.
     const auto start=GetTickCount64();
@@ -144,7 +155,8 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){
     }
     lv_display_set_dpi(display,160);
     lv_windows_acquire_pointer_indev(display);
-    build_ui();
+    lv_windows_acquire_keypad_indev(display);
+    cruise::init();
     lv_obj_invalidate(lv_screen_active());
     lv_refr_now(display);
     lv_unlock();
