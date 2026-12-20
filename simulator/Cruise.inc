@@ -754,7 +754,7 @@ void map(){
     if(gps())snprintf(num,sizeof num,"%d",state==Moving?sensors[1].value:0);
     speedDigits(num);
     if(wide){
-    auto heading=mapBadge(LV_ALIGN_TOP_RIGHT,-100,129);
+    auto heading=mapBadge(LV_ALIGN_TOP_LEFT,18,206);
     const char* dirs[]={"北","东北","东","东南","南","西南","西","西北"};
     int h=sensors[0].value;
     snprintf(num,sizeof num,"%s   %03d°",dirs[((h+22)/45)%8],h);
