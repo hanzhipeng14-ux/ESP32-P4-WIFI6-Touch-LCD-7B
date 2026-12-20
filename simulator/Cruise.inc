@@ -338,12 +338,14 @@ void speedDigits(const char *num){
     RectF bounds;
     path.GetBounds(&bounds);
     if(bounds.Width<=0||bounds.Height<=0){
-        label(root,75,111,num,ink,&lv_font_montserrat_32);
-        label(root,75,188,"km/h",0x13bfff);
+        auto card=panel(root,18,64,128,108,dark);
+        lv_obj_align(label(card,0,0,num,ink,&lv_font_montserrat_32),LV_ALIGN_TOP_MID,0,12);
+        lv_obj_align(label(card,0,0,"km/h",0x13bfff),LV_ALIGN_BOTTOM_MID,0,-12);
         return;
     }
     float scale=std::min(142.f/bounds.Width,64.f/bounds.Height);
     if(num[0]=='-')scale=1.f;
+    const float numberWidth=bounds.Width*scale;
     g.TranslateTransform(80.f-scale*(bounds.X+bounds.Width/2),38.f-scale*(bounds.Y+bounds.Height/2));
     g.ScaleTransform(scale,scale);
     SolidBrush brush(Color(255,245,250,255));
@@ -356,10 +358,15 @@ void speedDigits(const char *num){
     brush.SetColor(Color(255,19,191,255));
     g.FillPath(&brush,&path);
     face.header.magic=LV_IMAGE_HEADER_MAGIC;face.header.cf=LV_COLOR_FORMAT_XRGB8888;
+    const int half=std::min(80,int(std::max(numberWidth,bounds.Width)/2)+5);
+    auto speedCard=panel(root,18,64,2*half+20,132,dark);
+    lv_obj_set_style_radius(speedCard,20,0);
+    lv_obj_set_style_clip_corner(speedCard,true,0);
     face.header.w=160;face.header.h=120;face.header.stride=640;
     face.data_size=sizeof data;face.data=(uint8_t*)data;
-    auto display=lv_image_create(root);
-    lv_image_set_src(display,&face);lv_obj_set_pos(display,23,101);
+    auto display=lv_image_create(speedCard);
+    lv_image_set_src(display,&face);
+    lv_obj_center(display);
 }
 void map(){
     tree=lv_image_create(root);
@@ -375,8 +382,6 @@ void map(){
     },LV_EVENT_PRESSING,nullptr);
     paint();
     status=label(root,18,9,"");
-    auto speedCard=panel(root,18,64,170,174,dark);
-    lv_obj_set_style_radius(speedCard,28,0);
     char num[40]="--";
     if(gps())snprintf(num,sizeof num,"%d",state==Moving?sensors[1].value:0);
     speedDigits(num);
