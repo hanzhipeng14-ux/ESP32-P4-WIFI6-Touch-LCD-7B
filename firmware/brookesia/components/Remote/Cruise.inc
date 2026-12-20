@@ -212,6 +212,8 @@ static int request(const char *url,uint8_t *buf,int cap,const char *body=nullptr
         size=esp_http_client_read_response(h,(char*)buf,cap);
         if(size<0||!esp_http_client_is_complete_data_received(h))size=0;
     }
+    int status=esp_http_client_get_status_code(h);
+    if(!body&&status>0&&status!=200)size=-status;
     esp_http_client_close(h);esp_http_client_cleanup(h);
     return size;
 }
@@ -327,7 +329,9 @@ static void account(Job &j){
         if(j.success[i]){failures[k]=0;blocked[k]=0;}
         else{
             failures[k]=std::min(7u,failures[k]+1);
-            blocked[k]=now()+(3000LL<<failures[k]);
+            bool denied=!strcmp(j.result,"地图 HTTP 429")||!strcmp(j.result,"地图 HTTP 403")||
+                        !strcmp(j.result,"地图 HTTP 401")||!strcmp(j.result,"地图返回非图片");
+            blocked[k]=now()+(denied?(3000LL<<failures[k]):failures[k]<3?500:5000);
         }
     }
     if(savedCalls>=8){
@@ -339,6 +343,7 @@ static void fetch(Job &j){
     auto &t=j.tile;
     static const char *layers[][2]={{"vec","cva"},{"img","cia"},{"ter","cta"}};
     auto dst=(uint16_t*)ram(131072);
+    if(!dst){strcpy(j.result,"瓦片内存不足");return;}
     if(j.opts.cache&&diskTile(t,dst,false)){t.pixels=dst;return;}
     auto src=(uint8_t*)ram(262144);
     bool complete=false;
@@ -347,7 +352,12 @@ static void fetch(Job &j){
         snprintf(url,sizeof url,"https://t0.tianditu.gov.cn/%s_w/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=%s&STYLE=default&TILEMATRIXSET=w&FORMAT=tiles&TILEMATRIX=%d&TILEROW=%d&TILECOL=%d&tk=%s",l,l,t.z,t.y,t.x,j.settings.key);
         if(i&&j.skipNames)break;
         j.attempt[i]=true;
-        j.success[i]=decode(src,request(url,src,262144),dst,i);
+        int bytes=request(url,src,262144);
+        j.success[i]=bytes>0&&decode(src,bytes,dst,i);
+        if(!j.success[i]){
+            if(bytes<0)snprintf(j.result,sizeof j.result,"地图 HTTP %d",-bytes);
+            else strcpy(j.result,!bytes?"瓦片连接或读取失败":src[0]==137||src[0]==255?"瓦片解码失败":"地图返回非图片");
+        }
         if(!j.success[i])break;
         t.pixels=dst;
         complete=!j.opts.names||i==1;
@@ -376,6 +386,58 @@ static bool inside(FILE *fp,int x,int y,long end,char *name){
     }
     return hit&&ftell(fp)==end;
 }
+struct VillageEntry {int32_t box[4];uint32_t offset,bytes;};
+struct VillageHeader {uint32_t magic,size,stamp,sample,count,crc;};
+static uint32_t villageHash(uint32_t h,const void *data,size_t bytes){
+    auto p=(const uint8_t*)data;
+    while(bytes--)h=(h^*p++)*16777619u;
+    return h;
+}
+// Worker-owned. TF copies may change timestamps, so check the original three content probes.
+static bool indexedVillage(FILE *fp,FILE *idx,int x,int y,Job &j){
+    static VillageHeader cached{};
+    static VillageEntry *entries=nullptr;
+    VillageHeader h{};
+    if(fread(&h,sizeof h,1,idx)!=1||h.magic!=0x31495650||!h.count||h.count>262144||
+       h.size<64||h.size>INT_MAX||fseek(fp,0,SEEK_END)||ftell(fp)!=long(h.size)||
+       fseek(idx,0,SEEK_END)||ftell(idx)!=long(sizeof h+h.count*sizeof(VillageEntry)))return false;
+    uint32_t hash=2166136261u;
+    for(uint32_t pos:{0u,unsigned((h.size-64)/2),unsigned(h.size-64)}){
+        uint8_t buf[64];
+        if(fseek(fp,pos,SEEK_SET)||fread(buf,64,1,fp)!=1)return false;
+        hash=villageHash(hash,buf,64);
+    }
+    if(hash!=h.sample)return false;
+    if(!entries||memcmp(&cached,&h,sizeof h)){
+        cached={};free(entries);entries=(VillageEntry*)ram(h.count*sizeof(VillageEntry));
+        if(!entries){strcpy(j.result,"村界内存不足");return false;}
+        if(fseek(idx,sizeof h,SEEK_SET))return false;
+        hash=2166136261u;
+        uint32_t next=8;
+        for(uint32_t k=0;k<h.count&&villages;){
+            unsigned n=std::min<unsigned>(512,h.count-k);
+            if(fread(entries+k,sizeof(VillageEntry),n,idx)!=n)return false;
+            hash=villageHash(hash,entries+k,n*sizeof(VillageEntry));
+            for(unsigned a=0;a<n;a++){
+                auto &e=entries[k++];
+                if(e.offset!=next+20||e.bytes<8||e.bytes>4194304||uint64_t(e.offset)+e.bytes>h.size)return false;
+                next=e.offset+e.bytes;
+            }
+        }
+        if(hash!=h.crc||next!=h.size)return false;
+        cached=h;
+    }
+    for(uint32_t k=0;k<h.count&&villages;k++){
+        auto &e=entries[k];auto b=e.box;
+        if(x<b[0]||x>b[2]||y<b[1]||y>b[3])continue;
+        char name[100];
+        if(fseek(fp,e.offset,SEEK_SET))return false;
+        if(inside(fp,x,y,e.offset+e.bytes,name)){strcpy(j.result,name);return true;}
+        if(ferror(fp)||ftell(fp)!=long(e.offset+e.bytes))return false;
+    }
+    strcpy(j.result,"未匹配村界");
+    return true;
+}
 static void lookup(Job &j){
     strcpy(j.result,"村界 --");
     if(!villages)return;
@@ -383,15 +445,33 @@ static void lookup(Job &j){
     FILE *fp=fopen((desktop::folder()+"/villages.p4v").c_str(),"rb");
 #else
     CardAccess access;
-    if(!access.held)return;
+    if(!access.held){strcpy(j.result,"TF 忙");return;}
     const char *path="/sdcard/p4jk/admin/villages.p4v";
     FILE *fp=fopen(path,"rb");
     if(!fp&&board_sdcard_mount()==ESP_OK)fp=fopen(path,"rb");
 #endif
-    if(!fp){villageErrors++;return;}
+    if(!fp){villageErrors++;strcpy(j.result,"村界包打不开");return;}
     int x=lround(j.fix.lon*1e5),y=lround(j.fix.lat*1e5);
     char magic[8],name[100];int32_t h[5];
     if(fread(magic,8,1,fp)!=1||memcmp(magic,"P4VILL01",8)){villageErrors++;fclose(fp);return;}
+#ifdef _WIN32
+    FILE *idx=fopen((desktop::folder()+"/villages.p4i").c_str(),"rb");
+#else
+    FILE *idx=fopen("/sdcard/p4jk/admin/villages.p4i","rb");
+#endif
+    if(idx){
+        strcpy(j.result,"村界索引或数据异常");
+        bool ok=indexedVillage(fp,idx,x,y,j);
+        fclose(idx);
+        if(ok){fclose(fp);return;}
+        villageErrors++;
+    }else strcpy(j.result,"村界索引打不开");
+    // Keep the legacy scan for small standalone packs only.
+    if(fseek(fp,0,SEEK_END)||ftell(fp)<8||ftell(fp)>1048576||fseek(fp,8,SEEK_SET)){
+        if(!idx)villageErrors++;
+        fclose(fp);return;
+    }
+    strcpy(j.result,"未匹配村界");
     {
         while(villages&&fread(h,20,1,fp)){
             auto pos=ftell(fp);
@@ -526,6 +606,8 @@ struct Slot {
 };
 static Slot slots[32];
 struct Miss {Tile tile;int64_t until;};
+static Miss failedTiles[32];
+static unsigned failedCursor;
 static Miss missing[32];
 static int cursorMiss;
 static lv_obj_t *root,*base,*trail,*mark,*hud,*speed,*bearing,*driveBox,*progress,*address,*style,*zoom,*panel,*keyboard,*hint;
@@ -789,15 +871,19 @@ static void result(){
     busy=false;
     if(j.kind==1){if(reporting&&fix.stamp&&!strcmp(cfg.url,j.settings.url))strcpy(report,j.result);return;}
     if(j.kind==2){
+        if(!strcmp(j.result,"TF 忙"))villageAt=now()+1500;
         if(villages&&fix.stamp&&fabs(j.fix.lat-fix.lat)+fabs(j.fix.lon-fix.lon)<.003)strcpy(village,j.result);
         else strcpy(village,"--");
         return;
     }
     account(j);
+    if(j.tile.z!=level||j.tile.style!=cfg.style+3*int(options.names)||strcmp(j.settings.key,cfg.key)){
+        free(j.tile.pixels);return;
+    }
     if(!j.tile.pixels){
-        retry=now()+(j.online?3000:0);
+        if(j.online)failedTiles[failedCursor++%32]={j.tile,now()+10000};
         if(!j.online)missing[cursorMiss++%32]={j.tile,now()+60000};
-        mapState=j.online?"地图加载失败":"无离线瓦片";
+        if(j.online)mapState=*j.result?j.result:"瓦片内存不足";
         return;
     }
     auto selected=std::min_element(slots,slots+32,[](auto &a,auto &b){return a.used<b.used;});
@@ -812,16 +898,20 @@ static void result(){
         free(s.tile.pixels);
     }
     s={};s.tile=j.tile;s.used=now();
-    if(j.opts.names&&j.online&&!j.success[1])
+    if(j.opts.names&&j.online&&j.attempt[0]&&!j.success[1])
         s.expires=std::max<int64_t>(now()+60000,blocked[2*(j.tile.style%3)+1]);
     auto &img=s.img;
     img.header.magic=LV_IMAGE_HEADER_MAGIC;img.header.cf=LV_COLOR_FORMAT_RGB565;
     img.header.w=256;img.header.h=256;img.header.stride=512;
     img.data_size=131072;img.data=(uint8_t*)s.tile.pixels;
-    mapState.clear();
+    if(j.online&&j.attempt[1]&&!j.success[1])mapState=std::string("注记 ")+j.result;
+    else mapState.clear();
 }
 
+static bool networkReady;
+static int64_t settleUntil;
 static void render(bool net){
+    networkReady=net;
     bool positioned=fix.stamp||cfg.on[7];
     int layer=cfg.style*2;
     bool allowed=net&&*cfg.key&&now()>=blocked[layer];
@@ -851,13 +941,13 @@ static void render(bool net){
         }
         if(s.view)visible(s.view,show);
     }
-    if(positioned&&(caching||allowed)&&!busy&&t>=retry){
+    if(positioned&&(caching||allowed)&&!busy&&t>=settleUntil&&t>=retry){
         j.online=allowed;j.day=quota.day;j.skipNames=now()<blocked[layer+1];
         for(int x=std::max(0,left/256);x<(1<<level)&&x*256<left+1024;x++)
         for(int y=std::max(0,top/256);y<(1<<level)&&y*256<top+600;y++){
             bool have=false;
             for(auto &s:slots)if(s.tile.pixels&&(!s.expires||s.expires>t||!allowed)&&s.tile.x==x&&s.tile.y==y&&s.tile.z==level&&s.tile.style==cfg.style+3*int(options.names))have=true;
-            if(!j.online)for(auto &m:missing)
+            for(auto &m:(j.online?failedTiles:missing))
                 if(t<m.until&&m.tile.x==x&&m.tile.y==y&&m.tile.z==level&&m.tile.style==cfg.style+3*int(options.names))have=true;
             int d=abs(x*256-left-384)+abs(y*256-top-220);
             if(!have&&d<best){j.tile={x,y,level,cfg.style+3*int(options.names),nullptr};best=d;}
@@ -991,7 +1081,7 @@ static void openMap(){
         lv_indev_get_vect(in,&v);if(!v.x&&!v.y)return;
         follow=false;centerX=std::clamp(centerX-v.x/world(level),0.,1.);
         centerY=std::clamp(centerY-v.y/world(level),0.,1.);
-        render(false);
+        settleUntil=now()+180;render(networkReady);
     },LV_EVENT_PRESSING,nullptr);
     trail=box(root,0,0,1024,600);
     lv_obj_set_style_bg_opa(trail,0,0);lv_obj_remove_flag(trail,LV_OBJ_FLAG_CLICKABLE);
@@ -1009,12 +1099,12 @@ static void openMap(){
     address=label(box(root,18,528,764,48),12,10,"");
     button(root,924,60,86,"设置",[](lv_event_t*){settings();});
     for(int i:{1,-1})button(root,938,i==1?190:248,70,i==1?"+":"-",[](lv_event_t *e){
-        change(level+(intptr_t)lv_event_get_user_data(e));manual=now()+30000;render(false);
+        change(level+(intptr_t)lv_event_get_user_data(e));manual=now()+30000;settleUntil=now()+180;render(networkReady);
     },i);
     zoom=label(box(root,938,306,70,44),12,8,"");
     button(root,924,362,86,"定位",[](lv_event_t*){follow=true;manual=0;});
     style=button(root,796,528,106,"矢量",[](lv_event_t*){
-        cfg.style=(cfg.style+1)%3;change(level);save();render(false);
+        cfg.style=(cfg.style+1)%3;change(level);save();settleUntil=now()+180;render(networkReady);
     });
     lv_obj_add_event_cb(driveCard,[](lv_event_t*){details(3);},LV_EVENT_CLICKED,nullptr);
     side=box(root,754,44,270,556,0x0b1929,0);
