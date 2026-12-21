@@ -304,12 +304,38 @@ static int verifyCruise(){
     dismiss();
     if(!checkDates())return 30;
     for(int i=1;i<=3;i++){details(i);paint();dismiss();}
+    drive=rest=0;km=0;clockKnown=clockPark=false;
+    advanceDrive(1,true,60);advanceDrive(600,true,60);
+    if(drive!=600||km<9.99)return 40;
+    advanceDrive(300,true,0);
+    if(drive!=900||rest!=300||!clockPark)return 41;
+    advanceDrive(60,true,60);
+    if(drive!=960||rest||clockPark)return 42;
+    advanceDrive(30,false,-1);
+    if(drive!=990)return 43;
+    advanceDrive(1200,true,0);
+    if(rest!=1200||drive!=2190)return 44;
+    advanceDrive(5,true,60);
+    if(drive||rest||km||!clockKnown||clockPark)return 45;
+    drive=7201;km=32.4;persistDrive();
+    drive=0;km=0;driveLoaded=false;restoreDrive();
+    if(drive<7201||km!=32.4)return 46;
+    clockKnown=true;clockPark=false;reminder=-1;
+    for(int i=0;i<11;i++){
+        drive=reminderPoints[i];showDrive();paint();
+        if(reminder!=i||lv_obj_has_flag(driveMessage,LV_OBJ_FLAG_HIDDEN))return 47;
+    }
+    drive=5100;reminder=1;reminderUntil=0;showDrive();paint();
+    if(strcmp(lv_label_get_text(driveBox),"02:35")||lv_obj_get_height(driveCard)!=42)return 48;
+    clockPark=true;rest=1;showDrive();paint();
+    if(strcmp(lv_label_get_text(driveBox),"19:59")||lv_obj_has_flag(progress,LV_OBJ_FLAG_HIDDEN))return 49;
     visible(side,true);paint();closeMap();
     return 0;
 }
 int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR args,int){
     bool testing=args&&!wcscmp(args,L"--self-test");
-    if(testing){
+    bool drivePreview=args&&!wcscmp(args,L"--drive-preview");
+    if(testing||drivePreview){
         char tmp[MAX_PATH]{},dir[MAX_PATH]{};
         if(!GetTempPathA(MAX_PATH,tmp))return 4;
         snprintf(dir,sizeof dir,"%sP4JK-selftest-%lu-%llu",tmp,GetCurrentProcessId(),GetTickCount64());
@@ -349,6 +375,29 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR args,int){
     build_ui();
     button(lv_screen_active(),788,550,210,"返回巡航",[](lv_event_t*){preview();});
     preview();
+    if(drivePreview){
+        using namespace cruise;
+        lv_timer_delete(timer);timer=nullptr;
+        cfg.key[0]=0;options.alerts=true;
+        static int state;
+        static auto apply=[](){
+            using namespace cruise;
+            static const int elapsed[]={5100,3600,10800,13200,14400,5100,5100};
+            drive=elapsed[state];clockKnown=true;clockPark=state>=5;
+            rest=state==6?1200:state==5?1:0;km=68.2;
+            reminder=-1;reminderUntil=0;showDrive();
+        };
+        apply();
+        auto title=cruise::label(root,330,70,"驾驶提醒预览 / 点击下一状态",0x45ebca);
+        (void)title;
+        cruise::button(root,740,70,200,"下一状态",[](lv_event_t*){
+            state=(state+1)%7;apply();
+        });
+        cruise::button(root,740,128,200,"上一状态",[](lv_event_t*){
+            state=(state+6)%7;apply();
+        });
+        lv_timer_create([](lv_timer_t*){cruise::showDrive();},100,nullptr);
+    }
     lv_obj_invalidate(lv_screen_active());
     lv_refr_now(display);
     lv_unlock();

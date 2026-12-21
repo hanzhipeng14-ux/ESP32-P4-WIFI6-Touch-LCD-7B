@@ -747,6 +747,58 @@ static int drive,rest;
 static bool clockKnown,clockPark;
 static char readings[7][100];
 static double km;
+static const int reminderPoints[]={3600,7200,10800,11400,12000,12600,13200,13500,13800,14100,14400};
+static int reminder=-1;
+static int64_t reminderUntil;
+struct DriveSaved {
+    uint32_t magic=0x44525631;
+    int elapsed{},parkedSeconds{};
+    bool active{},parked{};
+    double distance{};
+    int64_t utc{};
+};
+static bool driveLoaded;
+static int64_t driveSavedAt;
+static void advanceDrive(int dt,bool valid,double speed){
+    dt=std::max(0,dt);
+    bool moving=valid&&speed>=3;
+    if(moving){
+        if(rest>=1200){drive=rest=0;km=0;clockKnown=false;reminder=-1;}
+        if(!clockKnown)dt=0;
+        clockKnown=true;clockPark=false;
+        km+=dt*speed/3600.;
+    }else if(valid&&speed<1&&clockKnown)clockPark=true;
+    if(!clockKnown)return;
+    if(clockPark){
+        int until=std::max(0,1200-rest);
+        drive=std::min(604800,drive+std::min(dt,until));
+        rest=std::min(1200,rest+dt);
+    }else{drive=std::min(604800,drive+dt);rest=0;}
+}
+static void persistDrive(){
+    int64_t utc=time(nullptr);
+    if(utc<1700000000)return;
+    DriveSaved saved;
+    saved.elapsed=drive;saved.parkedSeconds=rest;
+    saved.active=clockKnown;saved.parked=clockPark;saved.distance=km;saved.utc=utc;
+    if(put("driveClock",&saved,sizeof saved))driveSavedAt=now();
+}
+static void restoreDrive(){
+    if(driveLoaded)return;
+    driveLoaded=true;
+    DriveSaved saved;
+    if(!get("driveClock",&saved,sizeof saved)||saved.magic!=0x44525631||
+       saved.elapsed<0||saved.elapsed>604800||saved.parkedSeconds<0||saved.parkedSeconds>1200||
+       !std::isfinite(saved.distance)||saved.distance<0)return;
+    drive=saved.elapsed;rest=saved.parkedSeconds;clockKnown=saved.active;
+    clockPark=saved.parked;km=saved.distance;
+    // Powered-off time continues the cycle, but cannot prove uninterrupted rest.
+    int64_t utc=time(nullptr);
+    if(clockKnown&&rest<1200&&utc>=saved.utc&&saved.utc>1700000000){
+        drive=std::min<int64_t>(604800,drive+utc-saved.utc);
+        if(utc-saved.utc>30){rest=0;clockPark=false;}
+    }
+}
 
 static int64_t lastSample,reportAt,villageAt;
 static bool busy;
@@ -775,14 +827,12 @@ static void sample(){
     if(t-lastSample<1000)return;
     int dt=lastSample?int((t-lastSample)/1000):0;
     lastSample=dt?lastSample+dt*1000:t;
-    if(fix.stamp&&fix.speed>=0){
-        if(fix.speed>=3){clockKnown=true;clockPark=false;km+=dt*fix.speed/3600.;}
-        else if(fix.speed<1&&clockKnown)clockPark=true;
-    }
-    if(clockKnown){
-        if(clockPark){rest=std::min(1200,rest+dt);if(rest>=1200)drive=0;}
-        else {drive+=dt;rest=0;}
-    }
+    restoreDrive();
+    bool priorPark=clockPark,priorKnown=clockKnown;
+    int priorRest=rest;
+    advanceDrive(dt,fix.stamp&&fix.speed>=0,fix.speed);
+    if(clockPark!=priorPark||clockKnown!=priorKnown||(rest>=1200&&priorRest<1200)||t-driveSavedAt>=15000)
+        persistDrive();
     if(dirty&&t-dirtySince>=30000){flushTrack();if(dirty)dirtySince=t;}
     if(!fix.stamp){sampling.havePrevious=false;sampling.slowSince=-1;strcpy(village,"--");strcpy(report,"--");villageAt=0;return;}
     if(history&&cfg.on[2]&&sampling.due(lastSample,fix.speed,fix.course)){
@@ -809,6 +859,7 @@ static Miss failedTiles[32];
 static unsigned failedCursor;
 static Miss missing[32];
 static int cursorMiss;
+static lv_obj_t *driveCard,*driveCaption,*driveDistance,*driveMessage,*driveIcon,*driveDivider;
 static lv_obj_t *gauge,*root,*base,*trail,*mark,*hud,*speed,*bearing,*driveBox,*progress,*address,*style,*zoom,*panel,*keyboard,*hint;
 static lv_obj_t *fields[4];
 static lv_timer_t *timer;
@@ -838,6 +889,71 @@ static lv_obj_t *button(lv_obj_t *parent,int x,int y,int w,const char *s,lv_even
 }
 static void visible(lv_obj_t *o,bool show){
     if(show)lv_obj_remove_flag(o,LV_OBJ_FLAG_HIDDEN);else lv_obj_add_flag(o,LV_OBJ_FLAG_HIDDEN);
+}
+// A small steering wheel drawn with LVGL lines, matching the reminder artwork.
+static void drawDriveIcon(lv_event_t *e){
+    auto layer=lv_event_get_layer(e);
+    lv_area_t a;lv_obj_get_coords(driveIcon,&a);
+    int x=(a.x1+a.x2)/2,y=(a.y1+a.y2)/2;
+    lv_draw_line_dsc_t d;lv_draw_line_dsc_init(&d);
+    d.color=lv_obj_get_style_text_color(driveIcon,LV_PART_MAIN);d.width=3;
+    auto line=[&](int ax,int ay,int bx,int by){
+        d.p1.x=x+ax;d.p1.y=y+ay;d.p2.x=x+bx;d.p2.y=y+by;lv_draw_line(layer,&d);
+    };
+    if(clockPark&&rest>=1200){
+        line(-9,0,-2,7);line(-2,7,10,-8);
+    }else if(clockPark){
+        line(-6,11,-6,-11);line(-6,-11,5,-11);line(5,-11,9,-6);
+        line(9,-6,5,0);line(5,0,-6,0);
+    }else if(drive>=10800){
+        line(0,-13,-14,12);line(-14,12,14,12);line(14,12,0,-13);
+        line(0,-5,0,3);line(0,7,0,8);
+    }else{
+        for(int i=0;i<32;i++){
+            double r=i*6.2831853/32,q=(i+1)*6.2831853/32;
+            line(lround(cos(r)*13),lround(sin(r)*13),lround(cos(q)*13),lround(sin(q)*13));
+        }
+        line(-12,-3,12,-3);line(-4,-3,-2,2);line(4,-3,2,2);line(0,2,0,12);
+    }
+}
+static void showDrive(){
+    bool parked=clockKnown&&clockPark;
+    bool complete=parked&&rest>=1200;
+    int latest=-1;
+    for(int i=0;i<11;i++)if(drive>=reminderPoints[i])latest=i;
+    if(latest>reminder){
+        reminder=latest;
+        if(options.alerts&&!parked)
+            reminderUntil=now()+(drive>=13200?15000:drive>=10800?10000:6000);
+    }
+    bool expanded=parked||(options.alerts&&(drive>=14400||now()<reminderUntil));
+    uint32_t color=complete?0x45e78b:parked?0x4baaff:drive>=14400?0xff6068:drive>=13200?0xff8c4b:drive>=10800?0xffc14e:0x20dce8;
+    lv_obj_set_size(driveCard,334,expanded?100:42);
+    lv_obj_set_y(driveCard,expanded?416:474);
+    lv_obj_set_style_border_color(driveCard,lv_color_hex(expanded?color:0x6083a2),0);
+    lv_obj_set_style_bg_color(driveCard,lv_color_hex(expanded?(complete?0x103627:parked?0x102c48:drive>=13200?0x3c1c22:drive>=10800?0x392b15:0x0b3042):0x0b1c2c),0);
+    lv_obj_set_style_border_opa(driveCard,expanded&&drive>=13200&&!parked?170+int((sin(now()/650.)+1)*42):255,0);
+    lv_obj_set_style_text_color(driveIcon,lv_color_hex(color),0);
+    lv_obj_set_pos(driveIcon,10,expanded?30:5);
+    lv_obj_invalidate(driveIcon);
+    lv_obj_set_pos(driveCaption,expanded?54:43,expanded?9:10);
+    lv_label_set_text(driveCaption,complete?"休息完成":parked?"休息剩余":drive>=14400?"请安全停车休息":"剩余");
+    int left=parked?std::max(0,1200-rest):std::max(0,14400-drive);
+    if(!clockKnown)lv_label_set_text(driveBox,"--:--");
+    else lv_label_set_text_fmt(driveBox,"%02d:%02d",parked?left/60:left/3600,parked?left%60:left/60%60);
+    lv_obj_set_pos(driveBox,expanded?54:90,expanded?32:3);
+    lv_obj_set_style_text_font(driveBox,&lv_font_montserrat_32,0);
+    lv_obj_set_style_text_color(driveBox,lv_color_hex(expanded?color:0xf5faff),0);
+    char distance[32];snprintf(distance,sizeof distance,"%.1f km",km);
+    lv_label_set_text(driveDistance,distance);
+    lv_obj_set_pos(driveDistance,208,10);
+    visible(driveDistance,!expanded);visible(driveDivider,!expanded);
+    visible(driveMessage,expanded&&(!parked||complete));
+    visible(driveBox,!complete);
+    if(complete){lv_obj_set_y(driveCaption,22);lv_obj_set_y(driveMessage,60);}
+    lv_label_set_text(driveMessage,complete?"下次移动开始新一轮":parked?"连续休息满 20 分钟":drive>=14400?"已满 4 小时，请安全停车":drive>=13200?"即将满 4 小时，请安排休息":drive>=10800?"请提前寻找安全停车点":"请提前安排途中休息");
+    visible(progress,parked&&!complete);
+    lv_bar_set_value(progress,std::clamp(rest*100/1200,0,100),LV_ANIM_OFF);
 }
 static bool quotaOpen;
 static int detail;
@@ -1231,14 +1347,7 @@ static void render(bool net){
     lv_obj_invalidate(dial);
     char dist[64];snprintf(dist,sizeof dist,"%.1f km     海拔 --",km);lv_label_set_text(tripText,dist);
     updateDetails();
-    const char *alert=!options.alerts?"驾驶":drive>=14400?"请停车休息":drive>=13800?"尽快休息":drive>=10800?"注意休息":drive>=7200?"安排休息":drive>=3600?"已驾驶":"驾驶";
-    bool resting=clockPark&&rest>=5;
-    if(resting&&rest>=1200)lv_label_set_text(driveBox,"休息完成  00:00");
-    else if(resting)lv_label_set_text_fmt(driveBox,"停车休息  %02d:%02d",(1200-rest)/60,(1200-rest)%60);
-    else if(!clockKnown&&fix.speed<0)lv_label_set_text(driveBox,"驾驶  --");
-    else lv_label_set_text_fmt(driveBox,"%s  %02d:%02d",alert,drive/3600,drive/60%60);
-    lv_obj_set_style_bg_color(progress,lv_color_hex(!resting&&drive>=10800?0xff8956:0x42ecc5),0);
-    lv_obj_set_width(progress,resting?rest*232/1200:std::min(232,drive*232/14400));
+    showDrive();
     char pos[96]="--";
     if(fix.stamp)snprintf(pos,sizeof pos,"%.5f  %.5f",fix.lat,fix.lon);
     const char *status=!jobs?"后台启动失败":!positioned?"等待定位":!*cfg.key?"请设置天地图 Key":!net?"网络或时间未就绪":mapState.c_str();
@@ -1461,9 +1570,27 @@ static void openMap(){
     speed=label(card,0,0,"--");lv_obj_set_style_text_font(speed,&lv_font_montserrat_44,0);
     lv_obj_align(label(card,0,0,"km/h",0x25ceff),LV_ALIGN_BOTTOM_MID,0,-22);
     bearing=label(box(root,18,196,136,40),0,0,"--",0x45ebca);
-    auto driveCard=box(root,18,458,252,60);
-    driveBox=label(driveCard,10,7,"");
-    progress=box(box(driveCard,10,44,232,5,0x385369,2),0,0,0,5,0x42ecc5,2);
+    driveCard=box(root,18,474,334,42,0x0b1c2c,14);
+    lv_obj_set_style_border_width(driveCard,1,0);
+    lv_obj_set_style_border_color(driveCard,lv_color_hex(0x6083a2),0);
+    lv_obj_set_style_bg_grad_color(driveCard,lv_color_hex(0x071323),0);
+    lv_obj_set_style_bg_grad_dir(driveCard,LV_GRAD_DIR_VER,0);
+    driveIcon=box(driveCard,10,5,32,32);
+    lv_obj_set_style_bg_opa(driveIcon,0,0);
+    lv_obj_remove_flag(driveIcon,LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(driveIcon,drawDriveIcon,LV_EVENT_DRAW_MAIN,nullptr);
+    driveCaption=label(driveCard,43,10,"剩余");
+    driveBox=label(driveCard,90,3,"--:--");
+    driveDivider=box(driveCard,196,11,1,20,0x6083a2,0);
+    driveDistance=label(driveCard,208,10,"0.0 km",0xabc1d4);
+    driveMessage=label(driveCard,54,72,"");
+    progress=lv_bar_create(driveCard);lv_obj_remove_style_all(progress);
+    lv_obj_set_pos(progress,54,88);lv_obj_set_size(progress,260,5);
+    lv_obj_set_style_bg_opa(progress,255,LV_PART_MAIN);
+    lv_obj_set_style_bg_color(progress,lv_color_hex(0x294965),LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(progress,255,LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(progress,lv_color_hex(0x26caff),LV_PART_INDICATOR);
+    lv_bar_set_range(progress,0,100);
     address=label(box(root,18,528,764,48),12,10,"");
     toast=box(root,360,468,304,46,0x091827,23);
     lv_obj_remove_flag(toast,LV_OBJ_FLAG_CLICKABLE);
