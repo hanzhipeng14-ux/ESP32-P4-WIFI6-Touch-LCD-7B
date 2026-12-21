@@ -220,6 +220,7 @@ struct Job {
     bool online;
     bool labelsOnly{},baseOnly{},diskOnly{},complete{},refresh{},cacheSave{};
     uint32_t checked{},priorChecksum{};
+    int64_t writeMicros{};
     uint32_t day;
     bool attempt[2],success[2],skipNames;
     Fix fix;
@@ -403,6 +404,12 @@ static bool diskTile(Tile t,uint16_t *pixels,bool write,uint32_t *stamp=nullptr,
     notice.ok=true;
     if(write)writes++;else hits++;
     return true;
+}
+static void saveCacheJob(Job &j){
+    auto began=esp_timer_get_time();
+    j.success[0]=diskTile(j.tile,j.tile.pixels,true,nullptr,nullptr,j.complete);
+    j.writeMicros=std::max<int64_t>(1,esp_timer_get_time()-began);
+    free(j.tile.pixels);j.tile.pixels=nullptr;
 }
 // Counts map HTTP attempts only. All edits happen on the single map worker.
 struct Quota { uint32_t day,key,calls[6]; };
@@ -710,7 +717,7 @@ static Job simulate(Job j){
     auto hr=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
     if(j.kind==3)readRange(j);
     else if(j.kind==4)archive(j);
-    else if(j.kind==5){j.success[0]=diskTile(j.tile,j.tile.pixels,true,nullptr,nullptr,j.complete);free(j.tile.pixels);j.tile.pixels=nullptr;}
+    else if(j.kind==5)saveCacheJob(j);
     else if(j.kind==2)lookup(j);
     else if(j.kind==1)strcpy(j.result,"模拟不上传");
     else fetch(j);
@@ -805,7 +812,7 @@ static void worker(void*){
         }
         if(job.kind==3)readRange(job);
         else if(job.kind==4)archive(job);
-        else if(job.kind==5){job.success[0]=diskTile(job.tile,job.tile.pixels,true,nullptr,nullptr,job.complete);free(job.tile.pixels);job.tile.pixels=nullptr;}
+        else if(job.kind==5)saveCacheJob(job);
         else if(job.kind==2)lookup(job);
         else fetch(job);
         xQueueSend(done,&job,portMAX_DELAY);
@@ -1368,6 +1375,61 @@ static bool submit(Job &j){
 #endif
     return busy;
 }
+struct PendingTileWrite {Tile tile{};bool complete{};};
+static PendingTileWrite tileWrites[64];
+static bool cacheBatch;
+static int64_t lastMapGesture,lastUpdateCheck;
+struct CacheWriteProgress {
+    bool active{};
+    unsigned total{},done{},failed{},saved{};
+    int64_t micros{},started{},finished{};
+};
+static CacheWriteProgress cacheProgress;
+static bool cacheDriving(){
+    return movedThisBoot&&clockKnown&&!clockPark&&now()-lastMapGesture>=1000;
+}
+static bool cacheReserveLow(){
+#ifdef _WIN32
+    return false; // Windows has no P4 PSRAM pool.
+#else
+    return heap_caps_get_free_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)<8*1024*1024+131072||
+           heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)<262144;
+#endif
+}
+static unsigned tileWriteCount;
+static bool drainTileWrite(){
+    if(busy||!tileWriteCount)return false;
+    auto &entry=tileWrites[0];
+    if(!caching){
+        free(entry.tile.pixels);
+    }else{
+        Job write{};write.kind=5;write.tile=entry.tile;write.complete=entry.complete;
+        if(!submit(write))return false;
+        if(!cacheProgress.active){
+            cacheProgress={};cacheProgress.active=true;
+            cacheProgress.total=tileWriteCount;cacheProgress.started=now();
+        }
+    }
+    for(unsigned i=1;i<tileWriteCount;i++)tileWrites[i-1]=tileWrites[i];
+    tileWrites[--tileWriteCount]={};
+    return true;
+}
+static void deferTileWrite(const Job &j){
+    for(unsigned i=0;i<tileWriteCount;i++){
+        auto &entry=tileWrites[i];
+        if(entry.tile.x==j.tile.x&&entry.tile.y==j.tile.y&&entry.tile.z==j.tile.z&&entry.tile.style==j.tile.style){
+            memcpy(entry.tile.pixels,j.tile.pixels,131072);entry.complete=j.complete;return;
+        }
+    }
+    if(tileWriteCount==64&&!drainTileWrite()){writeErrors++;activity[Cache]=Failed;return;}
+    if(cacheDriving()&&cacheReserveLow())cacheBatch=true;
+    auto copy=(uint16_t*)ram(131072);
+    if(!copy){writeErrors++;activity[Cache]=Failed;return;}
+    memcpy(copy,j.tile.pixels,131072);
+    auto &entry=tileWrites[tileWriteCount++];entry.tile=j.tile;entry.tile.pixels=copy;entry.complete=j.complete;
+    if(cacheProgress.active)cacheProgress.total++;
+    if(cacheDriving()&&(tileWriteCount>=64||cacheReserveLow()))cacheBatch=true;
+}
 static void result(){
     Job j{};
 #ifdef _WIN32
@@ -1377,7 +1439,16 @@ static void result(){
     if(!done||!xQueueReceive(done,&j,0))return;
 #endif
     busy=false;
-    if(j.kind==5)return;
+    if(j.kind==5){
+        cacheProgress.done++;
+        cacheProgress.micros+=j.writeMicros;
+        if(j.success[0])cacheProgress.saved++;else cacheProgress.failed++;
+        activity[Cache]=Idle;
+        if(!tileWriteCount){
+            cacheProgress.active=false;cacheProgress.finished=now();cacheBatch=false;
+        }
+        return;
+    }
     if(j.kind==4){
         if(j.success[0]){backed=j.last;put("trailBackup",&backed,sizeof backed);}
         backupAt=now()+(j.success[0]?2000:60000);
@@ -1438,14 +1509,7 @@ static void result(){
     img.header.magic=LV_IMAGE_HEADER_MAGIC;img.header.cf=LV_COLOR_FORMAT_RGB565;
     img.header.w=256;img.header.h=256;img.header.stride=512;
     img.data_size=131072;img.data=(uint8_t*)s.tile.pixels;
-    if(j.cacheSave){
-        Job saveJob{};saveJob.kind=5;saveJob.tile=j.tile;saveJob.complete=j.complete;
-        saveJob.tile.pixels=(uint16_t*)ram(131072);
-        if(saveJob.tile.pixels){
-            memcpy(saveJob.tile.pixels,j.tile.pixels,131072);
-            if(!submit(saveJob))free(saveJob.tile.pixels);
-        }else{writeErrors++;activity[Cache]=Failed;}
-    }
+    if(j.cacheSave)deferTileWrite(j);
     if(j.online&&j.attempt[1]&&!j.success[1])mapState=std::string("注记 ")+j.result;
     else mapState.clear();
 }
@@ -1480,7 +1544,6 @@ struct AutoZoom {
     }
 };
 static AutoZoom autoZoom;
-static int64_t lastMapGesture,lastUpdateCheck;
 static bool networkReady;
 static int64_t settleUntil;
 static void render(bool net){
@@ -1511,6 +1574,16 @@ static void render(bool net){
             lv_obj_set_style_image_recolor_opa(s.view,cfg.on[6]?0:108,0);
         }
         if(s.view)visible(s.view,show);
+    }
+    // Keep at least one queue entry free before accepting another downloaded tile.
+    bool drivingCache=cacheDriving();
+    if(!busy&&tileWriteCount){
+        if(!caching){while(tileWriteCount)drainTileWrite();cacheBatch=false;cacheProgress.active=false;}
+        else if(drivingCache){
+            if(tileWriteCount>=64||cacheReserveLow())cacheBatch=true;
+            if(cacheBatch)drainTileWrite();
+        }else if(tileWriteCount>=7||
+                  (fix.stamp&&fix.speed>=0&&fix.speed<1&&t-lastMapGesture>=1000))drainTileWrite();
     }
     if(positioned&&(caching||allowed)&&!busy&&t>=settleUntil&&t>=retry){
         j.online=allowed;j.day=quota.day;j.skipNames=false;j.baseOnly=true;
@@ -1578,7 +1651,9 @@ static void render(bool net){
                 j.labelsOnly=false;j.diskOnly=false;j.online=true;best=0;lastUpdateCheck=t;break;
             }
         }
-        if(best<INT_MAX&&!submit(j)&&j.labelsOnly)free(j.tile.pixels);
+        if(best<INT_MAX){
+            if(!submit(j)&&j.labelsOnly)free(j.tile.pixels);
+        }else if(!visibleMissing&&t-lastMapGesture>=1000&&!drivingCache)drainTileWrite();
     }
     visible(trail,positioned);lv_obj_invalidate(trail);
     visible(mark,fix.stamp);
@@ -1621,6 +1696,21 @@ static void updateNotices(int64_t t){
         {"TF 正在写入地图瓦片","TF 地图瓦片已缓存","TF 地图缓存失败"}
     };
     if(showing>=0&&t>=hideToastAt){visible(toast,false);showing=-1;}
+    if(cacheProgress.active||(cacheProgress.finished&&t-cacheProgress.finished<3000)){
+        char text[180];
+        double seconds=std::max<int64_t>(1,cacheProgress.micros)/1000000.;
+        double rate=cacheProgress.saved*.125/seconds;
+        if(cacheProgress.active)
+            snprintf(text,sizeof text,"TF %.2f MiB/s  %.2f / %.2f MiB",
+                rate,cacheProgress.saved*.125,cacheProgress.total*.125);
+        else if(cacheProgress.failed)
+            snprintf(text,sizeof text,"TF 写入失败 %u 张，已存 %.2f MiB",cacheProgress.failed,cacheProgress.saved*.125);
+        else snprintf(text,sizeof text,"TF 已存 %.2f MiB  %.1f 秒  %.2f MiB/s",
+                cacheProgress.saved*.125,(cacheProgress.finished-cacheProgress.started)/1000.,rate);
+        lv_label_set_text(toastText,text);lv_obj_center(toastText);
+        lv_obj_set_style_text_color(toastText,lv_color_hex(cacheProgress.failed?0xffac57:0x45ebca),0);
+        visible(toast,true);showing=Cache;hideToastAt=t+100;return;
+    }
     for(int i=0;i<ActivityCount;i++){
         int phase=activity[i].load();
         if(!phase)continue;
@@ -1642,6 +1732,7 @@ static void tick(lv_timer_t*){
     static int64_t phoneRetry;
     if(accept&&now()>=phoneRetry){phoneRetry=now()+5000;cruise_ble(true);}
     resetQuota();result();sample();
+    if(!root&&!busy)drainTileWrite();
     auto t=now();
 #ifdef _WIN32
     time_t utc=time(nullptr);
@@ -1876,7 +1967,7 @@ static void openMap(){
     lv_obj_set_width(address,LV_SIZE_CONTENT);
     lv_obj_set_style_max_width(address,706,0);
     lv_label_set_long_mode(address,LV_LABEL_LONG_WRAP);
-    toast=box(root,360,468,304,46,0x091827,23);
+    toast=box(root,348,468,456,46,0x091827,23);
     lv_obj_remove_flag(toast,LV_OBJ_FLAG_CLICKABLE);
     toastText=label(toast,0,0,"");lv_obj_center(toastText);
     visible(toast,false);showing=-1;

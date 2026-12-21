@@ -317,6 +317,30 @@ static int verifyCruise(){
     if(_mkdir(blockedTemporary.c_str()))return 82;
     if(diskTile(original,data.data(),true)||!diskTile(original,copy.data(),false)||copy[0]!=123)return 83;
     _rmdir(blockedTemporary.c_str());
+    Job waiting{};waiting.tile=original;waiting.tile.pixels=data.data();waiting.complete=false;
+    deferTileWrite(waiting);
+    if(tileWriteCount!=1||busy)return 92;
+    waiting.complete=true;data[1]=456;deferTileWrite(waiting);
+    if(tileWriteCount!=1||!tileWrites[0].complete||tileWrites[0].tile.pixels[1]!=456)return 93;
+    clockKnown=movedThisBoot=true;clockPark=false;lastMapGesture=0;
+    for(int i=1;i<64;i++){
+        waiting.tile.x=original.x+1000+i;deferTileWrite(waiting);
+    }
+    if(tileWriteCount!=64||!cacheBatch||!cacheDriving()||busy)return 96;
+    lastMapGesture=now();
+    if(cacheDriving())return 97;
+    caching=false;while(tileWriteCount)drainTileWrite();
+    cacheBatch=false;clockKnown=movedThisBoot=false;lastMapGesture=0;
+    caching=true;waiting.tile=original;waiting.tile.pixels=data.data();deferTileWrite(waiting);
+    waiting.tile.x+=500;deferTileWrite(waiting);
+    if(tileWriteCount!=2)return 94;
+    if(!drainTileWrite()||!cacheProgress.active)return 98;
+    pending.wait();result();
+    if(cacheProgress.done!=1||cacheProgress.failed||cacheProgress.micros<=0)return 99;
+    if(!drainTileWrite())return 100;
+    pending.wait();result();
+    if(tileWriteCount||cacheProgress.active||cacheProgress.saved!=2||cacheProgress.failed||cacheBatch)return 95;
+    caching=false;
     caching=false;if(diskTile(j.tile,copy.data(),false))return 18;
     j.success[0]=true;account(j);
     if(blocked[0]||quota.calls[0]!=2)return 19;
