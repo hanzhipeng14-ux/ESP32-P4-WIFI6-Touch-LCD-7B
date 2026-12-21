@@ -189,7 +189,9 @@ static void service(lv_timer_t*){
     if(attached!=keyboard){
         attached=keyboard;
         lv_obj_add_event_cb(keyboard,[](lv_event_t*){attached=selected=nullptr;command=0;all=false;},LV_EVENT_DELETE,nullptr);
-        for(int i=0;i<4;i++){
+        // Numeric date pages have two fields and no parameter toolbar.
+        const int parameterCount=lv_keyboard_get_mode(keyboard)==LV_KEYBOARD_MODE_NUMBER?0:4;
+        for(int i=0;i<parameterCount;i++){
             auto field=fields[i];
             lv_obj_set_width(field,568);
             if(i==0||i==2)lv_textarea_set_password_show_time(field,0);
@@ -264,6 +266,20 @@ static int verifyCruise(){
     if(blocked[0]||quota.calls[0]!=2)return 19;
     cfg.key[0]=0;
     auto paint=[](){lv_refr_now(lv_display_get_default());};
+    auto checkDates=[&](){
+        trailDates();
+        lv_obj_update_layout(cruise::panel);
+        auto width=lv_obj_get_width(fields[0]);
+        auto children=lv_obj_get_child_count(cruise::panel);
+        parameterInput::service(nullptr);
+        bool ok=lv_obj_get_child_count(cruise::panel)==children&&lv_obj_get_width(fields[0])==width;
+        paint();
+        lv_obj_send_event(fields[1],LV_EVENT_CLICKED,nullptr);
+        ok=ok&&lv_keyboard_get_textarea(keyboard)==fields[1];
+        dismiss();
+        return ok;
+    };
+    if(!checkDates())return 29;
     settings();paint();more();paint();quotaView();paint();edit();parameterInput::service(nullptr);paint();
     parameterInput::command=1;parameterInput::service(nullptr);
     if(parameterInput::selected!=fields[0])return 26;
@@ -280,6 +296,7 @@ static int verifyCruise(){
     parameterInput::replace(fields[0],"",true);
     if(*lv_textarea_get_text(fields[0]))return 28;
     dismiss();
+    if(!checkDates())return 30;
     for(int i=1;i<=3;i++){details(i);paint();dismiss();}
     visible(side,true);paint();closeMap();
     return 0;
