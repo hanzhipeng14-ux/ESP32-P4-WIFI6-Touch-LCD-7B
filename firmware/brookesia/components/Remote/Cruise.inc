@@ -292,8 +292,19 @@ static uint32_t checksum(const uint16_t *p){
     for(int i=0;i<65536;i++)h=(h^p[i])*16777619u;
     return h;
 }
+// Workers publish status only. LVGL consumes it on the display thread.
+enum Activity { Position, Backup, Cache, ActivityCount };
+enum Phase { Idle, Running, Complete, Failed };
+static std::atomic<int> activity[ActivityCount]{};
+struct ActivityScope {
+    int index;
+    bool ok=false;
+    explicit ActivityScope(int i):index(i){if(i>=0)activity[i]=Running;}
+    ~ActivityScope(){if(index>=0)activity[index]=ok?Complete:Failed;}
+};
 static bool diskTile(Tile t,uint16_t *pixels,bool write){
     if(!caching||!pixels)return false;
+    ActivityScope notice(write?int(Cache):-1);
     auto &errors=write?writeErrors:readErrors;
 #ifdef _WIN32
     auto folder=desktop::folder();
@@ -334,6 +345,7 @@ static bool diskTile(Tile t,uint16_t *pixels,bool write){
     if(fclose(fp))ok=false;
     if(!caching)return false;
     if(!ok||(!write&&checksum(pixels)!=h.checksum)){errors++;return false;}
+    notice.ok=true;
     if(write)writes++;else hits++;
     return true;
 }
@@ -528,6 +540,7 @@ static void lookup(Job &j){
     fclose(fp);
 }
 static void archive(Job &j){
+    ActivityScope notice(Backup);
     auto p=j.page;
 #ifdef _WIN32
     auto dir=desktop::folder();
@@ -541,6 +554,7 @@ static void archive(Job &j){
     if(!fp)return;
     bool ok=fwrite(p->points,sizeof(Point),p->size,fp)==p->size;
     j.success[0]=fclose(fp)==0&&ok;
+    notice.ok=j.success[0];
 }
 // The range endpoint returns a flat array of numeric point records.
 // Read only the required fields, keeping the HTTP page in external RAM.
@@ -685,6 +699,7 @@ static void sendFix(Job &j){
         used+=len;
     }
     strcpy(body+used,"]}");
+    ActivityScope notice(Position);
     if(!request(url,(uint8_t*)reply,sizeof reply-1,body,s.token))return;
     auto root=cJSON_Parse(reply);
     if(!root)return;
@@ -696,6 +711,7 @@ static void sendFix(Job &j){
         head=(head+take-1)%capacity;n-=take;
         strcpy(j.result,"上报成功");
     }
+    notice.ok=ok;
     j.success[0]=ok;
     j.skipNames=n>0||cJSON_GetNumberValue(cJSON_GetObjectItem(root,"follow_ms"))>0;
     cJSON_Delete(root);
@@ -793,7 +809,7 @@ static Miss failedTiles[32];
 static unsigned failedCursor;
 static Miss missing[32];
 static int cursorMiss;
-static lv_obj_t *root,*base,*trail,*mark,*hud,*speed,*bearing,*driveBox,*progress,*address,*style,*zoom,*panel,*keyboard,*hint;
+static lv_obj_t *gauge,*root,*base,*trail,*mark,*hud,*speed,*bearing,*driveBox,*progress,*address,*style,*zoom,*panel,*keyboard,*hint;
 static lv_obj_t *fields[4];
 static lv_timer_t *timer;
 static int level=15,proposal=15;
@@ -1205,7 +1221,8 @@ static void render(bool net){
     static const char *styles[]={"矢量","影像","地形"};
     lv_label_set_text(style,styles[cfg.style]);
     if(fix.speed<0)lv_label_set_text(speed,"--");else lv_label_set_text_fmt(speed,"%d",(int)lround(fix.speed));
-    lv_obj_align(speed,LV_ALIGN_TOP_MID,0,6);
+    lv_obj_align(speed,LV_ALIGN_TOP_MID,0,32);
+    lv_arc_set_value(gauge,fix.speed>0?int(lround(fix.speed)):0);
     static const char *dir[]={"北","东北","东","东南","南","西南","西","西北"};
     if(fix.course<0)lv_label_set_text(bearing,"--");
     else lv_label_set_text_fmt(bearing,"%s  %03d°",dir[int((fix.course+22.5)/45)%8],int(lround(fix.course))%360);
@@ -1226,6 +1243,38 @@ static void render(bool net){
     if(fix.stamp)snprintf(pos,sizeof pos,"%.5f  %.5f",fix.lat,fix.lon);
     const char *status=!jobs?"后台启动失败":!positioned?"等待定位":!*cfg.key?"请设置天地图 Key":!net?"网络或时间未就绪":mapState.c_str();
     lv_label_set_text_fmt(address,"%s  %s  %s  %s",cfg.on[4]?village:"",pos,fix.stamp?"":positioned?"默认位置":"",status);
+}
+static lv_obj_t *toolsLayer,*toast,*toastText;
+static int64_t hideToolsAt,hideToastAt,nextNotice[ActivityCount];
+static int showing=-1;
+static void showTools(bool on){
+    visible(toolsLayer,on);
+    hideToolsAt=on?now()+6500:0;
+}
+static void updateNotices(int64_t t){
+    if(hideToolsAt&&t>=hideToolsAt)showTools(false);
+    static const char *messages[][3]={
+        {"正在上报位置","位置已上报","位置上报失败"},
+        {"TF 正在备份轨迹","TF 轨迹已备份","TF 轨迹备份失败"},
+        {"TF 正在写入地图瓦片","TF 地图瓦片已缓存","TF 地图缓存失败"}
+    };
+    if(showing>=0&&t>=hideToastAt){visible(toast,false);showing=-1;}
+    for(int i=0;i<ActivityCount;i++){
+        int phase=activity[i].load();
+        if(!phase)continue;
+        if(showing!=i&&t<nextNotice[i]&&phase!=Failed){
+            if(phase!=Running)activity[i].compare_exchange_strong(phase,Idle);
+            continue;
+        }
+        if(showing>=0&&showing!=i&&phase!=Failed)continue;
+        if(phase!=Running&&!activity[i].compare_exchange_strong(phase,Idle))continue;
+        lv_label_set_text(toastText,messages[i][phase-1]);
+        lv_obj_set_style_text_color(toastText,lv_color_hex(phase==Failed?0xffac57:phase==Running?0x5acaff:0x45ebca),0);
+        visible(toast,true);showing=i;
+        hideToastAt=t+(phase==Failed?3000:1500);
+        nextNotice[i]=t+12000;
+        return;
+    }
 }
 static void tick(lv_timer_t*){
     resetQuota();result();sample();
@@ -1280,6 +1329,7 @@ static void tick(lv_timer_t*){
         update.kind=2;update.page=nullptr;if(submit(update))villageAt=t+30000;
     }
     if(!root||!lv_obj_is_valid(root))return;
+    updateNotices(t);
     if(!busy&&cfg.on[3]&&net&&configured(cfg)&&t>=syncAt){
         auto &a=update;a.success[0]=false;a.kind=3;a.first=rangeStart;a.last=rangeEnd;
         a.page=(Page*)ram(sizeof(Page));
@@ -1351,6 +1401,9 @@ static void start(){
 #endif
     if(!timer)timer=lv_timer_create(tick,500,nullptr);
 }
+static bool edgeSwipe(int x,int dx,int dy){
+    return x<=64&&dx>=52&&abs(dy)<dx/2;
+}
 static void openMap(){
     start();follow=true;change(15);
     root=box(lv_screen_active(),0,0,1024,600,0x112739,0);
@@ -1359,34 +1412,75 @@ static void openMap(){
         for(auto &s:slots)s.view=nullptr;
     },LV_EVENT_DELETE,nullptr);
     base=box(root,0,0,1024,600,0x142b3c,0);
-    lv_obj_add_event_cb(base,[](lv_event_t*){
-        lv_point_t v{};auto in=lv_indev_active();if(!in||(!fix.stamp&&!cfg.on[7]))return;
-        lv_indev_get_vect(in,&v);if(!v.x&&!v.y)return;
+    lv_obj_add_event_cb(base,[](lv_event_t *e){
+        static lv_point_t startPoint;
+        static bool pending,consumed;
+        auto code=lv_event_get_code(e);if(code!=LV_EVENT_PRESSING&&code!=LV_EVENT_PRESSED)return;
+        auto in=lv_indev_active();if(!in)return;
+        lv_point_t pt{};lv_indev_get_point(in,&pt);
+        if(code==LV_EVENT_PRESSED){
+            startPoint=pt;pending=pt.x<=64;consumed=false;
+            showTools(false);return;
+        }
+        if(code!=LV_EVENT_PRESSING||consumed)return;
+        lv_point_t v{};lv_indev_get_vect(in,&v);
+        if(pending){
+            v.x=pt.x-startPoint.x;v.y=pt.y-startPoint.y;
+            if(edgeSwipe(startPoint.x,v.x,v.y)){showTools(true);consumed=true;return;}
+            if(v.x>=-8&&abs(v.y)<=24)return;
+            pending=false;
+        }
+        if((!fix.stamp&&!cfg.on[7])||(!v.x&&!v.y))return;
         follow=false;centerX=std::clamp(centerX-v.x/world(level),0.,1.);
         centerY=std::clamp(centerY-v.y/world(level),0.,1.);
         settleUntil=now()+180;render(networkReady);
-    },LV_EVENT_PRESSING,nullptr);
+    },LV_EVENT_ALL,nullptr);
     trail=box(root,0,0,1024,600);
     lv_obj_set_style_bg_opa(trail,0,0);lv_obj_remove_flag(trail,LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(trail,drawTrail,LV_EVENT_DRAW_MAIN,nullptr);
     mark=box(root,500,336,24,24,0x008aff,12);
     lv_obj_set_style_border_width(mark,3,0);lv_obj_set_style_border_color(mark,lv_color_white(),0);
     hud=label(box(root,0,0,1024,44,0x081627,0),14,8,"");
-    auto card=box(root,18,60,126,100);
+    auto card=box(root,18,54,136,136,0x203d57,68);
+    lv_obj_set_style_bg_grad_color(card,lv_color_hex(0x040f20),0);
+    lv_obj_set_style_bg_grad_dir(card,LV_GRAD_DIR_VER,0);
+    lv_obj_set_style_border_width(card,2,0);
+    lv_obj_set_style_border_color(card,lv_color_hex(0x527797),0);
+    lv_obj_set_style_shadow_width(card,12,0);
+    lv_obj_set_style_shadow_offset_y(card,5,0);
+    gauge=lv_arc_create(card);lv_obj_remove_style_all(gauge);
+    lv_obj_set_size(gauge,120,120);lv_obj_center(gauge);
+    lv_obj_remove_flag(gauge,LV_OBJ_FLAG_CLICKABLE);
+    lv_arc_set_rotation(gauge,135);lv_arc_set_bg_angles(gauge,0,270);
+    lv_arc_set_range(gauge,0,160);
+    for(auto part:{LV_PART_MAIN,LV_PART_INDICATOR}){
+        lv_obj_set_style_arc_width(gauge,6,part);
+        lv_obj_set_style_arc_rounded(gauge,true,part);
+        lv_obj_set_style_arc_color(gauge,lv_color_hex(part==LV_PART_MAIN?0x38536b:0x26ebed),part);
+    }
     speed=label(card,0,0,"--");lv_obj_set_style_text_font(speed,&lv_font_montserrat_44,0);
-    lv_obj_align(label(card,0,0,"km/h",0x25ceff),LV_ALIGN_BOTTOM_MID,0,-7);
-    bearing=label(box(root,18,168,126,46),0,0,"--",0x45ebca);
+    lv_obj_align(label(card,0,0,"km/h",0x25ceff),LV_ALIGN_BOTTOM_MID,0,-22);
+    bearing=label(box(root,18,196,136,40),0,0,"--",0x45ebca);
     auto driveCard=box(root,18,458,252,60);
     driveBox=label(driveCard,10,7,"");
     progress=box(box(driveCard,10,44,232,5,0x385369,2),0,0,0,5,0x42ecc5,2);
     address=label(box(root,18,528,764,48),12,10,"");
-    button(root,924,60,86,"设置",[](lv_event_t*){settings();});
-    for(int i:{1,-1})button(root,938,i==1?190:248,70,i==1?"+":"-",[](lv_event_t *e){
-        change(level+(intptr_t)lv_event_get_user_data(e));manual=now()+30000;settleUntil=now()+180;render(networkReady);
+    toast=box(root,360,468,304,46,0x091827,23);
+    lv_obj_remove_flag(toast,LV_OBJ_FLAG_CLICKABLE);
+    toastText=label(toast,0,0,"");lv_obj_center(toastText);
+    visible(toast,false);showing=-1;
+    for(int i=0;i<ActivityCount;i++){nextNotice[i]=0;int phase=activity[i];if(phase!=Running)activity[i].compare_exchange_strong(phase,Idle);}
+    toolsLayer=box(root,0,0,1024,600,0,0);
+    lv_obj_set_style_bg_opa(toolsLayer,0,0);
+    lv_obj_remove_flag(toolsLayer,LV_OBJ_FLAG_CLICKABLE);
+    showTools(false);
+    button(toolsLayer,924,60,86,"设置",[](lv_event_t*){settings();});
+    for(int i:{1,-1})button(toolsLayer,938,i==1?190:248,70,i==1?"+":"-",[](lv_event_t *e){
+        showTools(true);change(level+(intptr_t)lv_event_get_user_data(e));manual=now()+30000;settleUntil=now()+180;render(networkReady);
     },i);
-    zoom=label(box(root,938,306,70,44),12,8,"");
-    button(root,924,362,86,"定位",[](lv_event_t*){follow=true;manual=0;});
-    style=button(root,796,528,106,"矢量",[](lv_event_t*){
+    zoom=label(box(toolsLayer,938,306,70,44),12,8,"");
+    button(toolsLayer,924,362,86,"定位",[](lv_event_t*){follow=true;manual=0;});
+    style=button(toolsLayer,796,528,106,"矢量",[](lv_event_t*){
         cfg.style=(cfg.style+1)%3;change(level);save();settleUntil=now()+180;render(networkReady);
     });
     lv_obj_add_event_cb(driveCard,[](lv_event_t*){details(3);},LV_EVENT_CLICKED,nullptr);
@@ -1406,7 +1500,7 @@ static void openMap(){
     button(side,140,470,112,"报告",[](lv_event_t*){details(2);});
     button(side,199,6,62,"X",[](lv_event_t*){visible(side,false);});
     visible(side,false);
-    button(root,924,122,86,"仪表",[](lv_event_t*){visible(side,true);lv_obj_move_to_index(side,-1);});
+    button(toolsLayer,924,122,86,"仪表",[](lv_event_t*){visible(side,true);lv_obj_move_to_index(side,-1);});
     tick(nullptr);
 }
 static void closeMap(){

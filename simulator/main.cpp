@@ -225,7 +225,7 @@ static void install(lv_display_t *d){
 }
 static void preview(){
     cruise::openMap();
-    cruise::button(cruise::root,916,528,94,"返回",[](lv_event_t*){
+    cruise::button(cruise::toolsLayer,916,528,94,"返回",[](lv_event_t*){
         cruise::closeMap();
     });
 }
@@ -261,6 +261,12 @@ static int verifyCruise(){
     caching=true;
     std::vector<uint16_t> data(65536,123),copy(65536,0);
     if(!diskTile(j.tile,data.data(),true)||!diskTile(j.tile,copy.data(),false)||data!=copy)return 17;
+    if(!lv_obj_has_flag(toolsLayer,LV_OBJ_FLAG_HIDDEN)||!edgeSwipe(20,80,5)||edgeSwipe(400,80,5))return 31;
+    showTools(true);
+    updateNotices(now());
+    if(lv_obj_has_flag(toast,LV_OBJ_FLAG_HIDDEN)||showing!=Cache)return 32;
+    updateNotices(hideToolsAt+1);
+    if(!lv_obj_has_flag(toast,LV_OBJ_FLAG_HIDDEN)||!lv_obj_has_flag(toolsLayer,LV_OBJ_FLAG_HIDDEN))return 33;
     caching=false;if(diskTile(j.tile,copy.data(),false))return 18;
     j.success[0]=true;account(j);
     if(blocked[0]||quota.calls[0]!=2)return 19;
