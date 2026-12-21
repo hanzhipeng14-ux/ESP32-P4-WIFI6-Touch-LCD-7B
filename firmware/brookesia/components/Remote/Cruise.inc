@@ -1746,10 +1746,6 @@ public:
     bool deinit() override {return close();}
     bool run() override {
         cruise::closeMap();cruise::openMap();
-        auto exitLabel=cruise::button(cruise::root,916,528,94,"返回",[](lv_event_t *e){
-            static_cast<Cruise*>(lv_obj_get_user_data((lv_obj_t*)lv_event_get_target(e)))->back();
-        });
-        lv_obj_set_user_data(lv_obj_get_parent(exitLabel),this);
         return true;
     }
     bool pause() override {return true;}

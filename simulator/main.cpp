@@ -225,9 +225,6 @@ static void install(lv_display_t *d){
 }
 static void preview(){
     cruise::openMap();
-    cruise::button(cruise::toolsLayer,916,528,94,"返回",[](lv_event_t*){
-        cruise::closeMap();
-    });
 }
 // Run only with a new disposable LOCALAPPDATA directory.
 static int verifyCruise(){
