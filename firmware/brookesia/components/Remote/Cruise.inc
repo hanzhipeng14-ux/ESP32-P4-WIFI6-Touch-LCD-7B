@@ -165,7 +165,6 @@ static void load(){
     }
     if(projected)for(unsigned i=0;i<std::min(count,capacity);i++)projected[i]=project(history[i/16].p[i%16]);
     cfg.on[0]=true; // Start each boot ready for the phone GPS sender.
-    cfg.on[0]=true; // Start each boot ready for the phone GPS sender.
     accept=cfg.on[0];
     if(accept)cruise_ble(true);
 }
@@ -1443,8 +1442,6 @@ static void updateNotices(int64_t t){
     }
 }
 static void tick(lv_timer_t*){
-    static int64_t phoneRetry;
-    if(accept&&now()>=phoneRetry){phoneRetry=now()+5000;cruise_ble(true);}
     static int64_t phoneRetry;
     if(accept&&now()>=phoneRetry){phoneRetry=now()+5000;cruise_ble(true);}
     resetQuota();result();sample();
