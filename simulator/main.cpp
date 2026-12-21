@@ -344,6 +344,15 @@ static int verifyCruise(){
     if(lv_obj_get_height(driveCard)!=42||lv_obj_get_y(driveCard)!=532)return 55;
     strcpy(village,"锦山村");render(false);paint();
     if(lv_obj_get_y(driveCard)!=474)return 56;
+    if(vehicleColor(-1)!=0x9bacbd||vehicleColor(0)!=0x9bacbd||
+       vehicleColor(39.9)!=0x3cdda0||vehicleColor(40)!=0x20caff||
+       vehicleColor(79.9)!=0x20caff||vehicleColor(80)!=0xffac45||
+       vehicleColor(99.9)!=0xffac45||vehicleColor(100)!=0xff6068)return 57;
+    fix.stamp=esp_timer_get_time();
+    for(double course:{0.,90.,180.,270.}){
+        fix.course=course;render(false);paint();
+        if(lv_obj_get_width(mark)!=56||lv_obj_get_height(mark)!=56)return 58;
+    }
     cfg.on[4]=false;
     visible(side,true);paint();closeMap();
     return 0;
@@ -416,7 +425,13 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR args,int){
         cruise::button(root,740,186,200,"显示/隐藏地址",[](lv_event_t*){
             cruise::cfg.on[4]=!cruise::cfg.on[4];cruise::render(false);
         });
-        lv_timer_create([](lv_timer_t*){cruise::showDrive();},100,nullptr);
+        cruise::button(root,740,244,200,"切换卡车速度",[](lv_event_t*){
+            static int index;
+            static const double speeds[]={0,20,60,90,110};
+            cruise::fix.speed=speeds[index];cruise::fix.course=index*72.;
+            index=(index+1)%5;cruise::render(false);
+        });
+        lv_timer_create([](lv_timer_t*){cruise::showDrive();cruise::updateVehicle();},100,nullptr);
     }
     lv_obj_invalidate(lv_screen_active());
     lv_refr_now(display);
