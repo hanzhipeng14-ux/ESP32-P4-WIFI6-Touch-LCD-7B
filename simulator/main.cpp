@@ -374,6 +374,17 @@ static int verifyCruise(){
     if(rest!=1200||drive!=2190)return 44;
     advanceDrive(5,true,60);
     if(drive||rest||km||!clockKnown||clockPark)return 45;
+    advanceDrive(600,true,60);advanceDrive(1200,true,0);
+    advanceDrive(179,true,0);showDrive();paint();
+    if(rest!=1379||!clockKnown||lv_obj_has_flag(driveCard,LV_OBJ_FLAG_HIDDEN))return 87;
+    advanceDrive(1,true,0);showDrive();paint();
+    if(clockKnown||clockPark||movedThisBoot||drive||rest||km||!lv_obj_has_flag(driveCard,LV_OBJ_FLAG_HIDDEN))return 88;
+    persistDrive();driveLoaded=false;restoreDrive();
+    if(clockKnown||drive||rest||km)return 89;
+    advanceDrive(300,true,0);showDrive();paint();
+    if(clockKnown||drive||rest||!lv_obj_has_flag(driveCard,LV_OBJ_FLAG_HIDDEN))return 90;
+    advanceDrive(1,true,60);showDrive();paint();
+    if(!clockKnown||drive||rest||km||lv_obj_has_flag(driveCard,LV_OBJ_FLAG_HIDDEN))return 91;
     drive=7201;km=32.4;persistDrive();
     drive=0;km=0;driveLoaded=false;restoreDrive();
     if(drive<7201||km!=32.4)return 46;

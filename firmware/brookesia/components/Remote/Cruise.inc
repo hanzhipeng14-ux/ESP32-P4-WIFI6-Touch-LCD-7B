@@ -831,6 +831,10 @@ struct DriveSaved {
 };
 static bool driveLoaded;
 static int64_t driveSavedAt;
+static void finishDrive(){
+    drive=rest=0;km=0;clockKnown=clockPark=movedThisBoot=false;
+    reminder=-1;reminderUntil=0;
+}
 static void advanceDrive(int dt,bool valid,double speed){
     dt=std::max(0,dt);
     bool moving=valid&&speed>=3;
@@ -850,7 +854,8 @@ static void advanceDrive(int dt,bool valid,double speed){
     if(clockPark){
         int until=std::max(0,1200-rest);
         drive=std::min(604800,drive+std::min(dt,until));
-        rest=std::min(1200,rest+dt);
+        rest=std::min(1380,rest+dt);
+        if(rest>=1380)finishDrive();
     }else{drive=std::min(604800,drive+dt);rest=0;}
 }
 static void persistDrive(){
@@ -866,7 +871,7 @@ static void restoreDrive(){
     driveLoaded=true;
     DriveSaved saved;
     if(!get("driveClock",&saved,sizeof saved)||saved.magic!=0x44525631||
-       saved.elapsed<0||saved.elapsed>604800||saved.parkedSeconds<0||saved.parkedSeconds>1200||
+       saved.elapsed<0||saved.elapsed>604800||saved.parkedSeconds<0||saved.parkedSeconds>=1380||
        !std::isfinite(saved.distance)||saved.distance<0)return;
     drive=saved.elapsed;rest=saved.parkedSeconds;clockKnown=saved.active;
     clockPark=saved.parked;km=saved.distance;
