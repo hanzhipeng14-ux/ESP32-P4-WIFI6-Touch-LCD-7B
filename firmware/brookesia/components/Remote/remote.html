@@ -12,7 +12,7 @@ section{width:100%;text-align:center}img{display:block;margin:auto;touch-action:
 </style>
 <main><small>P4 &nbsp; / &nbsp; REMOTE</small><h1>连接车载屏幕</h1><p>输入屏幕上显示的 4 位配对码。<br>仅在可信的局域网中使用。</p>
 <form><input aria-label="配对码" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" required autocomplete="off"><button>开始镜像</button></form><p id="err"></p></main>
-<section hidden><img draggable="false" alt="等待画面"><footer><span>连接中</span><input placeholder="输入文字" maxlength="32" autocomplete="off"><button id="send">发送</button><button id="del">⌫</button><button id="enter">回车</button><button id="tf">TF 卡</button><button id="full">全屏</button></footer></section>
+<section hidden><img draggable="false" alt="等待画面"><footer><span>连接中</span><input placeholder="输入或粘贴文字，支持长文本" maxlength="4096" autocomplete="off"><button id="send">发送</button><button id="del">⌫</button><button id="enter">回车</button><button id="tf">TF 卡</button><button id="full">全屏</button></footer></section>
 <article hidden id="files">
 <div class="bar"><b>TF 文件管理</b><button id="back">返回镜像</button></div>
 <div class="bar"><button id="parent">上一级</button><strong id="path"></strong><button id="reload">刷新</button></div>
@@ -54,7 +54,34 @@ function up(){if(held){held=false;queue(point+0)}}
 screenImage.onpointerup=screenImage.onpointercancel=screenImage.onlostpointercapture=e=>{if(e.isPrimary)up()};
 document.onvisibilitychange=up;window.onblur=up;
 setInterval(()=>{if(held)queue(point+1)},500);
-$('#send').onclick=()=>{let t=$('footer input');if(t.value&&new TextEncoder().encode(t.value).length<=96){queue('T'+t.value);t.value=''}};
+function textParts(text){
+ const parts=[];let part='',size=0;
+ for(const ch of text){
+  const bytes=new TextEncoder().encode(ch).length;
+  if(size+bytes>96){parts.push(part);part='';size=0}
+  part+=ch;size+=bytes
+ }
+ if(part)parts.push(part);return parts
+}
+$('#send').onclick=()=>{
+ const input=$('footer input'),button=$('#send'),text=input.value;
+ if(!text||button.disabled)return;
+ const parts=textParts(text);button.disabled=true;input.disabled=true;
+ chain=chain.then(async()=>{
+  let sent=0;
+  try{
+   for(const part of parts){
+    statusText.textContent='发送中 '+sent+'/'+text.length;
+    await call('T'+part);sent+=part.length;
+    input.value=text.slice(sent);
+    await new Promise(resolve=>setTimeout(resolve,60))
+   }
+   statusText.textContent='已发送 '+text.length+' 字符'
+  }catch(e){
+   statusText.textContent='未全部发送，输入框保留未确认内容：'+e.message
+  }finally{button.disabled=false;input.disabled=false}
+ }).catch(e=>{button.disabled=false;input.disabled=false;statusText.textContent='发送失败：'+e.message})
+};
 $('#del').onclick=()=>queue('T\b');$('#enter').onclick=()=>queue('T\n');
 $('#full').onclick=()=>document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen?.();
 
