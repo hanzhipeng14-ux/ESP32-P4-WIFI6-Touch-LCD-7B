@@ -864,8 +864,8 @@ static lv_obj_t *driveCard,*driveCaption,*driveDistance,*driveMessage,*driveIcon
 static lv_obj_t *gauge,*root,*base,*trail,*mark,*hud,*speed,*bearing,*driveBox,*progress,*address,*style,*zoom,*panel,*keyboard,*hint;
 static lv_obj_t *fields[4];
 static lv_timer_t *timer;
-static int level=15,proposal=15;
-static int64_t manual,stable,retry;
+static int level=15;
+static int64_t manual,retry;
 static bool follow=true;
 static double centerX,centerY;
 static std::string mapState;
@@ -1337,6 +1337,36 @@ static void result(){
     else mapState.clear();
 }
 
+struct AutoZoom {
+    double average{};
+    int target=15,pending=15;
+    int64_t sampled=-1,since{},changed{},stopped=-1;
+    int update(int64_t t,double speed,int initial){
+        if(!std::isfinite(speed)||speed<0){
+            sampled=-1;pending=target;since=t;stopped=-1;return target;
+        }
+        if(sampled<0||t-sampled>10000){
+            average=speed;sampled=t;target=pending=std::clamp(initial,14,17);since=t;changed=t;
+        }
+        int64_t dt=std::max<int64_t>(0,t-sampled);sampled=t;
+        average+=(speed-average)*double(dt)/(30000.+dt);
+        if(speed<1){if(stopped<0)stopped=t;}else stopped=-1;
+        int next=target;
+        if(stopped>=0&&t-stopped>=60000)next=17;
+        else if(target==17){if(average>=5)next=16;}
+        else{
+            // Vehicle cruises up to about 70 km/h: Z16 / Z15 / Z14 only.
+            while(next>14&&average>(next==16?35:60))next--;
+            while(next<16&&average<(next==14?50:25))next++;
+        }
+        if(next!=pending){pending=next;since=t;}
+        if(next!=target&&t-since>=20000&&t-changed>=60000){
+            target=next;changed=t;
+        }
+        return target;
+    }
+};
+static AutoZoom autoZoom;
 static bool networkReady;
 static int64_t settleUntil;
 static void render(bool net){
@@ -1349,11 +1379,9 @@ static void render(bool net){
         centerY=py(fix.stamp?fix.lat:cfg.lat,0)/256.;
     }
     auto t=now();
-    if(cfg.on[1]&&fix.speed>=0&&t>manual){
-        int z=fix.speed<1?17:fix.speed<=30?16:fix.speed<=60?15:fix.speed<=90?14:13;
-        if(z!=proposal){proposal=z;stable=t;}
-        if(t-stable>=5000&&level!=std::min(z,cfg.style==2?14:18))change(z);
-    }
+    int automatic=autoZoom.update(t,cfg.on[1]?fix.speed:-1,level);
+    if(cfg.on[1]&&fix.speed>=0&&t>manual&&level!=std::min(automatic,cfg.style==2?14:18))
+        change(automatic);
     double w=world(level);
     int left=lround(centerX*w)-512,top=lround(centerY*w)-348;
     Job j{};int best=INT_MAX;

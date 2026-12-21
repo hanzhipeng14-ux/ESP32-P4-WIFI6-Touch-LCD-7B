@@ -230,6 +230,22 @@ static void preview(){
 static int verifyCruise(){
     using namespace cruise;
     if(desktop::folder().empty()||GetFileAttributesA((desktop::folder()+"\\settings.bin").c_str())!=INVALID_FILE_ATTRIBUTES)return 10;
+    AutoZoom zoomTest;
+    for(int t=0;t<=180000;t+=1000)
+        if(zoomTest.update(t,t%2000?53:57,15)!=15)return 64;
+    int previous=15;int64_t switched=-60000;
+    for(int t=181000;t<=360000;t+=1000){
+        int next=zoomTest.update(t,70,15);
+        if(next!=previous){if(t-switched<60000)return 65;switched=t;previous=next;}
+    }
+    if(previous!=14)return 66;
+    AutoZoom stopTest;
+    for(int t=0;t<60000;t+=1000)if(stopTest.update(t,0,15)==17)return 67;
+    for(int t=60000;t<=90000;t+=1000)stopTest.update(t,0,15);
+    if(stopTest.target!=17)return 68;
+    AutoZoom invalidTest;invalidTest.update(0,100,15);
+    invalidTest.update(5000,-1,15);
+    if(invalidTest.update(6000,60,15)!=15)return 69;
     Sampling test;
     if(!test.due(0,85,358)||test.due(3000,85,1)||!test.due(5000,85,1))return 21;
     if(!test.due(6000,85,20)||!test.due(7000,68,20))return 22;
