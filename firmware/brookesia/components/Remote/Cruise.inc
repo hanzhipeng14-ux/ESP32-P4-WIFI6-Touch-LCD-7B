@@ -218,7 +218,7 @@ struct Job {
     Config settings;
     Options opts;
     bool online;
-    bool labelsOnly{},baseOnly{},diskOnly{},complete{},refresh{};
+    bool labelsOnly{},baseOnly{},diskOnly{},complete{},refresh{},cacheSave{};
     uint32_t checked{},priorChecksum{};
     uint32_t day;
     bool attempt[2],success[2],skipNames;
@@ -329,7 +329,7 @@ struct ActivityScope {
     explicit ActivityScope(int i):index(i){if(i>=0)activity[i]=Running;}
     ~ActivityScope(){if(index>=0)activity[index]=ok?Complete:Failed;}
 };
-static bool diskTile(Tile t,uint16_t *pixels,bool write,uint32_t *stamp=nullptr){
+static bool diskTile(Tile t,uint16_t *pixels,bool write,uint32_t *stamp=nullptr,bool *complete=nullptr,bool full=true){
     if(!caching||!pixels)return false;
     ActivityScope notice(write?int(Cache):-1);
     auto &errors=write?writeErrors:readErrors;
@@ -342,37 +342,64 @@ static bool diskTile(Tile t,uint16_t *pixels,bool write,uint32_t *stamp=nullptr)
     if(board_sdcard_mount()!=ESP_OK){errors++;return false;}
     std::string folder="/sdcard";
 #endif
-    TileHeader h{0x504d3031u,unsigned(t.x),unsigned(t.y),unsigned(t.z),unsigned(t.style),0};
-    unsigned slot=(h.x+31*h.y+59*h.z+97*h.style)%256;
-    char name[24];snprintf(name,sizeof name,"/PM%03u.BIN",slot);
-    folder+="/P4MAP01";
+    // Each final directory contains at most 256 Y coordinates for a single X.
+    char relative[128];
+    snprintf(relative,sizeof relative,"/P4MAP02/s%d/z%d/g%d/x%d/g%d/y%d.bin",
+        t.style,t.z,t.x/256,t.x,t.y/256,t.y);
+    auto path=folder+relative;
+    if(write)for(size_t slash=folder.size()+1;(slash=path.find('/',slash))!=std::string::npos;slash++){
+        auto dir=path.substr(0,slash);
 #ifdef _WIN32
-    if(_mkdir(folder.c_str())&&errno!=EEXIST){errors++;return false;}
+        if(_mkdir(dir.c_str())&&errno!=EEXIST){errors++;return false;}
 #else
-    if(mkdir(folder.c_str(),0755)&&errno!=EEXIST){errors++;return false;}
+        if(mkdir(dir.c_str(),0755)&&errno!=EEXIST){errors++;return false;}
 #endif
-    auto path=folder+name;
+    }
     if(stamp){struct stat state{};*stamp=!stat(path.c_str(),&state)?uint32_t(state.st_mtime):0;}
-    if(!caching)return false;
-    FILE *fp=fopen(path.c_str(),write?"wb":"rb");
+    TileHeader h{full?0x504d3031u:0x504d3032u,unsigned(t.x),unsigned(t.y),unsigned(t.z),unsigned(t.style),0};
+    auto temporary=path+".tmp";
+    auto backup=path+".bak";
+    if(!write){struct stat state{};if(stat(path.c_str(),&state)&&errno==ENOENT){
+        if(!stat(backup.c_str(),&state))path=backup;
+    }}
+    FILE *fp=fopen((write?temporary:path).c_str(),write?"wb":"rb");
     if(!fp){if(write||errno!=ENOENT)errors++;return false;}
     bool ok=true;
     if(write){
-        h.checksum=checksum(pixels);
-        ok=fwrite(&h,sizeof h,1,fp)==1;
+        h.checksum=checksum(pixels);ok=fwrite(&h,sizeof h,1,fp)==1;
     }else{
         TileHeader old{};
-        ok=fread(&old,sizeof old,1,fp)==1;
-        if(ok&&memcmp(&h,&old,offsetof(TileHeader,checksum))){fclose(fp);return false;}
+        ok=fread(&old,sizeof old,1,fp)==1&&
+           (old.magic==0x504d3031u||old.magic==0x504d3032u)&&
+           old.x==h.x&&old.y==h.y&&old.z==h.z&&old.style==h.style;
+        if(!ok){fclose(fp);errors++;return false;}
         h=old;
     }
     for(int n=0;ok&&caching&&n<65536;n+=2048){
         auto p=pixels+n;
         ok=(write?fwrite(p,4096,1,fp):fread(p,4096,1,fp))==1;
     }
+    if(!write&&ok)ok=fgetc(fp)==EOF&&!ferror(fp);
     if(fclose(fp))ok=false;
-    if(!caching)return false;
-    if(!ok||(!write&&checksum(pixels)!=h.checksum)){errors++;return false;}
+    if(!caching)ok=false;
+    if(!write&&ok)ok=checksum(pixels)==h.checksum;
+    if(write&&ok){
+#ifdef _WIN32
+        ok=MoveFileExA(temporary.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);
+#else
+        ok=rename(temporary.c_str(),path.c_str())==0;
+        if(!ok&&errno==EEXIST){
+            // FAT cannot replace an existing filename. Keep recovery copy until publish succeeds.
+            remove(backup.c_str());
+            if(rename(path.c_str(),backup.c_str())==0){
+                ok=rename(temporary.c_str(),path.c_str())==0;
+                if(ok)remove(backup.c_str());else rename(backup.c_str(),path.c_str());
+            }
+        }
+#endif
+    }
+    if(!ok){if(write)remove(temporary.c_str());errors++;return false;}
+    if(complete)*complete=h.magic==0x504d3031u;
     notice.ok=true;
     if(write)writes++;else hits++;
     return true;
@@ -432,7 +459,7 @@ static void fetch(Job &j){
     if(j.labelsOnly){
         if(!t.pixels){free(dst);return;}
         memcpy(dst,t.pixels,131072);free(t.pixels);t.pixels=nullptr;
-    }else if(!j.refresh&&j.opts.cache&&diskTile(t,dst,false,&j.checked)){t.pixels=dst;j.complete=true;return;}
+    }else if(!j.refresh&&j.opts.cache&&diskTile(t,dst,false,&j.checked,&j.complete)){t.pixels=dst;return;}
     if(j.refresh&&diskTile(t,dst,false))j.priorChecksum=checksum(dst);
     if(j.diskOnly){free(dst);return;}
     auto src=(uint8_t*)ram(262144);
@@ -455,7 +482,7 @@ static void fetch(Job &j){
     if(j.refresh&&!complete){free(dst);free(src);t.pixels=nullptr;return;}
     j.complete=complete;
     if(complete)j.checked=uint32_t(time(nullptr));
-    if(j.opts.cache&&complete&&(!j.refresh||j.priorChecksum!=checksum(dst)))diskTile(t,dst,true);
+    j.cacheSave=j.opts.cache&&t.pixels&&(!j.refresh||j.priorChecksum!=checksum(dst));
     free(src);if(!t.pixels)free(dst);
 }
 
@@ -683,6 +710,7 @@ static Job simulate(Job j){
     auto hr=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
     if(j.kind==3)readRange(j);
     else if(j.kind==4)archive(j);
+    else if(j.kind==5){j.success[0]=diskTile(j.tile,j.tile.pixels,true,nullptr,nullptr,j.complete);free(j.tile.pixels);j.tile.pixels=nullptr;}
     else if(j.kind==2)lookup(j);
     else if(j.kind==1)strcpy(j.result,"模拟不上传");
     else fetch(j);
@@ -777,6 +805,7 @@ static void worker(void*){
         }
         if(job.kind==3)readRange(job);
         else if(job.kind==4)archive(job);
+        else if(job.kind==5){job.success[0]=diskTile(job.tile,job.tile.pixels,true,nullptr,nullptr,job.complete);free(job.tile.pixels);job.tile.pixels=nullptr;}
         else if(job.kind==2)lookup(job);
         else fetch(job);
         xQueueSend(done,&job,portMAX_DELAY);
@@ -1335,6 +1364,7 @@ static void result(){
     if(!done||!xQueueReceive(done,&j,0))return;
 #endif
     busy=false;
+    if(j.kind==5)return;
     if(j.kind==4){
         if(j.success[0]){backed=j.last;put("trailBackup",&backed,sizeof backed);}
         backupAt=now()+(j.success[0]?2000:60000);
@@ -1395,6 +1425,14 @@ static void result(){
     img.header.magic=LV_IMAGE_HEADER_MAGIC;img.header.cf=LV_COLOR_FORMAT_RGB565;
     img.header.w=256;img.header.h=256;img.header.stride=512;
     img.data_size=131072;img.data=(uint8_t*)s.tile.pixels;
+    if(j.cacheSave){
+        Job saveJob{};saveJob.kind=5;saveJob.tile=j.tile;saveJob.complete=j.complete;
+        saveJob.tile.pixels=(uint16_t*)ram(131072);
+        if(saveJob.tile.pixels){
+            memcpy(saveJob.tile.pixels,j.tile.pixels,131072);
+            if(!submit(saveJob))free(saveJob.tile.pixels);
+        }else{writeErrors++;activity[Cache]=Failed;}
+    }
     if(j.online&&j.attempt[1]&&!j.success[1])mapState=std::string("注记 ")+j.result;
     else mapState.clear();
 }

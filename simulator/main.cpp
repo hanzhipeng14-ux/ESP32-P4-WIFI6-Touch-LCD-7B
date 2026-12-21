@@ -292,6 +292,31 @@ static int verifyCruise(){
     if(lv_obj_has_flag(toast,LV_OBJ_FLAG_HIDDEN)||showing!=Cache)return 32;
     updateNotices(hideToolsAt+1);
     if(!lv_obj_has_flag(toast,LV_OBJ_FLAG_HIDDEN)||!lv_obj_has_flag(toolsLayer,LV_OBJ_FLAG_HIDDEN))return 33;
+    Tile secondTile=j.tile;secondTile.x+=256;
+    data[0]=987;
+    if(!diskTile(secondTile,data.data(),true)||!diskTile(j.tile,copy.data(),false)||copy[0]!=123)return 74;
+    bool full=true;
+    if(!diskTile(secondTile,data.data(),true,nullptr,nullptr,false)||
+       !diskTile(secondTile,copy.data(),false,nullptr,&full)||full||copy[0]!=987)return 75;
+    if(!diskTile(secondTile,data.data(),true)||!diskTile(secondTile,copy.data(),false,nullptr,&full)||!full)return 76;
+    char cachePath[256];snprintf(cachePath,sizeof cachePath,"%s/P4MAP02/s%d/z%d/g%d/x%d/g%d/y%d.bin",
+        desktop::folder().c_str(),secondTile.style,secondTile.z,secondTile.x/256,secondTile.x,secondTile.y/256,secondTile.y);
+    FILE *damage=fopen(cachePath,"r+b");if(!damage)return 77;
+    fseek(damage,sizeof(TileHeader)+10,SEEK_SET);fputc(254,damage);fclose(damage);
+    if(diskTile(secondTile,copy.data(),false))return 78;
+    if(!diskTile(j.tile,copy.data(),false)||copy[0]!=123)return 79;
+    Tile original=j.tile;
+    for(int i=1;i<=260;i++){
+        Tile kept=original;kept.x+=i;data[0]=uint16_t(i);
+        if(!diskTile(kept,data.data(),true))return 80;
+    }
+    if(!diskTile(original,copy.data(),false)||copy[0]!=123)return 81;
+    snprintf(cachePath,sizeof cachePath,"%s/P4MAP02/s%d/z%d/g%d/x%d/g%d/y%d.bin",
+        desktop::folder().c_str(),original.style,original.z,original.x/256,original.x,original.y/256,original.y);
+    std::string blockedTemporary=std::string(cachePath)+".tmp";
+    if(_mkdir(blockedTemporary.c_str()))return 82;
+    if(diskTile(original,data.data(),true)||!diskTile(original,copy.data(),false)||copy[0]!=123)return 83;
+    _rmdir(blockedTemporary.c_str());
     caching=false;if(diskTile(j.tile,copy.data(),false))return 18;
     j.success[0]=true;account(j);
     if(blocked[0]||quota.calls[0]!=2)return 19;
