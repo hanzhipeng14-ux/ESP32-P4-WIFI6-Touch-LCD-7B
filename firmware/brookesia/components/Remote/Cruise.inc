@@ -890,31 +890,58 @@ static lv_obj_t *button(lv_obj_t *parent,int x,int y,int w,const char *s,lv_even
 static void visible(lv_obj_t *o,bool show){
     if(show)lv_obj_remove_flag(o,LV_OBJ_FLAG_HIDDEN);else lv_obj_add_flag(o,LV_OBJ_FLAG_HIDDEN);
 }
-// A small steering wheel drawn with LVGL lines, matching the reminder artwork.
-static void drawDriveIcon(lv_event_t *e){
-    auto layer=lv_event_get_layer(e);
-    lv_area_t a;lv_obj_get_coords(driveIcon,&a);
-    int x=(a.x1+a.x2)/2,y=(a.y1+a.y2)/2;
-    lv_draw_line_dsc_t d;lv_draw_line_dsc_init(&d);
-    d.color=lv_obj_get_style_text_color(driveIcon,LV_PART_MAIN);d.width=3;
-    auto line=[&](int ax,int ay,int bx,int by){
-        d.p1.x=x+ax;d.p1.y=y+ay;d.p2.x=x+bx;d.p2.y=y+by;lv_draw_line(layer,&d);
-    };
-    if(clockPark&&rest>=1200){
-        line(-9,0,-2,7);line(-2,7,10,-8);
-    }else if(clockPark){
-        line(-6,11,-6,-11);line(-6,-11,5,-11);line(5,-11,9,-6);
-        line(9,-6,5,0);line(5,0,-6,0);
-    }else if(drive>=10800){
-        line(0,-13,-14,12);line(-14,12,14,12);line(14,12,0,-13);
-        line(0,-5,0,3);line(0,7,0,8);
-    }else{
-        for(int i=0;i<32;i++){
-            double r=i*6.2831853/32,q=(i+1)*6.2831853/32;
-            line(lround(cos(r)*13),lround(sin(r)*13),lround(cos(q)*13),lround(sin(q)*13));
-        }
-        line(-12,-3,12,-3);line(-4,-3,-2,2);line(4,-3,2,2);line(0,2,0,12);
+// Shared LVGL draw primitives keep all reminder icons at a consistent stroke.
+struct ReminderIcon {
+    lv_layer_t *layer;
+    int x,y;
+    lv_color_t color;
+    void line(int ax,int ay,int bx,int by){
+        lv_draw_line_dsc_t d;lv_draw_line_dsc_init(&d);
+        d.color=color;d.width=2;d.round_start=d.round_end=1;
+        d.p1.x=x+ax;d.p1.y=y+ay;d.p2.x=x+bx;d.p2.y=y+by;
+        lv_draw_line(layer,&d);
     }
+    void arc(int dx,int dy,int radius,int first=0,int last=360){
+        lv_draw_arc_dsc_t d;lv_draw_arc_dsc_init(&d);
+        d.color=color;d.width=2;d.rounded=1;
+        d.center={x+dx,y+dy};d.radius=radius;d.start_angle=first;d.end_angle=last;
+        lv_draw_arc(layer,&d);
+    }
+    void frame(int radius){
+        lv_draw_rect_dsc_t d;lv_draw_rect_dsc_init(&d);
+        d.bg_opa=LV_OPA_TRANSP;d.border_color=color;d.border_width=2;
+        d.border_opa=LV_OPA_COVER;d.radius=radius;
+        lv_area_t a={x-13,y-13,x+13,y+13};lv_draw_rect(layer,&d,&a);
+    }
+};
+static void drawDriveIcon(lv_event_t *e){
+    lv_area_t a;lv_obj_get_coords(driveIcon,&a);
+    ReminderIcon icon{lv_event_get_layer(e),(a.x1+a.x2)/2,(a.y1+a.y2)/2,
+        lv_obj_get_style_text_color(driveIcon,LV_PART_MAIN)};
+    if(clockPark&&rest>=1200){
+        icon.arc(0,0,14);
+        icon.line(-7,0,-2,5);icon.line(-2,5,8,-6);
+    }else if(clockPark){
+        icon.frame(5);
+        icon.line(-4,8,-4,-8);icon.line(-4,-8,2,-8);
+        icon.arc(2,-3,6,270,450);icon.line(2,2,-4,2);
+    }else if(drive>=10800){
+        icon.line(0,-12,-13,11);icon.line(-13,11,13,11);icon.line(13,11,0,-12);
+        icon.line(0,-4,0,2);icon.line(0,6,0,7);
+    }else{
+        icon.arc(0,0,14);
+        icon.line(-11,-3,11,-3);
+        icon.arc(0,-3,7,0,180);
+        icon.line(0,3,0,12);
+    }
+}
+static void drawAddressIcon(lv_event_t *e){
+    auto object=(lv_obj_t*)lv_event_get_target(e);
+    lv_area_t a;lv_obj_get_coords(object,&a);
+    ReminderIcon icon{lv_event_get_layer(e),(a.x1+a.x2)/2,(a.y1+a.y2)/2,lv_color_hex(0xe2edf6)};
+    icon.arc(0,-3,9,140,400);
+    icon.line(-6,2,0,12);icon.line(0,12,6,2);
+    icon.arc(0,-3,3);
 }
 static void showDrive(){
     bool parked=clockKnown&&clockPark;
@@ -1596,9 +1623,13 @@ static void openMap(){
     auto addressCard=box(root,18,528,LV_SIZE_CONTENT,LV_SIZE_CONTENT);
     lv_obj_set_style_pad_hor(addressCard,12,0);
     lv_obj_set_style_pad_ver(addressCard,10,0);
-    address=label(addressCard,0,0,"");
+    auto addressIcon=box(addressCard,0,0,24,26);
+    lv_obj_set_style_bg_opa(addressIcon,LV_OPA_TRANSP,0);
+    lv_obj_remove_flag(addressIcon,LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(addressIcon,drawAddressIcon,LV_EVENT_DRAW_MAIN,nullptr);
+    address=label(addressCard,32,0,"");
     lv_obj_set_width(address,LV_SIZE_CONTENT);
-    lv_obj_set_style_max_width(address,740,0);
+    lv_obj_set_style_max_width(address,708,0);
     lv_label_set_long_mode(address,LV_LABEL_LONG_WRAP);
     toast=box(root,360,468,304,46,0x091827,23);
     lv_obj_remove_flag(toast,LV_OBJ_FLAG_CLICKABLE);

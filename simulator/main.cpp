@@ -394,7 +394,8 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR args,int){
             static const int elapsed[]={5100,3600,10800,13200,14400,5100,5100};
             drive=elapsed[state];clockKnown=true;clockPark=state>=5;
             rest=state==6?1200:state==5?1:0;km=68.2;
-            reminder=-1;reminderUntil=0;showDrive();
+            reminder=-1;reminderUntil=0;
+            cfg.on[4]=true;strcpy(village,"锦山村 / 西环路");render(false);
         };
         apply();
         auto title=cruise::label(root,330,70,"驾驶提醒预览 / 点击下一状态",0x45ebca);
