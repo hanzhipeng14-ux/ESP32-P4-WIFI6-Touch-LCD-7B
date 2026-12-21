@@ -7,11 +7,12 @@
 
 namespace diagnostics {
 struct Fix { double lat{},lon{},speed{-1},course{-1},accuracy{-1}; int64_t stamp{}; };
-struct Snapshot { char row[7][100]; Fix fix; int64_t stamp{}; };
+struct Snapshot { char row[7][100]; char imuStatus[100]; Fix fix; int64_t stamp{}; };
 static std::atomic<bool> tracking{};
 static Snapshot latest{};
 static portMUX_TYPE guard=portMUX_INITIALIZER_UNLOCKED;
-static std::atomic<bool> wanted{}, running{}, retry{}, enableWire{}, calibrating{};
+static std::atomic<bool> wanted{}, running{}, retry{}, enableWire{}, calibrating{}, detecting{};
+static std::atomic<unsigned> rounds{};
 static void waitMs(unsigned ms){vTaskDelay(pdMS_TO_TICKS(ms)+1);}
 static int le(const uint8_t *p){return p[0]+256*p[1];}
 static int be(const uint8_t *p){return p[1]+256*p[0];}
@@ -377,12 +378,14 @@ static void scan(){
     i2c_master_bus_handle_t board=nullptr;
     i2c_master_get_bus_handle(I2C_NUM_0,&board);
     ExternalBus ext;
-    ExternalDevice imu28{ext,0x28},imu29{ext,0x29},sht{ext,0x44},lux{ext,0x10},ina{ext,0x40};
+    ExternalDevice imu28{ext,0x28},imu29{ext,0x29},imu49{ext,0x49},sht{ext,0x44},lux{ext,0x10},ina{ext,0x40};
     const auto imuReady=esp_timer_get_time()+1000000;
     bool identified=false;
+    char imuStatus[100]="等待九轴启动";
     bool active=false;
     do{
         bool force=retry.exchange(false);
+        if(force){detecting=true;printf("[SENSOR] manual detection start\n");}
         Snapshot snap{};
         if(active&&!enableWire){gpio_reset_pin(wire::pin);active=false;}
         if(enableWire&&!active){
@@ -393,8 +396,16 @@ static void scan(){
         auto begin=esp_timer_get_time();
         if(begin>=imuReady){
             bool found=false;
-            if(imu28.due(force))found=heading(imu28,snap.row[0],force||!identified);
-            if(!found&&imu29.due(force))found=heading(imu29,snap.row[0],force||!identified);
+            for(auto dev:{&imu28,&imu29,&imu49}){
+                if(!dev->due(force))continue;
+                if(heading(*dev,snap.row[0],force||!identified)){
+                    snprintf(imuStatus,sizeof imuStatus,"九轴已识别 0x%02X",unsigned(dev->addr));
+                    found=true;break;
+                }
+                if(dev->online)snprintf(imuStatus,sizeof imuStatus,"0x%02X 应答，芯片或融合未就绪",unsigned(dev->addr));
+                else if(!imu28.online&&!imu29.online&&!imu49.online)
+                    strcpy(imuStatus,"0x28 / 0x29 / 0x49 无有效数据");
+            }
             identified=found;
         }
         {Device d(board,0x76);if(!d.h){Device alt(board,0x77);pressure(alt,snap.row[2]);}else pressure(d,snap.row[2]);}
@@ -410,7 +421,10 @@ static void scan(){
         snap.stamp=esp_timer_get_time();
         for(auto &r:snap.row)
             if(!*r||(!strchr("0123456789-NS",r[0])&&strncmp(r,"约 ",4)&&strncmp(r,"系统",6)))strcpy(r,"--");
+        snprintf(snap.imuStatus,sizeof snap.imuStatus,"%s",imuStatus);
         portENTER_CRITICAL(&guard);latest=snap;portEXIT_CRITICAL(&guard);
+        ++rounds;detecting=false;
+        if(force)printf("[SENSOR] manual detection complete round=%u\n",rounds.load());
         while(wanted&&!retry&&esp_timer_get_time()-begin<1000000)waitMs(50);
     }while(wanted);
     if(active)gpio_reset_pin(wire::pin);

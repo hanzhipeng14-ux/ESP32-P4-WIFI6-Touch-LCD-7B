@@ -181,6 +181,7 @@ class Remote final: public systems::phone::App {
         lv_obj_set_style_bg_color(page,lv_color_hex(0x081421),0);
         label(26,24,"硬件检测中心");
         button(365,10,142,"重新检测",[](lv_event_t*){
+            diagnostics::detecting=true;
             diagnostics::retry=true;
             if(!diagnostics::running)diagnostics::start();
         });
@@ -244,7 +245,10 @@ class Remote final: public systems::phone::App {
             data=diagnostics::latest;
             portEXIT_CRITICAL(&diagnostics::guard);
             for(int i=0;i<7;i++)lv_label_set_text(values[i],data.stamp&&esp_timer_get_time()-data.stamp<3500000?data.row[i]:"--");
-            lv_label_set_text(hint,!diagnostics::running?"采样停止，请点重新检测":
+            if(diagnostics::detecting)lv_label_set_text(values[0],"正在重新检测");
+            else if(!strcmp(data.row[0],"--")&&*data.imuStatus)lv_label_set_text(values[0],data.imuStatus);
+            lv_label_set_text(hint,diagnostics::detecting?"正在检测九轴地址及其他已连接传感器":
+                !diagnostics::running?"采样停止，请点重新检测":
                 diagnostics::calibrating?"停车后缓慢转动模块，分别静置六面\n各项最高 3 级，再点校准返回":
                 diagnostics::enableWire?"探头已启用 · 电流按 10 mΩ 换算":"确认 GPIO29 未接 GPS 后启用探头\n电流按 10 mΩ 换算");
             return;

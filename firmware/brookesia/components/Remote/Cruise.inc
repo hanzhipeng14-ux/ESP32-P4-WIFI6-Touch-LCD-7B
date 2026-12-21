@@ -253,6 +253,7 @@ static int request(const char *url,uint8_t *buf,int cap,const char *body=nullptr
         if(size<0||!esp_http_client_is_complete_data_received(h))size=0;
     }
     int status=esp_http_client_get_status_code(h);
+    if(body&&(!size||status!=200))printf("[P4-REPORT] HTTP=%d bytes=%d\n",status,size);
     if(!body&&status>0&&status!=200)size=-status;
     esp_http_client_close(h);esp_http_client_cleanup(h);
     return size;
@@ -644,7 +645,8 @@ static void sendFix(Job &j){
     static Config owner{};
     auto &s=j.settings;auto f=j.fix;
     strcpy(j.result,"上报未确认");
-    if(!pendingFix||!reporting||!configured(s)||esp_timer_get_time()-f.stamp>3500000)return;
+    if(!pendingFix){strcpy(j.result,"上报内存不足");return;}
+    if(!reporting||!configured(s)||esp_timer_get_time()-f.stamp>3500000)return;
     if(strcmp(owner.url,s.url)||strcmp(owner.device,s.device)||strcmp(owner.token,s.token)){
         owner=s;head=n=id=0;start=0;
     }
@@ -655,6 +657,7 @@ static void sendFix(Job &j){
         pendingFix[(head+n++)%capacity]={f,ms,++id};
     }
     if(!j.online)return;
+    if(!n){strcpy(j.result,"等待有效定位精度");return;}
     struct Buffers {char body[4096],reply[1536];};
     static auto buffers=(Buffers*)ram(sizeof(Buffers));
     if(!buffers)return;
@@ -702,6 +705,11 @@ static void uploadWorker(void*){
     Job j{};
     while(xQueueReceive(uploads,&j,portMAX_DELAY)){
         sendFix(j);
+        static bool confirmed=false;
+        if(j.online&&(!j.success[0]||!confirmed)){
+            printf("[P4-REPORT] %s result=%s\n",j.success[0]?"confirmed":"not confirmed",j.result);
+        }
+        confirmed=j.success[0];
         xQueueOverwrite(receipts,&j);
     }
 }
@@ -894,6 +902,8 @@ static void edit(){
             cfg=prev;lv_label_set_text(hint,"检查密钥、HTTPS 网址、令牌和英文设备编号");return;
         }
         if(!save()){cfg=prev;lv_label_set_text(hint,notice);return;}
+        reporting=cfg.on[5]&&configured(cfg);
+        if(reporting)start();
         if(strcmp(prev.url,cfg.url)||strcmp(prev.device,cfg.device))resetRange();
         reportAt=0;retry=0;settings();
     });
