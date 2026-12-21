@@ -351,8 +351,15 @@ static int verifyCruise(){
     fix.stamp=esp_timer_get_time();
     for(double course:{0.,90.,180.,270.}){
         fix.course=course;render(false);paint();
-        if(lv_obj_get_width(mark)!=56||lv_obj_get_height(mark)!=56)return 58;
+        if(lv_obj_get_width(mark)!=96||lv_obj_get_height(mark)!=96)return 58;
     }
+    if(sizeof(truckPixels)!=8*96*96*4)return 59;
+    for(unsigned i=0;i<8;i++){
+        fix.course=i*45;updateVehicle();paint();
+        if(truckSelected!=int(i)||lv_image_get_src(truckImage)!=&truckFrames[i])return 60;
+    }
+    if(vehicleDirection(359)!=0||vehicleDirection(22)!=0||vehicleDirection(23)!=1||
+       vehicleDirection(-1)!=0||vehicleDirection(180)!=4)return 61;
     cfg.on[4]=false;
     visible(side,true);paint();closeMap();
     return 0;
@@ -428,8 +435,12 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR args,int){
         cruise::button(root,740,244,200,"切换卡车速度",[](lv_event_t*){
             static int index;
             static const double speeds[]={0,20,60,90,110};
-            cruise::fix.speed=speeds[index];cruise::fix.course=index*72.;
+            cruise::fix.speed=speeds[index];
             index=(index+1)%5;cruise::render(false);
+        });
+        cruise::button(root,740,302,200,"切换卡车朝向",[](lv_event_t*){
+            cruise::fix.course=fmod(std::max(0.,cruise::fix.course)+45.,360.);
+            cruise::render(false);
         });
         lv_timer_create([](lv_timer_t*){cruise::showDrive();cruise::updateVehicle();},100,nullptr);
     }

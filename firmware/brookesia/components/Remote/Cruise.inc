@@ -942,15 +942,22 @@ static uint32_t vehicleColor(double speed){
     if(speed<100)return 0xffac45;
     return 0xff6068;
 }
-static lv_obj_t *truckCab,*truckCargo,*truckTread[4];
+#include "TruckImages.inc"
+static lv_image_dsc_t truckFrames[8];
+static lv_obj_t *truckImage,*truckHalo;
+static int truckSelected=-1;
+static unsigned vehicleDirection(double course){
+    return std::isfinite(course)&&course>=0&&course<360?unsigned((int(lround(course/45.)))%8):0;
+}
 static void updateVehicle(){
     uint32_t color=vehicleColor(fix.speed);
-    lv_obj_set_style_bg_color(truckCab,lv_color_hex(color),0);
-    lv_obj_set_style_bg_color(truckCargo,lv_color_hex(color),0);
-    int angle=std::isfinite(fix.course)&&fix.course>=0&&fix.course<360?int(lround(fix.course*10)):0;
-    lv_obj_set_style_transform_rotation(mark,angle,0);
-    int phase=fix.speed>0?int(now()/90)%5:2;
-    for(auto tread:truckTread)lv_obj_set_y(tread,phase+2);
+    lv_obj_set_style_border_color(truckHalo,lv_color_hex(color),0);
+    lv_obj_set_style_bg_color(truckHalo,lv_color_hex(color),0);
+    unsigned direction=vehicleDirection(fix.course);
+    if(truckSelected!=int(direction)){
+        lv_image_set_src(truckImage,&truckFrames[direction]);
+        truckSelected=direction;
+    }
 }
 static void drawAddressIcon(lv_event_t *e){
     auto object=(lv_obj_t*)lv_event_get_target(e);
@@ -1377,7 +1384,7 @@ static void render(bool net){
     }
     visible(trail,positioned);lv_obj_invalidate(trail);
     visible(mark,fix.stamp);
-    if(fix.stamp)lv_obj_set_pos(mark,lround(px(fix.lon,level))-left-28,lround(py(fix.lat,level))-top-28);
+    if(fix.stamp)lv_obj_set_pos(mark,lround(px(fix.lon,level))-left-48,lround(py(fix.lat,level))-top-72);
     updateVehicle();
     lv_label_set_text_fmt(zoom,"Z%d",level);
     static const char *styles[]={"矢量","影像","地形"};
@@ -1595,33 +1602,25 @@ static void openMap(){
     trail=box(root,0,0,1024,600);
     lv_obj_set_style_bg_opa(trail,0,0);lv_obj_remove_flag(trail,LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(trail,drawTrail,LV_EVENT_DRAW_MAIN,nullptr);
-    mark=box(root,484,320,56,56);
+    // Anchor the ground contact point, not the elevated cabin, to the GPS position.
+    mark=box(root,464,276,96,96);
     lv_obj_set_style_bg_opa(mark,LV_OPA_TRANSP,0);
     lv_obj_remove_flag(mark,LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_transform_pivot_x(mark,28,0);
-    lv_obj_set_style_transform_pivot_y(mark,28,0);
-    auto truckPart=[](lv_obj_t *parent,int x,int y,int w,int h,uint32_t color,int radius){
-        auto part=box(parent,x,y,w,h,color,radius);
-        lv_obj_remove_flag(part,LV_OBJ_FLAG_CLICKABLE);
-        return part;
-    };
-    for(int i=0;i<4;i++){
-        auto wheel=truckPart(mark,i%2?41:9,i/2?35:12,6,11,0x07111d,2);
-        truckTread[i]=truckPart(wheel,1,3,4,2,0x99acbc,1);
+    truckHalo=box(mark,16,64,64,16,0x20caff,8);
+    lv_obj_set_style_bg_opa(truckHalo,28,0);
+    lv_obj_set_style_border_width(truckHalo,2,0);
+    lv_obj_remove_flag(truckHalo,LV_OBJ_FLAG_CLICKABLE);
+    for(unsigned i=0;i<8;i++){
+        auto &image=truckFrames[i];
+        image.header.magic=LV_IMAGE_HEADER_MAGIC;
+        image.header.cf=LV_COLOR_FORMAT_ARGB8888;
+        image.header.w=image.header.h=96;image.header.stride=96*4;
+        image.data_size=96*96*4;image.data=truckPixels+i*96*96*4;
     }
-    truckPart(mark,20,17,16,32,0x0b1a28,2);
-    truckCargo=truckPart(mark,15,25,26,24,0x20caff,3);
-    truckCab=truckPart(mark,16,6,24,17,0x20caff,4);
-    for(auto body:{truckCab,truckCargo}){
-        lv_obj_set_style_border_width(body,1,0);
-        lv_obj_set_style_border_color(body,lv_color_white(),0);
-    }
-    truckPart(truckCab,4,3,16,5,0x142d40,2);
-    truckPart(truckCab,3,11,18,2,0xdef7ff,1);
-    for(int i=0;i<3;i++)truckPart(truckCargo,4,5+i*6,18,1,0xbfe7f1,0);
-    truckPart(mark,16,48,5,2,0xff6969,1);
-    truckPart(mark,35,48,5,2,0xff6969,1);
-    updateVehicle();
+    truckImage=lv_image_create(mark);
+    lv_obj_set_pos(truckImage,0,0);
+    lv_obj_remove_flag(truckImage,LV_OBJ_FLAG_CLICKABLE);
+    truckSelected=-1;updateVehicle();
     hud=label(box(root,0,0,1024,44,0x081627,0),14,8,"");
     auto card=box(root,18,54,136,136,0x203d57,68);
     lv_obj_set_style_bg_grad_color(card,lv_color_hex(0x040f20),0);
