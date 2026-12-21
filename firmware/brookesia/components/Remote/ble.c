@@ -168,9 +168,9 @@ static void worker(void *arg)
 
 void cruise_ble(bool on){
     if(!on){gps_enabled=false;if(gps_ready)esp_ble_gap_stop_advertising();return;}
-    if(gps_ready){gps_enabled=true;advertise();return;}
+    bool was_enabled=atomic_exchange(&gps_enabled,true);
+    if(gps_ready){if(!was_enabled)advertise();return;}
     if(atomic_exchange(&busy,true))return;
-    gps_enabled=true;
     if(xTaskCreate(worker,"phone_gps",6144,&gps_enabled,3,NULL)!=pdPASS)finish("内存不足");
 }
 void ble_scan(void)
