@@ -886,7 +886,7 @@ static void edit(){
         label(panel,20,20+58*i,names[i]);
         auto a=fields[i]=lv_textarea_create(panel);
         lv_textarea_set_one_line(a,true);lv_obj_set_pos(a,204,8+58*i);lv_obj_set_size(a,788,50);
-        lv_textarea_set_max_length(a,maxLen[i]);lv_textarea_set_password_mode(a,i==0||i==2);
+        lv_textarea_set_max_length(a,maxLen[i]);lv_textarea_set_password_mode(a,false);
         lv_textarea_set_text(a,values[i]);
         lv_obj_add_event_cb(a,[](lv_event_t *e){lv_keyboard_set_textarea(keyboard,(lv_obj_t*)lv_event_get_target(e));},LV_EVENT_CLICKED,nullptr);
     }
