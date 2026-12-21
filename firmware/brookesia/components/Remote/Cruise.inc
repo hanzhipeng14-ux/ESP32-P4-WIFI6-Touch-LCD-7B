@@ -1348,10 +1348,12 @@ static void render(bool net){
     char dist[64];snprintf(dist,sizeof dist,"%.1f km     海拔 --",km);lv_label_set_text(tripText,dist);
     updateDetails();
     showDrive();
-    char pos[96]="--";
-    if(fix.stamp)snprintf(pos,sizeof pos,"%.5f  %.5f",fix.lat,fix.lon);
-    const char *status=!jobs?"后台启动失败":!positioned?"等待定位":!*cfg.key?"请设置天地图 Key":!net?"网络或时间未就绪":mapState.c_str();
-    lv_label_set_text_fmt(address,"%s  %s  %s  %s",cfg.on[4]?village:"",pos,fix.stamp?"":positioned?"默认位置":"",status);
+    // Keep this badge for address text only, with no coordinates or task status.
+    const char *text=cfg.on[4]?village:"";
+    static const char *unavailable[]={"--","TF 忙","村界 --","村界包打不开","村界索引或数据异常","村界索引打不开","未匹配村界","村界内存不足"};
+    for(auto value:unavailable)if(!strcmp(text,value)){text="";break;}
+    lv_label_set_text(address,text);
+    visible(lv_obj_get_parent(address),*text);
 }
 static lv_obj_t *toolsLayer,*toast,*toastText;
 static int64_t hideToolsAt,hideToastAt,nextNotice[ActivityCount];
@@ -1591,7 +1593,13 @@ static void openMap(){
     lv_obj_set_style_bg_opa(progress,255,LV_PART_INDICATOR);
     lv_obj_set_style_bg_color(progress,lv_color_hex(0x26caff),LV_PART_INDICATOR);
     lv_bar_set_range(progress,0,100);
-    address=label(box(root,18,528,764,48),12,10,"");
+    auto addressCard=box(root,18,528,LV_SIZE_CONTENT,LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_hor(addressCard,12,0);
+    lv_obj_set_style_pad_ver(addressCard,10,0);
+    address=label(addressCard,0,0,"");
+    lv_obj_set_width(address,LV_SIZE_CONTENT);
+    lv_obj_set_style_max_width(address,740,0);
+    lv_label_set_long_mode(address,LV_LABEL_LONG_WRAP);
     toast=box(root,360,468,304,46,0x091827,23);
     lv_obj_remove_flag(toast,LV_OBJ_FLAG_CLICKABLE);
     toastText=label(toast,0,0,"");lv_obj_center(toastText);

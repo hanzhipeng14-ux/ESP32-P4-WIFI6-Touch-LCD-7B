@@ -329,6 +329,15 @@ static int verifyCruise(){
     if(strcmp(lv_label_get_text(driveBox),"02:35")||lv_obj_get_height(driveCard)!=42)return 48;
     clockPark=true;rest=1;showDrive();paint();
     if(strcmp(lv_label_get_text(driveBox),"19:59")||lv_obj_has_flag(progress,LV_OBJ_FLAG_HIDDEN))return 49;
+    cfg.on[4]=true;strcpy(village,"锦山村");render(false);paint();
+    auto badge=lv_obj_get_parent(address);
+    int narrow=lv_obj_get_width(badge);
+    if(strcmp(lv_label_get_text(address),"锦山村")||lv_obj_has_flag(badge,LV_OBJ_FLAG_HIDDEN)||narrow>=764)return 50;
+    strcpy(village,"山东省济南市锦山村");render(false);paint();
+    if(lv_obj_get_width(badge)<=narrow||lv_obj_get_width(badge)>764)return 51;
+    strcpy(village,"村界包打不开");render(false);paint();
+    if(!lv_obj_has_flag(badge,LV_OBJ_FLAG_HIDDEN))return 52;
+    cfg.on[4]=false;
     visible(side,true);paint();closeMap();
     return 0;
 }
