@@ -246,6 +246,18 @@ static int verifyCruise(){
     AutoZoom invalidTest;invalidTest.update(0,100,15);
     invalidTest.update(5000,-1,15);
     if(invalidTest.update(6000,60,15)!=15)return 69;
+    checkTileUpdates=true;
+    if(!put("tileUpdates",&checkTileUpdates,sizeof checkTileUpdates))return 70;
+    bool updateSaved=false;
+    if(!get("tileUpdates",&updateSaved,sizeof updateSaved)||!updateSaved)return 71;
+    checkTileUpdates=false;
+    auto priorQuota=quota;
+    for(auto &n:quota.calls)n=0;
+    quota.calls[0]=8000;quota.calls[1]=1000;
+    if(updateBudget()!=1000)return 72;
+    quota.calls[2]=1001;
+    if(updateBudget()!=0)return 73;
+    quota=priorQuota;
     Sampling test;
     if(!test.due(0,85,358)||test.due(3000,85,1)||!test.due(5000,85,1))return 21;
     if(!test.due(6000,85,20)||!test.due(7000,68,20))return 22;

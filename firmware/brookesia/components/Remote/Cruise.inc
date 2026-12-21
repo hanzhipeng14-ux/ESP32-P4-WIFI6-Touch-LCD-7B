@@ -56,6 +56,7 @@ struct Options {
     int interval=3,stopped=30,source=0,sensitivity=1;
 };
 static Options options;
+static bool checkTileUpdates=false;
 static std::atomic<bool> caching{};
 static std::atomic<unsigned> readErrors{},writeErrors{},villageErrors{},hits{},writes{};
 
@@ -155,6 +156,7 @@ static void load(){
     Config tmp;
     if(get("settings",&tmp,sizeof tmp)&&tmp.style>=0&&tmp.style<3)cfg=tmp;
     get("options",&options,sizeof options);
+    get("tileUpdates",&checkTileUpdates,sizeof checkTileUpdates);
     if(options.interval==15)options.interval=3;
     if(options.stopped==300)options.stopped=30;
     if(options.source<0||options.source>2)options={};
@@ -216,7 +218,8 @@ struct Job {
     Config settings;
     Options opts;
     bool online;
-    bool labelsOnly{},baseOnly{},diskOnly{},complete{};
+    bool labelsOnly{},baseOnly{},diskOnly{},complete{},refresh{};
+    uint32_t checked{},priorChecksum{};
     uint32_t day;
     bool attempt[2],success[2],skipNames;
     Fix fix;
@@ -326,7 +329,7 @@ struct ActivityScope {
     explicit ActivityScope(int i):index(i){if(i>=0)activity[i]=Running;}
     ~ActivityScope(){if(index>=0)activity[index]=ok?Complete:Failed;}
 };
-static bool diskTile(Tile t,uint16_t *pixels,bool write){
+static bool diskTile(Tile t,uint16_t *pixels,bool write,uint32_t *stamp=nullptr){
     if(!caching||!pixels)return false;
     ActivityScope notice(write?int(Cache):-1);
     auto &errors=write?writeErrors:readErrors;
@@ -349,6 +352,7 @@ static bool diskTile(Tile t,uint16_t *pixels,bool write){
     if(mkdir(folder.c_str(),0755)&&errno!=EEXIST){errors++;return false;}
 #endif
     auto path=folder+name;
+    if(stamp){struct stat state{};*stamp=!stat(path.c_str(),&state)?uint32_t(state.st_mtime):0;}
     if(!caching)return false;
     FILE *fp=fopen(path.c_str(),write?"wb":"rb");
     if(!fp){if(write||errno!=ENOENT)errors++;return false;}
@@ -385,6 +389,10 @@ static uint32_t keyId(const char *s){
     return h;
 }
 static Quota quota{};
+static unsigned updateBudget(){
+    uint64_t used=0;for(auto n:quota.calls)used+=n;
+    return used<10000?unsigned(10000-used):0;
+}
 static uint32_t savedCalls;
 static int64_t blocked[6];
 static unsigned failures[6];
@@ -424,7 +432,8 @@ static void fetch(Job &j){
     if(j.labelsOnly){
         if(!t.pixels){free(dst);return;}
         memcpy(dst,t.pixels,131072);free(t.pixels);t.pixels=nullptr;
-    }else if(j.opts.cache&&diskTile(t,dst,false)){t.pixels=dst;j.complete=true;return;}
+    }else if(!j.refresh&&j.opts.cache&&diskTile(t,dst,false,&j.checked)){t.pixels=dst;j.complete=true;return;}
+    if(j.refresh&&diskTile(t,dst,false))j.priorChecksum=checksum(dst);
     if(j.diskOnly){free(dst);return;}
     auto src=(uint8_t*)ram(262144);
     bool complete=false;
@@ -443,8 +452,10 @@ static void fetch(Job &j){
         t.pixels=dst;
         complete=!j.opts.names||i==1;
     }
+    if(j.refresh&&!complete){free(dst);free(src);t.pixels=nullptr;return;}
     j.complete=complete;
-    if(j.opts.cache&&complete)diskTile(t,dst,true);
+    if(complete)j.checked=uint32_t(time(nullptr));
+    if(j.opts.cache&&complete&&(!j.refresh||j.priorChecksum!=checksum(dst)))diskTile(t,dst,true);
     free(src);if(!t.pixels)free(dst);
 }
 
@@ -885,6 +896,7 @@ struct Slot {
     lv_obj_t *view{};
     int64_t used{},expires{},labelsAt{};
     bool labelled{};
+    uint32_t checked{};
 };
 static Slot slots[32];
 struct Miss {Tile tile;int64_t until;};
@@ -1219,18 +1231,25 @@ static void settings(){
     label(panel,24,20,"地图设置");
     button(panel,286,8,194,"系统设置",[](lv_event_t*){more();});
     button(panel,496,8,76,"X",[](lv_event_t*){dismiss();});
-    static const char *names[]={"手机 GPS","自动缩放","轨迹记录","显示轨迹","村界查询","位置上报","日间模式","设为默认位置","地图缓存"};
-    for(int i=0;i<9;i++){
-        label(panel,28,72+47*i,names[i]);
+    static const char *names[]={"手机 GPS","自动缩放","轨迹记录","显示轨迹","村界查询","位置上报","日间模式","设为默认位置","地图缓存","定期检查更新"};
+    for(int i=0;i<10;i++){
+        label(panel,28,72+42*i,names[i]);
         if(i==3){
-            auto l=button(panel,172,60+47*i,274,period.days==3?"最近 3 天":period.days==7?"最近 7 天":period.days==30?"最近 30 天":"自定义日期",[](lv_event_t*){trailDates();});
+            auto l=button(panel,172,60+42*i,274,period.days==3?"最近 3 天":period.days==7?"最近 7 天":period.days==30?"最近 30 天":"自定义日期",[](lv_event_t*){trailDates();});
             lv_obj_set_height(lv_obj_get_parent(l),42);
         }
-        auto sw=lv_switch_create(panel);lv_obj_set_size(sw,66,34);lv_obj_set_pos(sw,490,68+47*i);
-        if(i==8?options.cache:cfg.on[i])lv_obj_add_state(sw,LV_STATE_CHECKED);
+        auto sw=lv_switch_create(panel);lv_obj_set_size(sw,66,34);lv_obj_set_pos(sw,490,68+42*i);
+        if(i==9?checkTileUpdates:i==8?options.cache:cfg.on[i])lv_obj_add_state(sw,LV_STATE_CHECKED);
         lv_obj_add_event_cb(sw,[](lv_event_t *e){
             int k=(intptr_t)lv_event_get_user_data(e);auto o=(lv_obj_t*)lv_event_get_target(e);
             bool on=lv_obj_has_state(o,LV_STATE_CHECKED);
+            if(k==9){
+                bool previous=checkTileUpdates;checkTileUpdates=on;
+                if(!put("tileUpdates",&checkTileUpdates,sizeof checkTileUpdates))checkTileUpdates=previous;
+                if(checkTileUpdates)lv_obj_add_state(o,LV_STATE_CHECKED);else lv_obj_remove_state(o,LV_STATE_CHECKED);
+                lv_label_set_text(hint,checkTileUpdates?"余量足够时逐张比对，预留1000次":"更新检查关闭，仅缺图下载");
+                return;
+            }
             if(k==8){
                 options.cache=on;
                 if(!saveOptions())options.cache=!on;
@@ -1338,6 +1357,12 @@ static void result(){
         return;
     }
     account(j);
+    if(j.refresh&&!j.complete){
+        free(j.tile.pixels);
+        for(auto &slot:slots)if(slot.tile.x==j.tile.x&&slot.tile.y==j.tile.y&&slot.tile.z==j.tile.z&&slot.tile.style==j.tile.style)
+            slot.labelsAt=now()+60000;
+        return;
+    }
     if(j.tile.z!=level||j.tile.style!=cfg.style+3*int(options.names)||strcmp(j.settings.key,cfg.key)){
         free(j.tile.pixels);return;
     }
@@ -1364,6 +1389,7 @@ static void result(){
     }
     s={};s.tile=j.tile;s.used=now();
     s.labelled=!j.opts.names||j.complete;
+    s.checked=j.checked;
     s.labelsAt=j.labelsOnly&&!j.success[1]?now()+10000:now();
     auto &img=s.img;
     img.header.magic=LV_IMAGE_HEADER_MAGIC;img.header.cf=LV_COLOR_FORMAT_RGB565;
@@ -1403,7 +1429,7 @@ struct AutoZoom {
     }
 };
 static AutoZoom autoZoom;
-static int64_t lastMapGesture;
+static int64_t lastMapGesture,lastUpdateCheck;
 static bool networkReady;
 static int64_t settleUntil;
 static void render(bool net){
@@ -1463,8 +1489,8 @@ static void render(bool net){
                 int dy=abs(cos(angle))>=.382?(cos(angle)>0?-1:1):0;
                 int minX=std::max(0,left/256),maxX=std::min((1<<level)-1,(left+1023)/256);
                 int minY=std::max(0,top/256),maxY=std::min((1<<level)-1,(top+599)/256);
-                // Try two forward rows from TF first, then only the nearest row online.
-                for(int pass=0;pass<2&&best==INT_MAX;pass++){
+                // Read ahead from TF only. Network requests stay within the visible viewport.
+                for(int pass=0;pass<1&&best==INT_MAX;pass++){
                     if(pass==0&&!caching)continue;
                     if(pass==1&&!allowed)continue;
                     for(int depth=1;depth<=(pass==0?2:1)&&best==INT_MAX;depth++)
@@ -1488,6 +1514,17 @@ static void render(bool net){
                     memcpy(copy,tile.pixels,131072);j.tile=tile;j.tile.pixels=copy;
                     j.labelsOnly=true;j.baseOnly=false;j.online=true;j.diskOnly=false;best=0;break;
                 }
+            }
+        }
+        if(best==INT_MAX&&!visibleMissing&&checkTileUpdates&&caching&&allowed&&
+           t-lastMapGesture>=2000&&t-lastUpdateCheck>=3000&&updateBudget()>=1002){
+            uint32_t utc=uint32_t(time(nullptr));
+            for(auto &slot:slots){
+                bool shown=slot.view&&!lv_obj_has_flag(slot.view,LV_OBJ_FLAG_HIDDEN);
+                if(!shown||!slot.labelled||t<slot.labelsAt||utc<1700000000||
+                   (slot.checked&&utc>=slot.checked&&utc-slot.checked<7*86400))continue;
+                j.tile=slot.tile;j.tile.pixels=nullptr;j.refresh=true;j.baseOnly=false;
+                j.labelsOnly=false;j.diskOnly=false;j.online=true;best=0;lastUpdateCheck=t;break;
             }
         }
         if(best<INT_MAX&&!submit(j)&&j.labelsOnly)free(j.tile.pixels);
