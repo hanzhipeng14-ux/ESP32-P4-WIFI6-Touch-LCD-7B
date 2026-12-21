@@ -43,24 +43,153 @@ struct Device {
         return false;
     }
 };
-static void heading(Device &d,char *s){
-    uint8_t id,mode,b[6],cal,sys;
-    if(!d.ready(s)||!d.read(0,&id,1))return;
-    if(id!=0xa0){strcpy(s,"型号不符");return;}
-    if(!d.read(0x3d,&mode,1))return;
-    if(mode!=12){
-        if(!d.set(0x3d,0))return;
-        waitMs(25);
-        if(!d.set(0x3d,12))return;
-        waitMs(30);
+// GPIO47/46 belong exclusively to the sensor task. Do not route external
+// reads through the I2C1 RX interrupt. A high level releases an open drain.
+struct ExternalBus {
+    static constexpr auto sda=GPIO_NUM_47,scl=GPIO_NUM_46;
+    bool enabled=false;
+    int64_t deadline=0;
+    const char *fault="not initialized";
+    static void pause(){esp_rom_delay_us(10);}
+    static void data(bool high){gpio_set_level(sda,high);pause();}
+    static void low(){gpio_set_level(scl,0);pause();}
+    bool high(){
+        gpio_set_level(scl,1);
+        while(!gpio_get_level(scl)){
+            if(esp_timer_get_time()>=deadline){fault="SCL timeout";return false;}
+            esp_rom_delay_us(5);
+        }
+        pause();return true;
     }
-    if(!d.read(0x35,&cal,1)||!d.read(0x39,&sys,1)||!d.read(0x1a,b,6))return;
-    if(sys!=5){strcpy(s,"融合未就绪");return;}
+    bool begin(){
+        gpio_config_t c{};
+        c.pin_bit_mask=(1ULL<<sda)|(1ULL<<scl);
+        c.mode=GPIO_MODE_INPUT_OUTPUT_OD;
+        c.pull_up_en=GPIO_PULLUP_ENABLE;
+        gpio_set_level(sda,1);gpio_set_level(scl,1);
+        enabled=gpio_config(&c)==ESP_OK;
+        if(enabled)fault="ready";
+        printf("[P4-I2C] SDA47=%d SCL46=%d %s\n",gpio_get_level(sda),gpio_get_level(scl),fault);
+        return enabled;
+    }
+    ~ExternalBus(){
+        if(enabled){gpio_reset_pin(sda);gpio_reset_pin(scl);}
+    }
+    bool stop(){
+        low();data(false);
+        bool ok=high();
+        data(true);
+        if(ok&&!gpio_get_level(sda)){fault="SDA stuck";return false;}
+        return ok;
+    }
+    bool start(){
+        data(true);
+        if(!high())return false;
+        if(!gpio_get_level(sda)){fault="SDA stuck";return false;}
+        data(false);low();return true;
+    }
+    bool send(uint8_t v){
+        for(int bit=7;bit>=0;--bit){
+            data((v>>bit)&1);
+            if(!high())return false;
+            low();
+        }
+        data(true);
+        if(!high())return false;
+        bool ack=!gpio_get_level(sda);
+        low();
+        if(!ack)fault="NACK";
+        return ack;
+    }
+    bool receive(uint8_t &v,bool last){
+        data(true);v=0;
+        for(int i=0;i<8;i++){
+            if(!high())return false;
+            v=uint8_t((v<<1)|gpio_get_level(sda));low();
+        }
+        data(last);
+        if(!high())return false;
+        low();data(true);return true;
+    }
+    bool transfer(uint8_t addr,const uint8_t *tx,size_t n,uint8_t *rx,size_t m){
+        if(!enabled&&!begin())return false;
+        deadline=esp_timer_get_time()+20000;
+        data(true);
+        if(!high())return false;
+        if(!gpio_get_level(sda)){
+            for(int i=0;i<9&&!gpio_get_level(sda);i++){
+                low();if(!high())return false;
+            }
+            if(!stop())return false;
+        }
+        bool ok=true;
+        if(n){
+            ok=start()&&send(addr<<1);
+            for(size_t i=0;ok&&i<n;i++)ok=send(tx[i]);
+        }
+        if(ok&&m){
+            ok=start()&&send((addr<<1)|1);
+            for(size_t i=0;ok&&i<m;i++)ok=receive(rx[i],i+1==m);
+        }
+        return stop()&&ok;
+    }
+};
+struct ExternalDevice {
+    ExternalBus &bus;
+    uint8_t addr;
+    int64_t next=0;
+    bool online=false;
+    bool due(bool force)const{return force||esp_timer_get_time()>=next;}
+    bool io(const uint8_t *tx,size_t n,uint8_t *rx,size_t m){
+        if(bus.transfer(addr,tx,n,rx,m)){
+            online=true;next=0;return true;
+        }
+        printf("[P4-I2C] addr=0x%02X reg=0x%02X rx=%u %s SDA=%d SCL=%d\n",
+            unsigned(addr),n?unsigned(tx[0]):0u,unsigned(m),bus.fault,
+            gpio_get_level(bus.sda),gpio_get_level(bus.scl));
+        next=esp_timer_get_time()+(online?1000000LL:30000000LL);
+        online=false;return false;
+    }
+    bool read(uint8_t reg,uint8_t *out,size_t len){return io(&reg,1,out,len);}
+    bool set(uint8_t reg,uint8_t value){
+        uint8_t tx[]={reg,value};
+        return io(tx,2,nullptr,0);
+    }
+};
+static bool heading(ExternalDevice &d,char *s,bool force){
+    uint8_t id,mode,b[6],cal,sys;
+    bool announce=force||!d.online;
+    if(!d.read(0,&id,1))return false;
+    if(announce||id!=0xa0)printf("[BNO055] addr=0x%02X CHIP_ID=0x%02X\n",unsigned(d.addr),unsigned(id));
+    if(id!=0xa0){
+        d.online=false;d.next=esp_timer_get_time()+30000000LL;return false;
+    }
+    if(!d.read(0x3d,&mode,1))return false;
+    if(mode!=12){
+        printf("[BNO055] mode=%u -> NDOF\n",unsigned(mode));
+        if(!d.set(0x3d,0))return false;
+        waitMs(25);
+        if(!d.set(0x3d,12))return false;
+        waitMs(50);
+        announce=true;
+    }
+    if(!d.read(0x39,&sys,1))return false;
+    if(sys!=5){
+        uint8_t err=0;
+        if(d.read(0x3a,&err,1)){
+            printf("[BNO055] SYS_STATUS=%u SYS_ERR=%u\n",unsigned(sys),unsigned(err));
+            d.next=esp_timer_get_time()+(sys==1?30000000LL:1000000LL);
+        }
+        return false;
+    }
+    if(!d.read(0x35,&cal,1)||!d.read(0x1a,b,6))return false;
+    if(announce)printf("[BNO055] online addr=0x%02X calibration=0x%02X\n",unsigned(d.addr),unsigned(cal));
     if(calibrating){
         snprintf(s,100,"系统%d 陀螺%d 加速%d 磁%d",cal>>6,(cal>>4)&3,(cal>>2)&3,cal&3);
     }else{
         snprintf(s,100,"%.1f°  横滚%.0f°  俯仰%.0f° %s",le(b)/16.,int16_t(le(b+2))/16.,int16_t(le(b+4))/16.,cal==255?"":"待校准");
     }
+    return true;
 }
 static void pressure(Device &d,char *s){
     uint8_t id,c[21],b[6],status;
@@ -78,11 +207,11 @@ static void pressure(Device &d,char *s){
     double p=(offset+x*(gain+x*((signed16(17)+t*signed8(19))*0x1p-48+x*signed8(20)*0x1p-65)))/100.;
     if(p>=300&&p<=1250)snprintf(s,100,"%.2f hPa",p);
 }
-static void cabin(Device &d,char *s){
+static void cabin(ExternalDevice &d,char *s){
     uint8_t cmd=0xfd,b[6];
-    if(!d.ready(s)||i2c_master_transmit(d.h,&cmd,1,40)!=ESP_OK)return;
+    if(!d.io(&cmd,1,nullptr,0))return;
     waitMs(12);
-    if(i2c_master_receive(d.h,b,6,40)!=ESP_OK)return;
+    if(!d.io(nullptr,0,b,6))return;
     for(int i=0;i<6;i+=3){
         uint8_t crc=255;
         for(int j=i;j<i+2;j++){
@@ -93,11 +222,11 @@ static void cabin(Device &d,char *s){
     }
     snprintf(s,100,"%.1f °C    湿度 %.0f%%",-45+175.*be(b)/65535,std::clamp(-6+125.*be(b+3)/65535,0.,100.));
 }
-static void light(Device &d,char *s){
+static void light(ExternalDevice &d,char *s){
     uint8_t b[2],cfg[]={0,0,0x18};
-    if(!d.ready(s)||!d.read(0,b,2))return;
+    if(!d.read(0,b,2))return;
     if(le(b)!=0x1800){
-        if(i2c_master_transmit(d.h,cfg,3,40)!=ESP_OK)return;
+        if(!d.io(cfg,3,nullptr,0))return;
         waitMs(200);
         if(!d.read(0,b,2)||le(b)!=0x1800)return;
     }
@@ -106,9 +235,9 @@ static void light(Device &d,char *s){
         else snprintf(s,100,"约 %.1f lx",le(b)*0.4608);
     }
 }
-static void power(Device &d,char *s){
+static void power(ExternalDevice &d,char *s){
     uint8_t b[2],v[2];
-    if(!d.ready(s)||!d.read(0xfe,b,2)||be(b)!=0x5449||!d.read(0xff,b,2)||(be(b)>>4)!=0x226)return;
+    if(!d.read(0xfe,b,2)||be(b)!=0x5449||!d.read(0xff,b,2)||(be(b)>>4)!=0x226)return;
     if(!d.read(2,v,2)||!d.read(1,b,2))return;
     // Existing battery board uses a 10 milliohm shunt.
     snprintf(s,100,"%.3f V    %+.3f A",be(v)*0.00125,-int16_t(be(b))*0.00025);
@@ -245,15 +374,15 @@ struct Gps {
 };
 static void scan(){
     Gps gps;
-    i2c_master_bus_handle_t board=nullptr,ext=nullptr;
+    i2c_master_bus_handle_t board=nullptr;
     i2c_master_get_bus_handle(I2C_NUM_0,&board);
-    i2c_master_bus_config_t cfg{};
-    cfg.i2c_port=I2C_NUM_1;cfg.sda_io_num=GPIO_NUM_47;cfg.scl_io_num=GPIO_NUM_46;
-    cfg.clk_source=I2C_CLK_SRC_DEFAULT;cfg.glitch_ignore_cnt=7;cfg.flags.enable_internal_pullup=true;
-    if(i2c_new_master_bus(&cfg,&ext)!=ESP_OK)ext=nullptr;
+    ExternalBus ext;
+    ExternalDevice imu28{ext,0x28},imu29{ext,0x29},sht{ext,0x44},lux{ext,0x10},ina{ext,0x40};
+    const auto imuReady=esp_timer_get_time()+1000000;
+    bool identified=false;
     bool active=false;
     do{
-        retry=false;
+        bool force=retry.exchange(false);
         Snapshot snap{};
         if(active&&!enableWire){gpio_reset_pin(wire::pin);active=false;}
         if(enableWire&&!active){
@@ -262,11 +391,16 @@ static void scan(){
         }
         bool converting=active&&wire::start();
         auto begin=esp_timer_get_time();
-        {Device d(ext,0x28);if(!d.h){Device alt(ext,0x29);heading(alt,snap.row[0]);}else heading(d,snap.row[0]);}
+        if(begin>=imuReady){
+            bool found=false;
+            if(imu28.due(force))found=heading(imu28,snap.row[0],force||!identified);
+            if(!found&&imu29.due(force))found=heading(imu29,snap.row[0],force||!identified);
+            identified=found;
+        }
         {Device d(board,0x76);if(!d.h){Device alt(board,0x77);pressure(alt,snap.row[2]);}else pressure(d,snap.row[2]);}
-        {Device d(ext,0x44);cabin(d,snap.row[3]);}
-        {Device d(ext,0x10);light(d,snap.row[5]);}
-        {Device d(ext,0x40);power(d,snap.row[6]);}
+        if(sht.due(force))cabin(sht,snap.row[3]);
+        if(lux.due(force))light(lux,snap.row[5]);
+        if(ina.due(force))power(ina,snap.row[6]);
         while(wanted&&converting&&esp_timer_get_time()-begin<760000)waitMs(25);
         if(!wanted)break;
         if(converting)wire::finish(snap.row[4]);
@@ -280,7 +414,6 @@ static void scan(){
         while(wanted&&!retry&&esp_timer_get_time()-begin<1000000)waitMs(50);
     }while(wanted);
     if(active)gpio_reset_pin(wire::pin);
-    if(ext)i2c_del_master_bus(ext);
 }
 static void start(){
     wanted=true;
