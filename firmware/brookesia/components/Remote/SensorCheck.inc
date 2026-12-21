@@ -170,7 +170,8 @@ struct Gps {
     bool owned=false;
     char line[120]{},result[96]{};
     size_t used=0;
-    int64_t last=0,received=0;
+    int64_t last=0,received=0,qualityAt=0;
+    double estimate=-1;
     Gps(){
         if(uart_is_driver_installed(port))return;
         uart_config_t c{};
@@ -185,7 +186,7 @@ struct Gps {
     ~Gps(){if(owned)uart_driver_delete(port);}
     void parse(){
         char *end=strchr(line,'*');
-        if(!end||end-line<7||strncmp(line+3,"RMC,",4)||strlen(end+1)!=2)return;
+        if(!end||end-line<7||(strncmp(line+3,"RMC,",4)&&strncmp(line+3,"GGA,",4))||strlen(end+1)!=2)return;
         unsigned sum=0;
         for(auto p=line+1;p<end;p++)sum^=uint8_t(*p);
         char *tail=nullptr;
@@ -194,8 +195,15 @@ struct Gps {
         char *p=line;
         char *f[9];
         for(auto &v:f){v=strsep(&p,",");if(!v)return;}
+        if(!strcmp(f[0]+3,"GGA")){
+            double hdop=strtod(f[8],&tail);
+            estimate=atoi(f[6])>0&&!*tail&&hdop>0&&hdop<=10?hdop*5:-1;
+            qualityAt=esp_timer_get_time();
+            return;
+        }
         last=esp_timer_get_time();
         fix={};
+        if(last-qualityAt<3500000)fix.accuracy=estimate;
         strcpy(result,"已通信 · 未定位");
         if(strcmp(f[2],"A")||!*f[3]||!*f[5])return;
         auto lat=strtod(f[3],&tail);
