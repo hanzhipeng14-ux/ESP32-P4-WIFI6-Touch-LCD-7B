@@ -332,11 +332,18 @@ static int verifyCruise(){
     cfg.on[4]=true;strcpy(village,"锦山村");render(false);paint();
     auto badge=lv_obj_get_parent(address);
     int narrow=lv_obj_get_width(badge);
+    if(lv_obj_get_y(driveCard)+lv_obj_get_height(driveCard)!=516||
+       lv_obj_get_style_border_width(badge,LV_PART_MAIN)!=1)return 53;
     if(strcmp(lv_label_get_text(address),"锦山村")||lv_obj_has_flag(badge,LV_OBJ_FLAG_HIDDEN)||narrow>=764)return 50;
     strcpy(village,"山东省济南市锦山村");render(false);paint();
     if(lv_obj_get_width(badge)<=narrow||lv_obj_get_width(badge)>764)return 51;
     strcpy(village,"村界包打不开");render(false);paint();
     if(!lv_obj_has_flag(badge,LV_OBJ_FLAG_HIDDEN))return 52;
+    if(lv_obj_get_y(driveCard)+lv_obj_get_height(driveCard)!=574)return 54;
+    clockPark=false;reminderUntil=0;showDrive();paint();
+    if(lv_obj_get_height(driveCard)!=42||lv_obj_get_y(driveCard)!=532)return 55;
+    strcpy(village,"锦山村");render(false);paint();
+    if(lv_obj_get_y(driveCard)!=474)return 56;
     cfg.on[4]=false;
     visible(side,true);paint();closeMap();
     return 0;
@@ -405,6 +412,9 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR args,int){
         });
         cruise::button(root,740,128,200,"上一状态",[](lv_event_t*){
             state=(state+6)%7;apply();
+        });
+        cruise::button(root,740,186,200,"显示/隐藏地址",[](lv_event_t*){
+            cruise::cfg.on[4]=!cruise::cfg.on[4];cruise::render(false);
         });
         lv_timer_create([](lv_timer_t*){cruise::showDrive();},100,nullptr);
     }

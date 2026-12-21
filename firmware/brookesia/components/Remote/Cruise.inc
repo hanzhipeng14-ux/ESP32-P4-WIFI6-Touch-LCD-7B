@@ -956,7 +956,8 @@ static void showDrive(){
     bool expanded=parked||(options.alerts&&(drive>=14400||now()<reminderUntil));
     uint32_t color=complete?0x45e78b:parked?0x4baaff:drive>=14400?0xff6068:drive>=13200?0xff8c4b:drive>=10800?0xffc14e:0x20dce8;
     lv_obj_set_size(driveCard,334,expanded?100:42);
-    lv_obj_set_y(driveCard,expanded?416:474);
+    bool hasAddress=address&&!lv_obj_has_flag(lv_obj_get_parent(address),LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_y(driveCard,(hasAddress?516:574)-(expanded?100:42));
     lv_obj_set_style_border_color(driveCard,lv_color_hex(expanded?color:0x6083a2),0);
     lv_obj_set_style_bg_color(driveCard,lv_color_hex(expanded?(complete?0x103627:parked?0x102c48:drive>=13200?0x3c1c22:drive>=10800?0x392b15:0x0b3042):0x0b1c2c),0);
     lv_obj_set_style_border_opa(driveCard,expanded&&drive>=13200&&!parked?170+int((sin(now()/650.)+1)*42):255,0);
@@ -1374,13 +1375,13 @@ static void render(bool net){
     lv_obj_invalidate(dial);
     char dist[64];snprintf(dist,sizeof dist,"%.1f km     海拔 --",km);lv_label_set_text(tripText,dist);
     updateDetails();
-    showDrive();
     // Keep this badge for address text only, with no coordinates or task status.
     const char *text=cfg.on[4]?village:"";
     static const char *unavailable[]={"--","TF 忙","村界 --","村界包打不开","村界索引或数据异常","村界索引打不开","未匹配村界","村界内存不足"};
     for(auto value:unavailable)if(!strcmp(text,value)){text="";break;}
     lv_label_set_text(address,text);
     visible(lv_obj_get_parent(address),*text);
+    showDrive();
 }
 static lv_obj_t *toolsLayer,*toast,*toastText;
 static int64_t hideToolsAt,hideToastAt,nextNotice[ActivityCount];
@@ -1621,6 +1622,8 @@ static void openMap(){
     lv_obj_set_style_bg_color(progress,lv_color_hex(0x26caff),LV_PART_INDICATOR);
     lv_bar_set_range(progress,0,100);
     auto addressCard=box(root,18,528,LV_SIZE_CONTENT,LV_SIZE_CONTENT);
+    lv_obj_set_style_border_width(addressCard,1,0);
+    lv_obj_set_style_border_color(addressCard,lv_color_hex(0x6083a2),0);
     lv_obj_set_style_pad_hor(addressCard,12,0);
     lv_obj_set_style_pad_ver(addressCard,10,0);
     auto addressIcon=box(addressCard,0,0,24,26);
@@ -1629,7 +1632,7 @@ static void openMap(){
     lv_obj_add_event_cb(addressIcon,drawAddressIcon,LV_EVENT_DRAW_MAIN,nullptr);
     address=label(addressCard,32,0,"");
     lv_obj_set_width(address,LV_SIZE_CONTENT);
-    lv_obj_set_style_max_width(address,708,0);
+    lv_obj_set_style_max_width(address,706,0);
     lv_label_set_long_mode(address,LV_LABEL_LONG_WRAP);
     toast=box(root,360,468,304,46,0x091827,23);
     lv_obj_remove_flag(toast,LV_OBJ_FLAG_CLICKABLE);
