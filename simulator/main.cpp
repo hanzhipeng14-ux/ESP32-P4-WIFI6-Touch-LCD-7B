@@ -355,8 +355,15 @@ static int verifyCruise(){
     if(!checkDates())return 30;
     for(int i=1;i<=3;i++){details(i);paint();dismiss();}
     drive=rest=0;km=0;clockKnown=clockPark=false;
+    movedThisBoot=false;
+    advanceDrive(60,true,0);showDrive();paint();
+    if(drive||rest||clockKnown||!lv_obj_has_flag(driveCard,LV_OBJ_FLAG_HIDDEN))return 84;
+    advanceDrive(60,false,-1);showDrive();paint();
+    if(drive||rest||clockKnown||!lv_obj_has_flag(driveCard,LV_OBJ_FLAG_HIDDEN))return 85;
     advanceDrive(1,true,60);advanceDrive(600,true,60);
     if(drive!=600||km<9.99)return 40;
+    showDrive();paint();
+    if(!movedThisBoot||lv_obj_has_flag(driveCard,LV_OBJ_FLAG_HIDDEN))return 86;
     advanceDrive(300,true,0);
     if(drive!=900||rest!=300||!clockPark)return 41;
     advanceDrive(60,true,60);
@@ -422,7 +429,8 @@ static int verifyCruise(){
 int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR args,int){
     bool testing=args&&!wcscmp(args,L"--self-test");
     bool drivePreview=args&&!wcscmp(args,L"--drive-preview");
-    if(testing||drivePreview){
+    bool startupPreview=args&&!wcscmp(args,L"--drive-startup-preview");
+    if(testing||drivePreview||startupPreview){
         char tmp[MAX_PATH]{},dir[MAX_PATH]{};
         if(!GetTempPathA(MAX_PATH,tmp))return 4;
         snprintf(dir,sizeof dir,"%sP4JK-selftest-%lu-%llu",tmp,GetCurrentProcessId(),GetTickCount64());
@@ -461,7 +469,12 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR args,int){
     lv_windows_acquire_keypad_indev(display);
     build_ui();
     button(lv_screen_active(),788,550,210,"返回巡航",[](lv_event_t*){preview();});
+    if(startupPreview){sensors[1].value=0;sensors[1].online=true;}
     preview();
+    if(startupPreview){
+        cruise::button(cruise::root,740,70,200,"模拟行驶",[](lv_event_t*){sensors[1].value=60;});
+        cruise::button(cruise::root,740,128,200,"模拟停车",[](lv_event_t*){sensors[1].value=0;});
+    }
     if(drivePreview){
         using namespace cruise;
         lv_timer_delete(timer);timer=nullptr;
@@ -470,7 +483,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR args,int){
         static auto apply=[](){
             using namespace cruise;
             static const int elapsed[]={5100,3600,10800,13200,14400,5100,5100};
-            drive=elapsed[state];clockKnown=true;clockPark=state>=5;
+            movedThisBoot=true;drive=elapsed[state];clockKnown=true;clockPark=state>=5;
             rest=state==6?1200:state==5?1:0;km=68.2;
             reminder=-1;reminderUntil=0;
             cfg.on[4]=true;strcpy(village,"锦山村 / 西环路");render(false);

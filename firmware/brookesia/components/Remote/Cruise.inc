@@ -816,7 +816,7 @@ static Fix fix;
 static bool fromPhone;
 static char village[100]="--",report[100]="--";
 static int drive,rest;
-static bool clockKnown,clockPark;
+static bool clockKnown,clockPark,movedThisBoot;
 static char readings[7][100];
 static double km;
 static const int reminderPoints[]={3600,7200,10800,11400,12000,12600,13200,13500,13800,14100,14400};
@@ -834,6 +834,12 @@ static int64_t driveSavedAt;
 static void advanceDrive(int dt,bool valid,double speed){
     dt=std::max(0,dt);
     bool moving=valid&&speed>=3;
+    if(moving)movedThisBoot=true;
+    if(!movedThisBoot){
+        // Retain an existing driving cycle across reboot without starting a new rest timer.
+        if(clockKnown&&rest<1200)drive=std::min(604800,drive+dt);
+        return;
+    }
     if(moving){
         if(rest>=1200){drive=rest=0;km=0;clockKnown=false;reminder=-1;}
         if(!clockKnown)dt=0;
@@ -1042,6 +1048,8 @@ static void drawAddressIcon(lv_event_t *e){
     icon.arc(0,-3,3);
 }
 static void showDrive(){
+    visible(driveCard,movedThisBoot&&clockKnown);
+    if(!movedThisBoot||!clockKnown)return;
     bool parked=clockKnown&&clockPark;
     bool complete=parked&&rest>=1200;
     int latest=-1;
