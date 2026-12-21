@@ -216,6 +216,7 @@ struct Job {
     Config settings;
     Options opts;
     bool online;
+    bool labelsOnly{},baseOnly{},diskOnly{},complete{};
     uint32_t day;
     bool attempt[2],success[2],skipNames;
     Fix fix;
@@ -234,12 +235,29 @@ static void *ram(size_t bytes){return malloc(bytes);}
 using desktop::decode;
 static int request(const char *url,uint8_t *buf,int cap){return desktop::download(url,buf,cap);}
 #else
+// Used only by the map IO worker, never by position uploads or history requests.
+static esp_http_client_handle_t tileConnection;
+static int64_t tileResponseAt;
+static void closeTileConnection(){
+    if(tileConnection){esp_http_client_close(tileConnection);esp_http_client_cleanup(tileConnection);}
+    tileConnection=nullptr;tileResponseAt=0;
+}
+static bool tileMemoryReady(){
+    return heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)>=48*1024&&
+           heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)>=20*1024;
+}
+static void serviceTileConnection(){
+    if(tileConnection&&(now()-tileResponseAt>=3000||!tileMemoryReady()))closeTileConnection();
+}
 static int request(const char *url,uint8_t *buf,int cap,const char *body=nullptr,const char *token=nullptr){
+    bool tile=!body&&!strncmp(url,"https://t0.tianditu.gov.cn/",strlen("https://t0.tianditu.gov.cn/"));
+    if(tile)serviceTileConnection();
     esp_http_client_config_t opt{};
     opt.url=url;opt.timeout_ms=4500;opt.crt_bundle_attach=esp_crt_bundle_attach;
     opt.disable_auto_redirect=true;
-    auto h=esp_http_client_init(&opt);
+    auto h=tile&&tileConnection?tileConnection:esp_http_client_init(&opt);
     if(!h)return 0;
+    if(tile&&h==tileConnection&&esp_http_client_set_url(h,url)!=ESP_OK){closeTileConnection();return 0;}
     int size=0;
     if(body){
         esp_http_client_set_method(h,HTTP_METHOD_POST);
@@ -256,7 +274,12 @@ static int request(const char *url,uint8_t *buf,int cap,const char *body=nullptr
     int status=esp_http_client_get_status_code(h);
     if(body&&(!size||status!=200))printf("[P4-REPORT] HTTP=%d bytes=%d\n",status,size);
     if(!body&&status>0&&status!=200)size=-status;
-    esp_http_client_close(h);esp_http_client_cleanup(h);
+    if(tile&&size>0&&status==200&&tileMemoryReady()){
+        tileConnection=h;tileResponseAt=now();
+    }else{
+        if(tile&&tileConnection==h){tileConnection=nullptr;tileResponseAt=0;}
+        esp_http_client_close(h);esp_http_client_cleanup(h);
+    }
     return size;
 }
 static void *ram(size_t n){return heap_caps_aligned_alloc(16,n,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);}
@@ -398,10 +421,14 @@ static void fetch(Job &j){
     static const char *layers[][2]={{"vec","cva"},{"img","cia"},{"ter","cta"}};
     auto dst=(uint16_t*)ram(131072);
     if(!dst){strcpy(j.result,"瓦片内存不足");return;}
-    if(j.opts.cache&&diskTile(t,dst,false)){t.pixels=dst;return;}
+    if(j.labelsOnly){
+        if(!t.pixels){free(dst);return;}
+        memcpy(dst,t.pixels,131072);free(t.pixels);t.pixels=nullptr;
+    }else if(j.opts.cache&&diskTile(t,dst,false)){t.pixels=dst;j.complete=true;return;}
+    if(j.diskOnly){free(dst);return;}
     auto src=(uint8_t*)ram(262144);
     bool complete=false;
-    if(src&&dst&&j.online)for(int i=0;i<(j.opts.names?2:1);i++){
+    if(src&&dst&&j.online)for(int i=j.labelsOnly?1:0;i<(j.labelsOnly?2:j.baseOnly?1:j.opts.names?2:1);i++){
         char url[450];auto l=layers[t.style%3][i];
         snprintf(url,sizeof url,"https://t0.tianditu.gov.cn/%s_w/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=%s&STYLE=default&TILEMATRIXSET=w&FORMAT=tiles&TILEMATRIX=%d&TILEROW=%d&TILECOL=%d&tk=%s",l,l,t.z,t.y,t.x,j.settings.key);
         if(i&&j.skipNames)break;
@@ -416,6 +443,7 @@ static void fetch(Job &j){
         t.pixels=dst;
         complete=!j.opts.names||i==1;
     }
+    j.complete=complete;
     if(j.opts.cache&&complete)diskTile(t,dst,true);
     free(src);if(!t.pixels)free(dst);
 }
@@ -732,7 +760,10 @@ static void uploadWorker(void*){
 }
 static void worker(void*){
     Job job{};
-    while(xQueueReceive(jobs,&job,portMAX_DELAY)){
+    for(;;){
+        if(!xQueueReceive(jobs,&job,pdMS_TO_TICKS(100))){
+            serviceTileConnection();continue;
+        }
         if(job.kind==3)readRange(job);
         else if(job.kind==4)archive(job);
         else if(job.kind==2)lookup(job);
@@ -852,7 +883,8 @@ struct Slot {
     Tile tile{};
     lv_image_dsc_t img{};
     lv_obj_t *view{};
-    int64_t used{},expires{};
+    int64_t used{},expires{},labelsAt{};
+    bool labelled{};
 };
 static Slot slots[32];
 struct Miss {Tile tile;int64_t until;};
@@ -1315,7 +1347,11 @@ static void result(){
         if(j.online)mapState=*j.result?j.result:"瓦片内存不足";
         return;
     }
-    auto selected=std::min_element(slots,slots+32,[](auto &a,auto &b){return a.used<b.used;});
+    auto selected=std::min_element(slots,slots+32,[](auto &a,auto &b){
+        bool av=a.view&&!lv_obj_has_flag(a.view,LV_OBJ_FLAG_HIDDEN);
+        bool bv=b.view&&!lv_obj_has_flag(b.view,LV_OBJ_FLAG_HIDDEN);
+        return av!=bv?!av:a.used<b.used;
+    });
     for(auto &slot:slots)if(slot.tile.pixels&&slot.tile.x==j.tile.x&&slot.tile.y==j.tile.y&&
         slot.tile.z==j.tile.z&&slot.tile.style==j.tile.style)selected=&slot;
     auto &s=*selected;
@@ -1327,8 +1363,8 @@ static void result(){
         free(s.tile.pixels);
     }
     s={};s.tile=j.tile;s.used=now();
-    if(j.opts.names&&j.online&&j.attempt[0]&&!j.success[1])
-        s.expires=std::max<int64_t>(now()+60000,blocked[2*(j.tile.style%3)+1]);
+    s.labelled=!j.opts.names||j.complete;
+    s.labelsAt=j.labelsOnly&&!j.success[1]?now()+10000:now();
     auto &img=s.img;
     img.header.magic=LV_IMAGE_HEADER_MAGIC;img.header.cf=LV_COLOR_FORMAT_RGB565;
     img.header.w=256;img.header.h=256;img.header.stride=512;
@@ -1367,6 +1403,7 @@ struct AutoZoom {
     }
 };
 static AutoZoom autoZoom;
+static int64_t lastMapGesture;
 static bool networkReady;
 static int64_t settleUntil;
 static void render(bool net){
@@ -1399,17 +1436,61 @@ static void render(bool net){
         if(s.view)visible(s.view,show);
     }
     if(positioned&&(caching||allowed)&&!busy&&t>=settleUntil&&t>=retry){
-        j.online=allowed;j.day=quota.day;j.skipNames=now()<blocked[layer+1];
+        j.online=allowed;j.day=quota.day;j.skipNames=false;j.baseOnly=true;
+        auto find=[&](int x,int y)->Slot*{
+            for(auto &slot:slots)if(slot.tile.pixels&&slot.tile.x==x&&slot.tile.y==y&&
+                slot.tile.z==level&&slot.tile.style==cfg.style+3*int(options.names))return &slot;
+            return nullptr;
+        };
+        auto failed=[&](int x,int y,bool online){
+            for(auto &m:(online?failedTiles:missing))if(t<m.until&&m.tile.x==x&&m.tile.y==y&&
+                m.tile.z==level&&m.tile.style==cfg.style+3*int(options.names))return true;
+            return false;
+        };
+        bool visibleMissing=false;
         for(int x=std::max(0,left/256);x<(1<<level)&&x*256<left+1024;x++)
         for(int y=std::max(0,top/256);y<(1<<level)&&y*256<top+600;y++){
-            bool have=false;
-            for(auto &s:slots)if(s.tile.pixels&&(!s.expires||s.expires>t||!allowed)&&s.tile.x==x&&s.tile.y==y&&s.tile.z==level&&s.tile.style==cfg.style+3*int(options.names))have=true;
-            for(auto &m:(j.online?failedTiles:missing))
-                if(t<m.until&&m.tile.x==x&&m.tile.y==y&&m.tile.z==level&&m.tile.style==cfg.style+3*int(options.names))have=true;
+            if(find(x,y))continue;
+            visibleMissing=true;
             int d=abs(x*256-left-384)+abs(y*256-top-220);
-            if(!have&&d<best){j.tile={x,y,level,cfg.style+3*int(options.names),nullptr};best=d;}
+            if(!failed(x,y,allowed)&&d<best){j.tile={x,y,level,cfg.style+3*int(options.names),nullptr};best=d;}
         }
-        if(best<INT_MAX)submit(j);
+        if(best==INT_MAX&&!visibleMissing){
+            bool driving=follow&&fix.stamp&&fix.speed>=7.2&&fix.course>=0&&fix.course<360&&t-lastMapGesture>=2000;
+            if(driving){
+                double angle=fix.course*3.141592653589793/180;
+                int dx=abs(sin(angle))>=.382?(sin(angle)>0?1:-1):0;
+                int dy=abs(cos(angle))>=.382?(cos(angle)>0?-1:1):0;
+                int minX=std::max(0,left/256),maxX=std::min((1<<level)-1,(left+1023)/256);
+                int minY=std::max(0,top/256),maxY=std::min((1<<level)-1,(top+599)/256);
+                // Try two forward rows from TF first, then only the nearest row online.
+                for(int pass=0;pass<2&&best==INT_MAX;pass++){
+                    if(pass==0&&!caching)continue;
+                    if(pass==1&&!allowed)continue;
+                    for(int depth=1;depth<=(pass==0?2:1)&&best==INT_MAX;depth++)
+                    for(int cross=-2;cross<=2;cross++){
+                        int x=dx?(dx>0?maxX+depth:minX-depth):(minX+maxX)/2+cross;
+                        int y=dy?(dy>0?maxY+depth:minY-depth):(minY+maxY)/2+cross;
+                        if(x<0||y<0||x>=(1<<level)||y>=(1<<level)||find(x,y)||failed(x,y,pass==1))continue;
+                        int distance=abs(x*256-left-384)+abs(y*256-top-220);
+                        if(distance<best){j.tile={x,y,level,cfg.style+3*int(options.names),nullptr};
+                            j.diskOnly=pass==0;j.online=pass==1;best=distance;}
+                    }
+                }
+            }
+            if(best==INT_MAX&&options.names&&allowed&&t>=blocked[layer+1]&&t-lastMapGesture>=350){
+                for(auto &slot:slots){
+                    auto &tile=slot.tile;
+                    bool shown=slot.view&&!lv_obj_has_flag(slot.view,LV_OBJ_FLAG_HIDDEN);
+                    if(!shown||slot.labelled||t<slot.labelsAt)continue;
+                    auto copy=(uint16_t*)ram(131072);
+                    if(!copy)break;
+                    memcpy(copy,tile.pixels,131072);j.tile=tile;j.tile.pixels=copy;
+                    j.labelsOnly=true;j.baseOnly=false;j.online=true;j.diskOnly=false;best=0;break;
+                }
+            }
+        }
+        if(best<INT_MAX&&!submit(j)&&j.labelsOnly)free(j.tile.pixels);
     }
     visible(trail,positioned);lv_obj_invalidate(trail);
     visible(mark,fix.stamp);
@@ -1594,7 +1675,7 @@ static void start(){
         }
     }
 #endif
-    if(!timer)timer=lv_timer_create(tick,500,nullptr);
+    if(!timer)timer=lv_timer_create(tick,100,nullptr);
 }
 static bool edgeSwipe(int x,int dx,int dy){
     return x<=64&&dx>=52&&abs(dy)<dx/2;
@@ -1628,7 +1709,7 @@ static void openMap(){
         if((!fix.stamp&&!cfg.on[7])||(!v.x&&!v.y))return;
         follow=false;centerX=std::clamp(centerX-v.x/world(level),0.,1.);
         centerY=std::clamp(centerY-v.y/world(level),0.,1.);
-        settleUntil=now()+180;render(networkReady);
+        lastMapGesture=now();settleUntil=now()+180;render(networkReady);
     },LV_EVENT_ALL,nullptr);
     trail=box(root,0,0,1024,600);
     lv_obj_set_style_bg_opa(trail,0,0);lv_obj_remove_flag(trail,LV_OBJ_FLAG_CLICKABLE);
