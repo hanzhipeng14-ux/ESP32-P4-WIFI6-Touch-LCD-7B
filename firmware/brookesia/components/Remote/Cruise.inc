@@ -1408,7 +1408,7 @@ static void render(bool net){
     visible(lv_obj_get_parent(address),*text);
     showDrive();
 }
-static lv_obj_t *toolsLayer,*toast,*toastText;
+static lv_obj_t *toolsLayer,*menuHandle,*toast,*toastText;
 static int64_t hideToolsAt,hideToastAt,nextNotice[ActivityCount];
 static int showing=-1;
 static void showTools(bool on){
@@ -1712,6 +1712,15 @@ static void openMap(){
     button(side,199,6,62,"X",[](lv_event_t*){visible(side,false);});
     visible(side,false);
     button(toolsLayer,924,122,86,"仪表",[](lv_event_t*){visible(side,true);lv_obj_move_to_index(side,-1);});
+    menuHandle=box(root,1012,252,12,96,0x25485f,6);
+    lv_obj_set_style_border_width(menuHandle,1,0);
+    lv_obj_set_style_border_color(menuHandle,lv_color_hex(0x67cfe6),0);
+    lv_obj_set_ext_click_area(menuHandle,6);
+    auto grip=box(menuHandle,5,30,2,36,0xa7eafa,1);
+    lv_obj_remove_flag(grip,LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(menuHandle,[](lv_event_t*){
+        showTools(lv_obj_has_flag(toolsLayer,LV_OBJ_FLAG_HIDDEN));
+    },LV_EVENT_CLICKED,nullptr);
     tick(nullptr);
 }
 static void closeMap(){

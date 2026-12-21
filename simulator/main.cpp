@@ -360,6 +360,11 @@ static int verifyCruise(){
     }
     if(vehicleDirection(359)!=0||vehicleDirection(22)!=0||vehicleDirection(23)!=1||
        vehicleDirection(-1)!=0||vehicleDirection(180)!=4)return 61;
+    showTools(false);
+    lv_obj_send_event(menuHandle,LV_EVENT_CLICKED,nullptr);paint();
+    if(lv_obj_has_flag(toolsLayer,LV_OBJ_FLAG_HIDDEN)||lv_obj_has_flag(menuHandle,LV_OBJ_FLAG_HIDDEN))return 62;
+    lv_obj_send_event(menuHandle,LV_EVENT_CLICKED,nullptr);paint();
+    if(!lv_obj_has_flag(toolsLayer,LV_OBJ_FLAG_HIDDEN)||lv_obj_has_flag(menuHandle,LV_OBJ_FLAG_HIDDEN))return 63;
     cfg.on[4]=false;
     visible(side,true);paint();closeMap();
     return 0;
