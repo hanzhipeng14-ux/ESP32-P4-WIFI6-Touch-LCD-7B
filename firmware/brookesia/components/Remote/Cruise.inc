@@ -1625,6 +1625,18 @@ struct AutoZoom {
     }
 };
 static AutoZoom autoZoom;
+struct AutoZoomWriteGuard {
+    bool loading{};
+    int64_t started{};
+    void begin(int64_t t){loading=true;started=t;}
+    void observe(bool baseMissing,bool namesMissing,int64_t gesture){
+        if(gesture>started||(!baseMissing&&!namesMissing))loading=false;
+    }
+    bool permits(unsigned queued,bool reserveLow)const{
+        return !loading||queued>=64||reserveLow;
+    }
+};
+static AutoZoomWriteGuard autoZoomWrites;
 static bool networkReady;
 static int64_t settleUntil;
 static void render(bool net){
@@ -1638,8 +1650,10 @@ static void render(bool net){
     }
     auto t=now();
     int automatic=autoZoom.update(t,cfg.on[1]?fix.speed:-1,level);
-    if(cfg.on[1]&&fix.speed>=0&&t>manual&&level!=std::min(automatic,cfg.style==2?14:18))
-        change(automatic);
+    if(cfg.on[1]&&fix.speed>=0&&t>manual&&level!=std::min(automatic,cfg.style==2?14:18)){
+        change(automatic);autoZoomWrites.begin(t);
+    }
+    if(lastMapGesture>autoZoomWrites.started)autoZoomWrites.loading=false;
     double w=world(level);
     int left=lround(centerX*w)-512,top=lround(centerY*w)-348;
     Job j{};int best=INT_MAX;
@@ -1662,9 +1676,10 @@ static void render(bool net){
         if(!caching){while(tileWriteCount)drainTileWrite();cacheBatch=false;cacheProgress.active=false;}
         else if(drivingCache){
             if(tileWriteCount>=64||cacheReserveLow())cacheBatch=true;
-            if(cacheBatch)drainTileWrite(tileWriteCount>=64?"暂存已满":"内存保护");
-        }else if(tileWriteCount>=64||cacheReserveLow()||
-                  (t-lastMapGesture<1000&&tileWriteCount>=7))drainTileWrite(tileWriteCount>=64?"暂存已满":cacheReserveLow()?"内存保护":"拖图保护");
+            if(cacheBatch&&autoZoomWrites.permits(tileWriteCount,cacheReserveLow()))drainTileWrite(tileWriteCount>=64?"暂存已满":"内存保护");
+        }else if(autoZoomWrites.permits(tileWriteCount,cacheReserveLow())&&
+                 (tileWriteCount>=64||cacheReserveLow()||
+                  (t-lastMapGesture<1000&&tileWriteCount>=7)))drainTileWrite(tileWriteCount>=64?"暂存已满":cacheReserveLow()?"内存保护":"拖图保护");
     }
     if(positioned&&(caching||allowed)&&!busy&&t>=settleUntil&&t>=retry){
         j.online=allowed;j.day=quota.day;j.skipNames=false;j.baseOnly=true;
@@ -1689,6 +1704,7 @@ static void render(bool net){
             int d=abs(x*256-left-384)+abs(y*256-top-220);
             if(!failed(x,y,allowed)&&d<best){j.tile={x,y,level,cfg.style+3*int(options.names),nullptr};best=d;}
         }
+        autoZoomWrites.observe(visibleMissing,labelsMissing,lastMapGesture);
         if(best==INT_MAX&&!visibleMissing){
             bool driving=follow&&fix.stamp&&fix.speed>=7.2&&fix.course>=0&&fix.course<360&&t-lastMapGesture>=2000;
             if(driving){

@@ -230,6 +230,17 @@ static void preview(){
 static int verifyCruise(){
     using namespace cruise;
     if(desktop::folder().empty()||GetFileAttributesA((desktop::folder()+"\\settings.bin").c_str())!=INVALID_FILE_ATTRIBUTES)return 10;
+    AutoZoomWriteGuard writeGuard;
+    writeGuard.begin(1000);
+    writeGuard.observe(true,true,0);
+    if(writeGuard.permits(63,false))return 127;
+    if(!writeGuard.permits(64,false)||!writeGuard.permits(1,true))return 128;
+    writeGuard.observe(false,true,0);
+    if(writeGuard.permits(8,false))return 129;
+    writeGuard.observe(false,false,0);
+    if(!writeGuard.permits(8,false))return 130;
+    writeGuard.begin(2000);writeGuard.observe(true,true,2001);
+    if(!writeGuard.permits(7,false))return 131;
     AutoZoom zoomTest;
     for(int t=0;t<=180000;t+=1000)
         if(zoomTest.update(t,t%2000?53:57,15)!=15)return 64;
