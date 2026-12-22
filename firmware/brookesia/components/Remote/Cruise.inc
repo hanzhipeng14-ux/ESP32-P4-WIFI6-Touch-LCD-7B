@@ -1637,8 +1637,8 @@ static void render(bool net){
         else if(drivingCache){
             if(tileWriteCount>=64||cacheReserveLow())cacheBatch=true;
             if(cacheBatch)drainTileWrite();
-        }else if(tileWriteCount>=7||
-                  (clockPark&&t-lastMapGesture>=1000))drainTileWrite();
+        }else if(tileWriteCount>=64||cacheReserveLow()||
+                  (t-lastMapGesture<1000&&tileWriteCount>=7))drainTileWrite();
     }
     if(positioned&&(caching||allowed)&&!busy&&t>=settleUntil&&t>=retry){
         j.online=allowed;j.day=quota.day;j.skipNames=false;j.baseOnly=true;
@@ -1652,10 +1652,13 @@ static void render(bool net){
                 m.tile.z==level&&m.tile.style==cfg.style+3*int(options.names))return true;
             return false;
         };
-        bool visibleMissing=false;
+        bool visibleMissing=false,labelsMissing=false;
         for(int x=std::max(0,left/256);x<(1<<level)&&x*256<left+1024;x++)
         for(int y=std::max(0,top/256);y<(1<<level)&&y*256<top+600;y++){
-            if(find(x,y))continue;
+            if(auto slot=find(x,y)){
+                if(options.names&&!slot->labelled)labelsMissing=true;
+                continue;
+            }
             visibleMissing=true;
             int d=abs(x*256-left-384)+abs(y*256-top-220);
             if(!failed(x,y,allowed)&&d<best){j.tile={x,y,level,cfg.style+3*int(options.names),nullptr};best=d;}
@@ -1708,7 +1711,7 @@ static void render(bool net){
         }
         if(best<INT_MAX){
             if(!submit(j)&&j.labelsOnly)free(j.tile.pixels);
-        }else if(!visibleMissing&&t-lastMapGesture>=1000&&!drivingCache)drainTileWrite();
+        }else if(!visibleMissing&&!labelsMissing&&t-lastMapGesture>=1000&&!drivingCache)drainTileWrite();
     }
     visible(trail,positioned);lv_obj_invalidate(trail);
     visible(mark,fix.stamp);

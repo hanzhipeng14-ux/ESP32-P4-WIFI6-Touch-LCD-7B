@@ -477,6 +477,34 @@ static int verifyCruise(){
     if(lv_obj_has_flag(toolsLayer,LV_OBJ_FLAG_HIDDEN)||lv_obj_has_flag(menuHandle,LV_OBJ_FLAG_HIDDEN))return 62;
     lv_obj_send_event(menuHandle,LV_EVENT_CLICKED,nullptr);paint();
     if(!lv_obj_has_flag(toolsLayer,LV_OBJ_FLAG_HIDDEN)||lv_obj_has_flag(menuHandle,LV_OBJ_FLAG_HIDDEN))return 63;
+    // Parked cache writes must not get ahead of visible base tiles or labels.
+    cfg.on[1]=false;cfg.on[7]=true;follow=false;level=3;centerX=centerY=.5;
+    caching=true;clockPark=true;clockKnown=movedThisBoot=true;lastMapGesture=0;
+    cacheProgress={};cacheBatch=false;
+    for(auto &slot:slots){
+        if(slot.view)lv_obj_delete(slot.view);
+        free(slot.tile.pixels);slot={};
+    }
+    Job parkedWrite{};parkedWrite.tile.pixels=data.data();parkedWrite.complete=true;
+    for(int i=0;i<7;i++){parkedWrite.tile.x=100+i;deferTileWrite(parkedWrite);}
+    settleUntil=now()+60000;render(false);paint();
+    if(busy||tileWriteCount!=7)return 109;
+    int left=lround(centerX*world(level))-512,top=lround(centerY*world(level))-348,index=0;
+    for(int x=left/256;x*256<left+1024;x++)for(int y=top/256;y*256<top+600;y++){
+        auto &slot=slots[index++];slot.tile={x,y,level,cfg.style+3*int(options.names),(uint16_t*)ram(131072)};
+        if(!slot.tile.pixels)return 110;
+        memset(slot.tile.pixels,0,131072);
+        slot.img.header.magic=LV_IMAGE_HEADER_MAGIC;slot.img.header.cf=LV_COLOR_FORMAT_RGB565;
+        slot.img.header.w=slot.img.header.h=256;slot.img.header.stride=512;
+        slot.img.data_size=131072;slot.img.data=(uint8_t*)slot.tile.pixels;slot.labelled=false;
+    }
+    settleUntil=0;render(false);paint();
+    if(busy||tileWriteCount!=7)return 111;
+    for(auto &slot:slots)if(slot.tile.pixels)slot.labelled=true;
+    render(false);paint();
+    if(!busy||tileWriteCount!=6)return 112;
+    pending.wait();result();
+    caching=false;while(tileWriteCount)drainTileWrite();
     cfg.on[4]=false;
     visible(side,true);paint();closeMap();
     return 0;
