@@ -452,8 +452,21 @@ static int verifyCruise(){
     if(drive!=600||km<9.99)return 40;
     showDrive();paint();
     if(!movedThisBoot||lv_obj_has_flag(driveCard,LV_OBJ_FLAG_HIDDEN))return 86;
+    auto progressClear=[](){
+        lv_obj_update_layout(driveCard);
+        lv_area_t bar,card;lv_obj_get_coords(progress,&bar);lv_obj_get_coords(driveCard,&card);
+        if(bar.y2>=card.y2)return false;
+        for(auto text:{driveBox,driveCaption,driveDistance,driveMessage}){
+            if(lv_obj_has_flag(text,LV_OBJ_FLAG_HIDDEN))continue;
+            lv_area_t bounds;lv_obj_get_coords(text,&bounds);
+            if(bounds.y2>=bar.y1)return false;
+        }
+        return true;
+    };
+    if(!progressClear())return 139;
     advanceDrive(300,true,0);
     if(drive!=900||rest!=300||!clockPark)return 41;
+    showDrive();paint();if(!progressClear())return 140;
     advanceDrive(60,true,60);
     if(drive!=960||rest||clockPark)return 42;
     advanceDrive(30,false,-1);
@@ -481,10 +494,10 @@ static int verifyCruise(){
     clockKnown=true;clockPark=false;reminder=-1;
     for(int i=0;i<11;i++){
         drive=reminderPoints[i];showDrive();paint();
-        if(reminder!=i||lv_obj_has_flag(driveMessage,LV_OBJ_FLAG_HIDDEN))return 47;
+        if(reminder!=i||lv_obj_has_flag(driveMessage,LV_OBJ_FLAG_HIDDEN)||!progressClear())return 47;
     }
     drive=5100;reminder=1;reminderUntil=0;showDrive();paint();
-    if(strcmp(lv_label_get_text(driveBox),"02:35")||lv_obj_get_height(driveCard)!=42)return 48;
+    if(strcmp(lv_label_get_text(driveBox),"02:35")||lv_obj_get_height(driveCard)!=58)return 48;
     clockPark=true;rest=1;showDrive();paint();
     if(strcmp(lv_label_get_text(driveBox),"19:59")||lv_obj_has_flag(progress,LV_OBJ_FLAG_HIDDEN))return 49;
     cfg.on[4]=true;strcpy(village,"锦山村");render(false);paint();
@@ -499,9 +512,9 @@ static int verifyCruise(){
     if(!lv_obj_has_flag(badge,LV_OBJ_FLAG_HIDDEN))return 52;
     if(lv_obj_get_y(driveCard)+lv_obj_get_height(driveCard)!=574)return 54;
     clockPark=false;reminderUntil=0;showDrive();paint();
-    if(lv_obj_get_height(driveCard)!=42||lv_obj_get_y(driveCard)!=532)return 55;
+    if(lv_obj_get_height(driveCard)!=58||lv_obj_get_y(driveCard)!=516)return 55;
     strcpy(village,"锦山村");render(false);paint();
-    if(lv_obj_get_y(driveCard)!=474)return 56;
+    if(lv_obj_get_y(driveCard)!=458)return 56;
     if(vehicleColor(-1)!=0x9bacbd||vehicleColor(0)!=0x9bacbd||
        vehicleColor(39.9)!=0x3cdda0||vehicleColor(40)!=0x20caff||
        vehicleColor(79.9)!=0x20caff||vehicleColor(80)!=0xffac45||

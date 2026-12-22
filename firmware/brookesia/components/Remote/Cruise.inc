@@ -1176,9 +1176,9 @@ static void showDrive(){
     }
     bool expanded=parked||(options.alerts&&(drive>=14400||now()<reminderUntil));
     uint32_t color=complete?0x45e78b:parked?0x4baaff:drive>=14400?0xff6068:drive>=13200?0xff8c4b:drive>=10800?0xffc14e:0x20dce8;
-    lv_obj_set_size(driveCard,334,expanded?100:42);
+    lv_obj_set_size(driveCard,334,expanded?116:58);
     bool hasAddress=address&&!lv_obj_has_flag(lv_obj_get_parent(address),LV_OBJ_FLAG_HIDDEN);
-    lv_obj_set_y(driveCard,(hasAddress?516:574)-(expanded?100:42));
+    lv_obj_set_y(driveCard,(hasAddress?516:574)-(expanded?116:58));
     lv_obj_set_style_border_color(driveCard,lv_color_hex(expanded?color:0x6083a2),0);
     lv_obj_set_style_bg_color(driveCard,lv_color_hex(expanded?(complete?0x103627:parked?0x102c48:drive>=13200?0x3c1c22:drive>=10800?0x392b15:0x0b3042):0x0b1c2c),0);
     lv_obj_set_style_border_opa(driveCard,expanded&&drive>=13200&&!parked?170+int((sin(now()/650.)+1)*42):255,0);
@@ -1202,7 +1202,7 @@ static void showDrive(){
     if(complete){lv_obj_set_y(driveCaption,22);lv_obj_set_y(driveMessage,60);}
     lv_label_set_text(driveMessage,complete?"下次移动开始新一轮":parked?"连续休息满 20 分钟":drive>=14400?"已满 4 小时，请安全停车":drive>=13200?"即将满 4 小时，请安排休息":drive>=10800?"请提前寻找安全停车点":"请提前安排途中休息");
     visible(progress,!complete);
-    lv_obj_set_pos(progress,expanded?54:10,expanded?86:32);
+    lv_obj_set_pos(progress,expanded?54:10,expanded?102:44);
     lv_obj_set_size(progress,expanded?260:314,expanded?10:8);
     lv_obj_set_style_bg_color(progress,lv_color_hex(color),LV_PART_INDICATOR);
     lv_bar_set_value(progress,std::clamp(parked?rest*100/1200:drive*100/14400,0,100),LV_ANIM_OFF);
