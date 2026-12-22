@@ -1627,7 +1627,7 @@ struct AutoZoom {
     int64_t sampled=-1,since{},changed{},stopped=-1;
     int update(int64_t t,double speed,int initial){
         if(!std::isfinite(speed)||speed<0){
-            sampled=-1;pending=target;since=t;stopped=-1;return target;
+            sampled=-1;pending=target;since=t;stopped=-1;return target==15?14:target;
         }
         if(sampled<0||t-sampled>10000){
             average=speed;sampled=t;target=pending=std::clamp(initial,14,17);since=t;changed=t;
@@ -1639,7 +1639,7 @@ struct AutoZoom {
         if(stopped>=0&&t-stopped>=60000)next=17;
         else if(target==17){if(average>=5)next=16;}
         else{
-            // Vehicle cruises up to about 70 km/h: Z16 / Z15 / Z14 only.
+            // Keep speed smoothing and hysteresis; the former Z15 band displays Z14.
             while(next>14&&average>(next==16?35:60))next--;
             while(next<16&&average<(next==14?50:25))next++;
         }
@@ -1647,7 +1647,7 @@ struct AutoZoom {
         if(next!=target&&t-since>=20000&&t-changed>=60000){
             target=next;changed=t;
         }
-        return target;
+        return target==15?14:target;
     }
 };
 static AutoZoom autoZoom;

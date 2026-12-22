@@ -243,20 +243,23 @@ static int verifyCruise(){
     if(!writeGuard.permits(7,false))return 131;
     AutoZoom zoomTest;
     for(int t=0;t<=180000;t+=1000)
-        if(zoomTest.update(t,t%2000?53:57,15)!=15)return 64;
-    int previous=15;int64_t switched=-60000;
+        if(zoomTest.update(t,t%2000?53:57,15)!=14)return 64;
+    int previous=14;int64_t switched=-60000;
     for(int t=181000;t<=360000;t+=1000){
         int next=zoomTest.update(t,70,15);
         if(next!=previous){if(t-switched<60000)return 65;switched=t;previous=next;}
     }
     if(previous!=14)return 66;
+    AutoZoom lowSpeedTest;
+    for(int t=0;t<=180000;t+=1000)lowSpeedTest.update(t,20,14);
+    if(lowSpeedTest.update(181000,20,14)!=16)return 141;
     AutoZoom stopTest;
     for(int t=0;t<60000;t+=1000)if(stopTest.update(t,0,15)==17)return 67;
     for(int t=60000;t<=90000;t+=1000)stopTest.update(t,0,15);
     if(stopTest.target!=17)return 68;
     AutoZoom invalidTest;invalidTest.update(0,100,15);
     invalidTest.update(5000,-1,15);
-    if(invalidTest.update(6000,60,15)!=15)return 69;
+    if(invalidTest.update(6000,60,15)!=14)return 69;
     checkTileUpdates=true;
     if(!put("tileUpdates",&checkTileUpdates,sizeof checkTileUpdates))return 70;
     bool updateSaved=false;
