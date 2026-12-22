@@ -230,6 +230,21 @@ static void preview(){
 static int verifyCruise(){
     using namespace cruise;
     if(desktop::folder().empty()||GetFileAttributesA((desktop::folder()+"\\settings.bin").c_str())!=INVALID_FILE_ATTRIBUTES)return 10;
+    CachePressure pressureTest;
+    pressureTest.observe(64,false);
+    if(!pressureTest.paused())return 142;
+    pressureTest.observe(63,false);
+    if(!pressureTest.paused())return 143;
+    pressureTest.observe(48,true);
+    if(!pressureTest.paused())return 144;
+    pressureTest.observe(48,false);
+    if(pressureTest.paused())return 145;
+    pressureTest.written(false);pressureTest.written(false);
+    if(pressureTest.blocked)return 146;
+    pressureTest.written(true);pressureTest.written(false);
+    if(pressureTest.failures!=1)return 147;
+    pressureTest.written(false);pressureTest.written(false);
+    if(!pressureTest.paused())return 148;
     AutoZoomWriteGuard writeGuard;
     writeGuard.begin(1000);
     writeGuard.observe(true,true,0);
@@ -394,10 +409,20 @@ static int verifyCruise(){
         waiting.tile.x=original.x+1000+i;deferTileWrite(waiting);
     }
     if(tileWriteCount!=64||!cacheBatch||!cacheDriving()||busy)return 96;
+    // Full queue pressure overrides map loading, then yields again at 6 MiB.
+    autoZoomWrites.begin(now());settleUntil=now()+60000;
+    for(int i=0;i<16;i++){
+        render(false);
+        if(!busy||!cacheWriteInFlight)return 153;
+        pending.wait();result();
+    }
+    render(false);
+    if(busy||tileWriteCount!=48||cachePressure.paused())return 154;
+    autoZoomWrites.loading=false;settleUntil=0;
     lastMapGesture=now();
     if(cacheDriving())return 97;
     caching=false;while(tileWriteCount)drainTileWrite();
-    cacheBatch=false;clockKnown=movedThisBoot=false;lastMapGesture=0;
+    cacheBatch=false;cacheProgress={};cachePressure={};clockKnown=movedThisBoot=false;lastMapGesture=0;
     caching=true;waiting.tile=original;waiting.tile.pixels=data.data();deferTileWrite(waiting);
     waiting.tile.x+=500;deferTileWrite(waiting);
     if(tileWriteCount!=2)return 94;
@@ -407,7 +432,18 @@ static int verifyCruise(){
     if(!drainTileWrite())return 100;
     pending.wait();result();
     if(tileWriteCount||cacheProgress.active||cacheProgress.saved!=2||cacheProgress.failed||cacheBatch)return 95;
-    caching=false;
+    // A failed TF write retains its tile and stops retries after three failures.
+    waiting.tile=original;waiting.tile.pixels=data.data();deferTileWrite(waiting);
+    if(_mkdir(blockedTemporary.c_str()))return 149;
+    for(int attempt=0;attempt<3;attempt++){
+        if(!drainTileWrite("内存保护")||!cacheWriteInFlight)return 150;
+        pending.wait();result();
+        if(tileWriteCount!=1||cacheWriteInFlight||tileWrites[0].tile.pixels[0]!=data[0])return 151;
+    }
+    if(!cachePressure.blocked||drainTileWrite()||busy)return 152;
+    _rmdir(blockedTemporary.c_str());
+    caching=false;while(tileWriteCount)drainTileWrite();
+    cachePressure={};cacheProgress={};cacheBatch=false;
     caching=false;if(diskTile(j.tile,copy.data(),false))return 18;
     j.success[0]=true;account(j);
     if(blocked[0]||quota.calls[0]!=2)return 19;
@@ -553,6 +589,19 @@ static int verifyCruise(){
        lv_obj_has_flag(lv_obj_get_parent(zoom),LV_OBJ_FLAG_HIDDEN))return 116;
     showTools(true);updateNotices(hideToolsAt+1);paint();
     if(!lv_obj_has_flag(toolsLayer,LV_OBJ_FLAG_HIDDEN))return 117;
+    // A paused cache notice has no stale write speed and disappears after 3 seconds.
+    cacheProgress={};cacheProgress.active=true;cacheProgress.reason="内存保护";
+    cacheProgress.total=64;cacheProgress.saved=8;cacheProgress.micros=1000000;
+    cacheWriteInFlight=true;updateNotices(now());paint();
+    if(!strstr(lv_label_get_text(toastText),"正在保存"))return 155;
+    if(lv_obj_get_width(toastText)>lv_obj_get_content_width(toast))return 156;
+    cacheWriteInFlight=false;auto noticeTime=now();updateNotices(noticeTime);paint();
+    if(!strstr(lv_label_get_text(toastText),"等待保存")||strstr(lv_label_get_text(toastText),"M/s"))return 157;
+    updateNotices(noticeTime+3100);paint();
+    if(!lv_obj_has_flag(toast,LV_OBJ_FLAG_HIDDEN))return 158;
+    cachePressure.blocked=true;updateNotices(noticeTime+3200);paint();
+    if(!strstr(lv_label_get_text(toastText),"保存失败"))return 159;
+    cachePressure={};cacheProgress={};
     // Parked cache writes must not get ahead of visible base tiles or labels.
     cfg.on[1]=false;cfg.on[7]=true;follow=false;level=3;centerX=centerY=.5;
     caching=true;clockPark=true;clockKnown=movedThisBoot=true;lastMapGesture=0;

@@ -443,7 +443,7 @@ static void saveCacheJob(Job &j){
     auto began=esp_timer_get_time();
     j.success[0]=diskTile(j.tile,j.tile.pixels,true,nullptr,nullptr,j.complete);
     j.writeMicros=std::max<int64_t>(1,esp_timer_get_time()-began);
-    free(j.tile.pixels);j.tile.pixels=nullptr;
+    if(j.success[0]){free(j.tile.pixels);j.tile.pixels=nullptr;}
 }
 // Counts map HTTP attempts only. All edits happen on the single map worker.
 struct Quota { uint32_t day,key,calls[6]; };
@@ -1484,6 +1484,21 @@ static bool submit(Job &j){
 struct PendingTileWrite {Tile tile{};bool complete{};};
 static PendingTileWrite tileWrites[64];
 static bool cacheBatch;
+struct CachePressure {
+    bool holding{},blocked{};
+    unsigned failures{};
+    void observe(unsigned count,bool low){
+        if(count>=64||low)holding=true;
+        else if(count<=48)holding=false;
+    }
+    void written(bool ok){
+        if(ok)failures=0;
+        else if(++failures>=3)blocked=true;
+    }
+    bool paused()const{return holding||blocked;}
+};
+static CachePressure cachePressure;
+static bool cacheWriteInFlight;
 static int64_t lastMapGesture,lastUpdateCheck;
 struct CacheWriteProgress {
     bool active{};
@@ -1505,13 +1520,14 @@ static bool cacheReserveLow(){
 }
 static unsigned tileWriteCount;
 static bool drainTileWrite(const char *reason="空闲保存"){
-    if(busy||!tileWriteCount)return false;
+    if(busy||!tileWriteCount||(caching&&cachePressure.blocked))return false;
     auto &entry=tileWrites[0];
     if(!caching){
         free(entry.tile.pixels);
     }else{
         Job write{};write.kind=5;write.tile=entry.tile;write.complete=entry.complete;
         if(!submit(write))return false;
+        cacheWriteInFlight=true;
         if(!cacheProgress.active){
             cacheProgress={};cacheProgress.active=true;cacheProgress.reason=reason;
             cacheProgress.total=tileWriteCount;cacheProgress.started=now();
@@ -1522,6 +1538,7 @@ static bool drainTileWrite(const char *reason="空闲保存"){
     return true;
 }
 static void deferTileWrite(const Job &j){
+    if(cachePressure.blocked)return;
     for(unsigned i=0;i<tileWriteCount;i++){
         auto &entry=tileWrites[i];
         if(entry.tile.x==j.tile.x&&entry.tile.y==j.tile.y&&entry.tile.z==j.tile.z&&entry.tile.style==j.tile.style){
@@ -1536,6 +1553,7 @@ static void deferTileWrite(const Job &j){
     auto &entry=tileWrites[tileWriteCount++];entry.tile=j.tile;entry.tile.pixels=copy;entry.complete=j.complete;
     if(cacheProgress.active)cacheProgress.total++;
     if(cacheDriving()&&(tileWriteCount>=64||cacheReserveLow()))cacheBatch=true;
+    cachePressure.observe(tileWriteCount,cacheReserveLow());
 }
 static void result(){
     Job j{};
@@ -1547,6 +1565,14 @@ static void result(){
 #endif
     busy=false;
     if(j.kind==5){
+        cacheWriteInFlight=false;
+        cachePressure.written(j.success[0]);
+        if(j.tile.pixels){
+            if(caching&&tileWriteCount<64){
+                for(unsigned i=tileWriteCount;i>0;--i)tileWrites[i]=tileWrites[i-1];
+                tileWrites[0]={j.tile,j.complete};++tileWriteCount;
+            }else free(j.tile.pixels);
+        }
         cacheProgress.done++;
         cacheProgress.micros+=j.writeMicros;
         if(j.success[0])cacheProgress.saved++;else cacheProgress.failed++;
@@ -1698,16 +1724,23 @@ static void render(bool net){
     }
     // Keep at least one queue entry free before accepting another downloaded tile.
     bool drivingCache=cacheDriving();
+    bool wasHolding=cachePressure.holding;
+    if(!caching)cachePressure={};
+    else cachePressure.observe(tileWriteCount,cacheReserveLow());
+    if(wasHolding&&!cachePressure.holding)cacheBatch=false;
     if(!busy&&tileWriteCount){
         if(!caching){while(tileWriteCount)drainTileWrite();cacheBatch=false;cacheProgress.active=false;}
-        else if(drivingCache){
+        else if(cachePressure.holding&&!cachePressure.blocked){
+            cacheBatch=true;
+            drainTileWrite(cacheReserveLow()?"内存保护":"暂存已满");
+        }else if(drivingCache){
             if(tileWriteCount>=64||cacheReserveLow())cacheBatch=true;
             if(cacheBatch&&autoZoomWrites.permits(tileWriteCount,cacheReserveLow()))drainTileWrite(tileWriteCount>=64?"暂存已满":"内存保护");
         }else if(autoZoomWrites.permits(tileWriteCount,cacheReserveLow())&&
                  (tileWriteCount>=64||cacheReserveLow()||
                   (t-lastMapGesture<1000&&tileWriteCount>=7)))drainTileWrite(tileWriteCount>=64?"暂存已满":cacheReserveLow()?"内存保护":"拖图保护");
     }
-    if(positioned&&(caching||allowed)&&!busy&&t>=settleUntil&&t>=retry){
+    if(positioned&&(caching||allowed)&&!busy&&!cachePressure.paused()&&t>=settleUntil&&t>=retry){
         j.online=allowed;j.day=quota.day;j.skipNames=false;j.baseOnly=true;
         auto find=[&](int x,int y)->Slot*{
             for(auto &slot:slots)if(slot.tile.pixels&&slot.tile.x==x&&slot.tile.y==y&&
@@ -1827,17 +1860,28 @@ static void updateNotices(int64_t t){
         {"TF 正在写入地图瓦片","TF 地图瓦片已缓存","TF 地图缓存失败"}
     };
     if(showing>=0&&t>=hideToastAt){visible(toast,false);showing=-1;}
-    if(cacheProgress.active||(cacheProgress.finished&&t-cacheProgress.finished<3000)){
+    int cacheMode=cachePressure.blocked?3:cacheProgress.active?(cacheWriteInFlight?1:2):cachePressure.holding?4:0;
+    static int priorCacheMode=-1;
+    static int64_t cacheNoticeUntil;
+    if(cacheMode!=priorCacheMode){priorCacheMode=cacheMode;cacheNoticeUntil=t+3000;}
+    if(cacheMode==1||((cacheMode==2||cacheMode==3||cacheMode==4)&&t<cacheNoticeUntil)||
+       (!cacheProgress.active&&cacheProgress.finished&&t-cacheProgress.finished<3000)){
         char text[180];
         double seconds=std::max<int64_t>(1,cacheProgress.micros)/1000000.;
         double rate=cacheProgress.saved*.125/seconds;
-        if(cacheProgress.active)
-            snprintf(text,sizeof text,"TF %s %.2f MiB/s  %.2f / %.2f MiB",
-                cacheProgress.reason,rate,cacheProgress.saved*.125,cacheProgress.total*.125);
+        if(cacheMode==3)
+            snprintf(text,sizeof text,"TF 保存失败 · 重进地图重试");
+        else if(cacheMode==4)
+            snprintf(text,sizeof text,"内存保护 · 暂停加载新瓦片");
+        else if(cacheMode==2)
+            snprintf(text,sizeof text,"TF 等待保存 · 优先加载地图");
+        else if(cacheMode==1)
+            snprintf(text,sizeof text,"TF 正在保存·%s %.1f/%.1fM %.1fM/s",
+                cacheProgress.reason,cacheProgress.saved*.125,cacheProgress.total*.125,rate);
         else if(cacheProgress.failed)
-            snprintf(text,sizeof text,"TF %s 失败 %u 张，已存 %.2f MiB",cacheProgress.reason,cacheProgress.failed,cacheProgress.saved*.125);
-        else snprintf(text,sizeof text,"TF %s 已存 %.2f MiB %.1f 秒 %.2f MiB/s",
-                cacheProgress.reason,cacheProgress.saved*.125,(cacheProgress.finished-cacheProgress.started)/1000.,rate);
+            snprintf(text,sizeof text,"TF %s 失败 %u 次，已存 %.2f MiB",cacheProgress.reason,cacheProgress.failed,cacheProgress.saved*.125);
+        else snprintf(text,sizeof text,"TF 已存 %.2f MiB %.1f 秒 %.2f MiB/s",
+                cacheProgress.saved*.125,(cacheProgress.finished-cacheProgress.started)/1000.,rate);
         lv_label_set_text(toastText,text);lv_obj_center(toastText);
         lv_obj_set_style_text_color(toastText,lv_color_hex(cacheProgress.failed?0xffac57:0x45ebca),0);
         visible(toast,true);showing=Cache;hideToastAt=t+100;return;
@@ -1926,7 +1970,7 @@ static void tick(lv_timer_t*){
     }
     if(!root||!lv_obj_is_valid(root))return;
     updateNotices(t);
-    if(!busy&&cfg.on[3]&&net&&configured(cfg)&&t>=syncAt){
+    if(!busy&&!cachePressure.paused()&&cfg.on[3]&&net&&configured(cfg)&&t>=syncAt){
         auto &a=update;a.success[0]=false;a.kind=3;a.first=rangeStart;a.last=rangeEnd;
         a.page=(Page*)ram(sizeof(Page));
         if(a.page){
@@ -2001,6 +2045,7 @@ static bool edgeSwipe(int x,int dx,int dy){
     return x<=64&&dx>=52&&abs(dy)<dx/2;
 }
 static void openMap(){
+    if(cachePressure.blocked){cachePressure.blocked=false;cachePressure.failures=0;}
     start();follow=true;change(15);
     root=box(lv_screen_active(),0,0,1024,600,0x112739,0);
     lv_obj_add_event_cb(root,[](lv_event_t*){
