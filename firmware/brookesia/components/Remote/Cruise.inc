@@ -78,17 +78,9 @@ int appendBarometer(const diagnostics::BarometerSample &sample,const Fix &fix){
     if(!access.held)return 2;
     if(board_sdcard_mount()!=ESP_OK)return 3;
     if(mkdir("/sdcard/p4jk",0775)&&errno!=EEXIST)return 3;
-    static constexpr char path[]="/sdcard/p4jk/barometer.csv";
     static constexpr char header[]=
         "utc_epoch,uptime_ms,latitude,longitude,speed_kmh,accuracy_m,pressure_hpa,temperature_c,"
         "raw_pressure,raw_temperature,altitude_m,relative_altitude_m,vertical_speed_mpm,grade_percent\n";
-    struct stat st{};
-    bool missing=stat(path,&st)!=0;
-    if(missing&&errno!=ENOENT)return 4;
-    int fd=open(path,O_WRONLY|O_CREAT|O_APPEND,0666);
-    if(fd<0)return 4;
-    bool ok=true;
-    if(missing||st.st_size==0)ok=writeAll(fd,header,sizeof(header)-1);
     char line[256];
     bool hasFix=fix.stamp&&esp_timer_get_time()-fix.stamp<3500000&&
         std::isfinite(fix.lat)&&std::isfinite(fix.lon);
@@ -101,14 +93,70 @@ int appendBarometer(const diagnostics::BarometerSample &sample,const Fix &fix){
             (long long)sample.utcEpoch,(long long)sample.uptimeMs,sample.pressure,sample.temperature,
             unsigned(sample.rawPressure),unsigned(sample.rawTemperature),sample.altitude,
             sample.relativeAltitude,sample.verticalSpeed);
-    if(length<0||size_t(length)>=sizeof(line))ok=false;
-    if(ok){
-        int tail=sample.hasGrade&&hasFix?
-            snprintf(line+length,sizeof(line)-size_t(length),"%.2f\n",sample.grade):
-            snprintf(line+length,sizeof(line)-size_t(length),"\n");
-        if(tail<0||size_t(length+tail)>=sizeof(line))ok=false;
-        else ok=writeAll(fd,line,size_t(length+tail));
+    if(length<0||size_t(length)>=sizeof(line))return 5;
+    int tail=sample.hasGrade&&hasFix?
+        snprintf(line+length,sizeof(line)-size_t(length),"%.2f\n",sample.grade):
+        snprintf(line+length,sizeof(line)-size_t(length),"\n");
+    if(tail<0||size_t(length+tail)>=sizeof(line))return 5;
+
+    char prefix[20];
+    if(sample.utcEpoch>=1700000000){
+        time_t epoch=static_cast<time_t>(sample.utcEpoch);
+        struct tm utc{};
+        if(gmtime_r(&epoch,&utc)){
+            unsigned year=unsigned(utc.tm_year+1900),month=unsigned(utc.tm_mon+1);
+            if(year>=1000&&year<=9999&&month>=1&&month<=12){
+                memcpy(prefix,"barometer-",10);
+                prefix[10]=char('0'+year/1000);
+                prefix[11]=char('0'+year/100%10);
+                prefix[12]=char('0'+year/10%10);
+                prefix[13]=char('0'+year%10);
+                prefix[14]=char('0'+month/10);
+                prefix[15]=char('0'+month%10);
+                prefix[16]=0;
+            }else strcpy(prefix,"barometer-unsynced");
+        }else strcpy(prefix,"barometer-unsynced");
+    }else strcpy(prefix,"barometer-unsynced");
+
+    static char activePrefix[20]{};
+    static unsigned activeSegment=0;
+    static constexpr off_t segmentLimit=8*1024*1024;
+    static constexpr unsigned maxSegments=9999;
+    if(strcmp(prefix,activePrefix)){
+        snprintf(activePrefix,sizeof(activePrefix),"%s",prefix);
+        activeSegment=1;
+        for(;;){
+            if(activeSegment>maxSegments)return 4;
+            char path[64];
+            snprintf(path,sizeof(path),"/sdcard/p4jk/%s-%04u.csv",activePrefix,activeSegment);
+            struct stat candidateStat{};
+            if(stat(path,&candidateStat)==0){
+                if(candidateStat.st_size<segmentLimit)break;
+                ++activeSegment;
+                continue;
+            }
+            if(errno==ENOENT)break;
+            return 4;
+        }
     }
+
+    char path[64];
+    snprintf(path,sizeof(path),"/sdcard/p4jk/%s-%04u.csv",activePrefix,activeSegment);
+    struct stat st{};
+    bool missing=stat(path,&st)!=0;
+    if(missing&&errno!=ENOENT)return 4;
+    if(!missing&&st.st_size>=segmentLimit){
+        if(activeSegment>=maxSegments)return 4;
+        ++activeSegment;
+        snprintf(path,sizeof(path),"/sdcard/p4jk/%s-%04u.csv",activePrefix,activeSegment);
+        missing=stat(path,&st)!=0;
+        if(missing&&errno!=ENOENT)return 4;
+    }
+    int fd=open(path,O_WRONLY|O_CREAT|O_APPEND,0666);
+    if(fd<0)return 4;
+    bool ok=true;
+    if(missing||st.st_size==0)ok=writeAll(fd,header,sizeof(header)-1);
+    if(ok)ok=writeAll(fd,line,size_t(length+tail));
     bool closed=close(fd)==0;
     return ok&&closed?1:5;
 }

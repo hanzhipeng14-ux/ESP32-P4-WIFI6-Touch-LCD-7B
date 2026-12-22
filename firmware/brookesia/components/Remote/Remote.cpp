@@ -189,13 +189,12 @@ class Remote final: public systems::phone::App {
         button(672,10,160,"启用探头",[](lv_event_t*){diagnostics::enableWire=true;});
         button(846,10,148,"返回",[](lv_event_t*e){static_cast<Remote*>(lv_event_get_user_data(e))->stopDetection();});
         const char* titles[]={"九轴姿态   BNO055","GPS   RX28 / 9600","气压   BMP390 / 388","车内温湿度   SHT4x","车外温度   DS18B20","环境光   VEML7700","电压与电流   INA226"};
+        const int xs[]={24,516,24,24,354,24,684};
+        const int ys[]={80,80,178,336,336,414,336};
+        const int widths[]={476,476,976,314,314,976,314};
+        const int heights[]={90,90,150,76,76,148,76};
         for(int i=0;i<7;i++){
-            const bool lightCard=i==5;
-            const int position=i>5?i-1:i;
-            int x=lightCard?24:24+(position%2)*492;
-            int y=lightCard?374:80+(position/2)*98;
-            int cardWidth=lightCard?976:476;
-            int cardHeight=lightCard?148:90;
+            int x=xs[i],y=ys[i],cardWidth=widths[i],cardHeight=heights[i];
             auto card=lv_obj_create(page);
             lv_obj_remove_style_all(card);
             lv_obj_set_pos(card,x,y);lv_obj_set_size(card,cardWidth,cardHeight);
@@ -204,18 +203,19 @@ class Remote final: public systems::phone::App {
             lv_obj_remove_flag(card,LV_OBJ_FLAG_SCROLLABLE);
             auto name=label(x+18,y+12,titles[i]);
             lv_obj_set_width(name,cardWidth-36);
-            values[i]=label(x+18,y+(lightCard?44:i==2?38:52),"检测中");
+            int valueY=y+(i==2?38:i==5?44:i>=3?42:52);
+            values[i]=label(x+18,valueY,"检测中");
             lv_obj_set_width(values[i],cardWidth-36);
-            if(lightCard)lv_obj_set_height(values[i],104);
+            if(i==5)lv_obj_set_height(values[i],104);
             if(i==2){
                 lv_obj_set_height(values[i],50);
                 lv_label_set_long_mode(values[i],LV_LABEL_LONG_MODE_WRAP);
             }
             lv_obj_set_style_text_color(values[i],lv_color_hex(0x55e2c4),0);
         }
-        hint=label(24,530,"");
-        lv_obj_set_width(hint,976);
-        lv_obj_set_height(hint,60);
+        hint=label(42,268,"");
+        lv_obj_set_width(hint,940);
+        lv_obj_set_height(hint,54);
         lv_label_set_long_mode(hint,LV_LABEL_LONG_MODE_WRAP);
         lv_obj_set_style_text_color(hint,lv_color_hex(0xffc574),0);
         page=original;
