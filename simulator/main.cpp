@@ -258,6 +258,26 @@ static int verifyCruise(){
     quota.calls[2]=1001;
     if(updateBudget()!=0)return 73;
     quota=priorQuota;
+    StopEvidence evidence;
+    Fix still{36.65,117.12,0,-1,5,1};
+    for(int i=0;i<30;i++){
+        still.stamp=1000000LL*(i+1);
+        if(evidence.observe(i*1000,still))return 101;
+    }
+    still.stamp=31000000;
+    if(!evidence.observe(30000,still))return 102;
+    StopEvidence frozen;still.stamp=1;
+    for(int i=0;i<=40;i++)if(frozen.observe(i*1000,still))return 103;
+    StopEvidence interrupted;
+    for(int i=0;i<20;i++){still.stamp=i+1;interrupted.observe(i*1000,still);}
+    if(interrupted.observe(20000,Fix{}))return 104;
+    still.stamp=100;
+    if(interrupted.observe(22000,still))return 105;
+    still.speed=60;still.stamp++;
+    if(evidence.observe(31000,still)||evidence.since!=-1)return 106;
+    StopEvidence drift;still.speed=0;still.stamp=200;drift.observe(0,still);
+    still.lon+=.001;still.stamp++;
+    if(drift.observe(30000,still))return 107;
     Sampling test;
     if(!test.due(0,85,358)||test.due(3000,85,1)||!test.due(5000,85,1))return 21;
     if(!test.due(6000,85,20)||!test.due(7000,68,20))return 22;

@@ -240,6 +240,8 @@ using desktop::decode;
 static int request(const char *url,uint8_t *buf,int cap){return desktop::download(url,buf,cap);}
 #else
 // Used only by the map IO worker, never by position uploads or history requests.
+// 0 normal, 1 uploader requests yield, 2 map worker closed its retained connection.
+static std::atomic<int> reportPause{};
 static esp_http_client_handle_t tileConnection;
 static int64_t tileResponseAt;
 static void closeTileConnection(){
@@ -251,16 +253,36 @@ static bool tileMemoryReady(){
            heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)>=20*1024;
 }
 static void serviceTileConnection(){
-    if(tileConnection&&(now()-tileResponseAt>=3000||!tileMemoryReady()))closeTileConnection();
+    if(reportPause.load()==1){
+        closeTileConnection();reportPause=2;
+    }else if(tileConnection&&(now()-tileResponseAt>=3000||!tileMemoryReady()))closeTileConnection();
 }
+struct ReportTurn {
+    bool ready=false;
+    ReportTurn(){
+        reportPause=1;auto deadline=now()+8000;
+        while(reportPause.load()!=2&&now()<deadline)vTaskDelay(pdMS_TO_TICKS(25));
+        ready=reportPause.load()==2;
+    }
+    ~ReportTurn(){reportPause=0;}
+};
 static int request(const char *url,uint8_t *buf,int cap,const char *body=nullptr,const char *token=nullptr){
+    if(!body)while(reportPause.load()!=0){
+        serviceTileConnection();vTaskDelay(pdMS_TO_TICKS(25));
+    }
     bool tile=!body&&!strncmp(url,"https://t0.tianditu.gov.cn/",strlen("https://t0.tianditu.gov.cn/"));
     if(tile)serviceTileConnection();
     esp_http_client_config_t opt{};
     opt.url=url;opt.timeout_ms=4500;opt.crt_bundle_attach=esp_crt_bundle_attach;
     opt.disable_auto_redirect=true;
     auto h=tile&&tileConnection?tileConnection:esp_http_client_init(&opt);
-    if(!h)return 0;
+    if(!h){
+        if(body)printf("[P4-REPORT] stage=client_init internal=%u largest=%u DMA=%u\n",
+            unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)),
+            unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)),
+            unsigned(heap_caps_get_free_size(MALLOC_CAP_DMA)));
+        return 0;
+    }
     if(tile&&h==tileConnection&&esp_http_client_set_url(h,url)!=ESP_OK){closeTileConnection();return 0;}
     int size=0;
     if(body){
@@ -270,15 +292,24 @@ static int request(const char *url,uint8_t *buf,int cap,const char *body=nullptr
         esp_http_client_set_header(h,"Authorization",auth.c_str());
     }
     int len=body?strlen(body):0;
-    if(esp_http_client_open(h,len)==ESP_OK&&(!len||esp_http_client_write(h,body,len)==len)
-       &&esp_http_client_fetch_headers(h)>=0&&esp_http_client_get_status_code(h)==200){
-        size=esp_http_client_read_response(h,(char*)buf,cap);
-        if(size<0||!esp_http_client_is_complete_data_received(h))size=0;
+    const char *stage="connect";
+    if(esp_http_client_open(h,len)==ESP_OK){
+        stage="send";
+        if(!len||esp_http_client_write(h,body,len)==len){
+            stage="headers";
+            if(esp_http_client_fetch_headers(h)>=0&&esp_http_client_get_status_code(h)==200){
+                stage="response";size=esp_http_client_read_response(h,(char*)buf,cap);
+                if(size<0||!esp_http_client_is_complete_data_received(h))size=0;
+            }
+        }
     }
     int status=esp_http_client_get_status_code(h);
-    if(body&&(!size||status!=200))printf("[P4-REPORT] HTTP=%d bytes=%d\n",status,size);
+    if(body&&(!size||status!=200))printf("[P4-REPORT] stage=%s HTTP=%d bytes=%d internal=%u largest=%u DMA=%u DMA-largest=%u\n",
+        stage,status,size,unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)),
+        unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)),
+        unsigned(heap_caps_get_free_size(MALLOC_CAP_DMA)),unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_DMA)));
     if(!body&&status>0&&status!=200)size=-status;
-    if(tile&&size>0&&status==200&&tileMemoryReady()){
+    if(tile&&size>0&&status==200&&tileMemoryReady()&&reportPause.load()==0){
         tileConnection=h;tileResponseAt=now();
     }else{
         if(tile&&tileConnection==h){tileConnection=nullptr;tileResponseAt=0;}
@@ -774,10 +805,12 @@ static void sendFix(Job &j){
         used+=len;
     }
     strcpy(body+used,"]}");
+    ReportTurn turn;
+    if(!turn.ready){strcpy(j.result,"等待地图连接释放");return;}
     ActivityScope notice(Position);
     if(!request(url,(uint8_t*)reply,sizeof reply-1,body,s.token))return;
     auto root=cJSON_Parse(reply);
-    if(!root)return;
+    if(!root){printf("[P4-REPORT] stage=parse_response invalid JSON\n");return;}
     auto same=[&](const char *key,const char *v){auto str=cJSON_GetStringValue(cJSON_GetObjectItem(root,key));return str&&!strcmp(str,v);};
     auto ack=cJSON_GetObjectItem(root,"acked_ids");
     bool ok=cJSON_IsTrue(cJSON_GetObjectItem(root,"ok"))&&same("device_id",s.device)&&same("dataset_id",trip)&&cJSON_GetArraySize(ack)==int(take);
@@ -786,6 +819,7 @@ static void sendFix(Job &j){
         head=(head+take-1)%capacity;n-=take;
         strcpy(j.result,"上报成功");
     }
+    if(!ok)printf("[P4-REPORT] stage=acknowledgement expected=%u received=%d\n",take,cJSON_GetArraySize(ack));
     notice.ok=ok;
     j.success[0]=ok;
     j.skipNames=n>0||cJSON_GetNumberValue(cJSON_GetObjectItem(root,"follow_ms"))>0;
@@ -810,6 +844,7 @@ static void worker(void*){
         if(!xQueueReceive(jobs,&job,pdMS_TO_TICKS(100))){
             serviceTileConnection();continue;
         }
+        while(reportPause.load()!=0){serviceTileConnection();vTaskDelay(pdMS_TO_TICKS(25));}
         if(job.kind==3)readRange(job);
         else if(job.kind==4)archive(job);
         else if(job.kind==5)saveCacheJob(job);
@@ -842,7 +877,26 @@ static void finishDrive(){
     drive=rest=0;km=0;clockKnown=clockPark=movedThisBoot=false;
     reminder=-1;reminderUntil=0;
 }
-static void advanceDrive(int dt,bool valid,double speed){
+struct StopEvidence {
+    int64_t since=-1,lastStamp{},lastSeen{};
+    double lat{},lon{};
+    bool observe(int64_t t,const Fix &f){
+        bool valid=f.stamp&&std::isfinite(f.lat)&&std::isfinite(f.lon)&&std::isfinite(f.speed)&&f.speed>=0&&
+            std::isfinite(f.accuracy)&&f.accuracy>=0&&f.accuracy<=30;
+        if(!valid){since=-1;return false;}
+        if(f.stamp==lastStamp){if(t-lastSeen>3500)since=-1;return false;}
+        if(lastSeen&&t-lastSeen>3500)since=-1;
+        lastStamp=f.stamp;lastSeen=t;
+        if(f.speed>=1){since=-1;return false;}
+        if(since<0){since=t;lat=f.lat;lon=f.lon;return false;}
+        double dy=(f.lat-lat)*111320.;
+        double dx=(f.lon-lon)*111320.*cos(lat*3.141592653589793/180.);
+        if(dx*dx+dy*dy>400){since=t;lat=f.lat;lon=f.lon;return false;}
+        return t-since>=30000;
+    }
+};
+static StopEvidence stopEvidence;
+static void advanceDrive(int dt,bool valid,double speed,bool parkConfirmed=true){
     dt=std::max(0,dt);
     bool moving=valid&&speed>=3;
     if(moving)movedThisBoot=true;
@@ -856,7 +910,7 @@ static void advanceDrive(int dt,bool valid,double speed){
         if(!clockKnown)dt=0;
         clockKnown=true;clockPark=false;
         km+=dt*speed/3600.;
-    }else if(valid&&speed<1&&clockKnown)clockPark=true;
+    }else if(valid&&speed<1&&clockKnown&&parkConfirmed)clockPark=true;
     if(!clockKnown)return;
     if(clockPark){
         int until=std::max(0,1200-rest);
@@ -920,7 +974,8 @@ static void sample(){
     restoreDrive();
     bool priorPark=clockPark,priorKnown=clockKnown;
     int priorRest=rest;
-    advanceDrive(dt,fix.stamp&&fix.speed>=0,fix.speed);
+    bool confirmedStop=stopEvidence.observe(t,fix);
+    advanceDrive(dt,fix.stamp&&fix.speed>=0,fix.speed,confirmedStop);
     if(clockPark!=priorPark||clockKnown!=priorKnown||(rest>=1200&&priorRest<1200)||t-driveSavedAt>=15000)
         persistDrive();
     if(dirty&&t-dirtySince>=30000){flushTrack();if(dirty)dirtySince=t;}
@@ -1583,7 +1638,7 @@ static void render(bool net){
             if(tileWriteCount>=64||cacheReserveLow())cacheBatch=true;
             if(cacheBatch)drainTileWrite();
         }else if(tileWriteCount>=7||
-                  (fix.stamp&&fix.speed>=0&&fix.speed<1&&t-lastMapGesture>=1000))drainTileWrite();
+                  (clockPark&&t-lastMapGesture>=1000))drainTileWrite();
     }
     if(positioned&&(caching||allowed)&&!busy&&t>=settleUntil&&t>=retry){
         j.online=allowed;j.day=quota.day;j.skipNames=false;j.baseOnly=true;
@@ -1757,7 +1812,7 @@ static void tick(lv_timer_t*){
     }
 #endif
     static bool lastNet=false,parked=false,located=false;
-    bool stop=fix.speed>=0&&fix.speed<1;
+    bool stop=clockKnown&&clockPark;
     if(net!=lastNet||stop!=parked||located!=bool(fix.stamp))reportAt=0;
     lastNet=net;parked=stop;located=bool(fix.stamp);
     if(reporting&&fix.stamp&&synced&&t>=reportAt){
@@ -1768,7 +1823,7 @@ static void tick(lv_timer_t*){
         if(!uploads)strcpy(report,"上报启动失败");
         else xQueueOverwrite(uploads,&update);
 #endif
-        reportAt=t+1000*(fix.speed>=0&&fix.speed<1?options.stopped:options.interval);
+        reportAt=t+1000*(stop?options.stopped:options.interval);
     }
     if(rangeStart!=firstDay()||rangeEnd!=lastDay())resetRange();
     if(!busy&&history&&count>backed&&(count-backed>=256||sampling.stopped)&&t>=backupAt){
