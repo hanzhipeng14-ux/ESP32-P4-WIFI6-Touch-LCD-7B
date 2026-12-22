@@ -258,6 +258,24 @@ static int verifyCruise(){
     quota.calls[2]=1001;
     if(updateBudget()!=0)return 73;
     quota=priorQuota;
+    ParkingPause pause;
+    Fix parkedFix{36.65,117.12,0,-1,5,1};
+    pause.observe(true,parkedFix,123000);
+    unsigned ticket=pause.epoch;
+    pause.acknowledge(ticket,false,false);
+    if(pause.acknowledged)return 121;
+    pause.acknowledge(ticket,true,true);
+    if(pause.acknowledged)return 122;
+    pause.acknowledge(ticket,true,false);
+    if(!pause.acknowledged||pause.timeMs!=123000)return 123;
+    pause.observe(true,parkedFix,456000);
+    if(pause.timeMs!=123000)return 124;
+    pause.observe(false,parkedFix,456000);
+    pause.acknowledge(ticket,true,false);
+    if(pause.acknowledged||pause.parked)return 125;
+    pause.observe(true,parkedFix,789000);
+    pause.acknowledge(ticket,true,false);
+    if(pause.acknowledged)return 126;
     StopEvidence evidence;
     Fix still{36.65,117.12,0,-1,5,1};
     for(int i=0;i<30;i++){

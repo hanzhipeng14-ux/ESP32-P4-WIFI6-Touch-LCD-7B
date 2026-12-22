@@ -221,6 +221,8 @@ struct Job {
     bool labelsOnly{},baseOnly{},diskOnly{},complete{},refresh{},cacheSave{};
     uint32_t checked{},priorChecksum{};
     int64_t writeMicros{};
+    unsigned parkingEpoch{};
+    long long fixTimeMs{};
     uint32_t day;
     bool attempt[2],success[2],skipNames;
     Fix fix;
@@ -355,6 +357,7 @@ static uint32_t checksum(const uint16_t *p){
 enum Activity { Position, Backup, Cache, ActivityCount };
 enum Phase { Idle, Running, Complete, Failed };
 static std::atomic<int> activity[ActivityCount]{};
+static const char *backupReason="轨迹积累";
 struct ActivityScope {
     int index;
     bool ok=false;
@@ -763,16 +766,18 @@ static void sendFix(Job &j){
     static unsigned head=0,n=0,id=0;
     static long long start=0;
     static Config owner{};
+    static unsigned queuedParking=0;
     auto &s=j.settings;auto f=j.fix;
     strcpy(j.result,"上报未确认");
     if(!pendingFix){strcpy(j.result,"上报内存不足");return;}
-    if(!reporting||!configured(s)||esp_timer_get_time()-f.stamp>3500000)return;
+    if(!reporting||!configured(s)||(!j.parkingEpoch&&esp_timer_get_time()-f.stamp>3500000))return;
     if(strcmp(owner.url,s.url)||strcmp(owner.device,s.device)||strcmp(owner.token,s.token)){
-        owner=s;head=n=id=0;start=0;
+        owner=s;head=n=id=0;start=0;queuedParking=0;
     }
-    long long ms=(long long)time(nullptr)*1000;
+    long long ms=j.fixTimeMs?j.fixTimeMs:(long long)time(nullptr)*1000;
     if(!start)start=ms;
-    if(f.accuracy>=0&&f.accuracy<=50){
+    if(f.accuracy>=0&&f.accuracy<=50&&(!j.parkingEpoch||queuedParking!=j.parkingEpoch)){
+        if(j.parkingEpoch)queuedParking=j.parkingEpoch;
         if(n==capacity){head=(head+1)%capacity;n--;}
         pendingFix[(head+n++)%capacity]={f,ms,++id};
     }
@@ -822,7 +827,7 @@ static void sendFix(Job &j){
     if(!ok)printf("[P4-REPORT] stage=acknowledgement expected=%u received=%d\n",take,cJSON_GetArraySize(ack));
     notice.ok=ok;
     j.success[0]=ok;
-    j.skipNames=n>0||cJSON_GetNumberValue(cJSON_GetObjectItem(root,"follow_ms"))>0;
+    j.skipNames=n>0||(!j.parkingEpoch&&cJSON_GetNumberValue(cJSON_GetObjectItem(root,"follow_ms"))>0);
     cJSON_Delete(root);
 }
 static QueueHandle_t uploads,receipts;
@@ -859,6 +864,21 @@ static bool fromPhone;
 static char village[100]="--",report[100]="--";
 static int drive,rest;
 static bool clockKnown,clockPark,movedThisBoot,parkedForMenu;
+struct ParkingPause {
+    bool parked{},recorded{},acknowledged{};
+    unsigned epoch{};
+    Fix finalFix{};
+    long long timeMs{};
+    void observe(bool stopped,const Fix &f,long long ms){
+        if(stopped==parked)return;
+        parked=stopped;recorded=acknowledged=false;++epoch;
+        if(stopped){finalFix=f;timeMs=ms;}
+    }
+    void acknowledge(unsigned ticket,bool success,bool pending){
+        if(parked&&ticket==epoch&&success&&!pending)acknowledged=true;
+    }
+};
+static ParkingPause parkingPause;
 static char readings[7][100];
 static double km;
 static const int reminderPoints[]={3600,7200,10800,11400,12000,12600,13200,13500,13800,14100,14400};
@@ -977,12 +997,15 @@ static void sample(){
     bool confirmedStop=stopEvidence.observe(t,fix);
     if(confirmedStop)parkedForMenu=true;
     else if(fix.stamp&&fix.speed>=3)parkedForMenu=false;
+    parkingPause.observe(parkedForMenu,fix,(long long)time(nullptr)*1000);
     advanceDrive(dt,fix.stamp&&fix.speed>=0,fix.speed,confirmedStop);
     if(clockPark!=priorPark||clockKnown!=priorKnown||(rest>=1200&&priorRest<1200)||t-driveSavedAt>=15000)
         persistDrive();
     if(dirty&&t-dirtySince>=30000){flushTrack();if(dirty)dirtySince=t;}
     if(!fix.stamp){sampling.havePrevious=false;sampling.slowSince=-1;strcpy(village,"--");strcpy(report,"--");villageAt=0;return;}
-    if(history&&cfg.on[2]&&sampling.due(lastSample,fix.speed,fix.course)){
+    bool finalPoint=parkingPause.parked&&!parkingPause.recorded;
+    if(history&&cfg.on[2]&&(finalPoint||(!parkingPause.parked&&fix.speed>=3&&sampling.due(lastSample,fix.speed,fix.course)))){
+        if(finalPoint){parkingPause.recorded=true;sampling.stopped=true;}
         if(count%16==0)flushTrack();
         auto &p=history[count/16%blocks].p[count%16];
         p={(int32_t)lround(fix.lat*1e7),(int32_t)lround(fix.lon*1e7),(uint32_t)time(nullptr)};
@@ -1438,6 +1461,7 @@ static bool cacheBatch;
 static int64_t lastMapGesture,lastUpdateCheck;
 struct CacheWriteProgress {
     bool active{};
+    const char *reason="空闲保存";
     unsigned total{},done{},failed{},saved{};
     int64_t micros{},started{},finished{};
 };
@@ -1454,7 +1478,7 @@ static bool cacheReserveLow(){
 #endif
 }
 static unsigned tileWriteCount;
-static bool drainTileWrite(){
+static bool drainTileWrite(const char *reason="空闲保存"){
     if(busy||!tileWriteCount)return false;
     auto &entry=tileWrites[0];
     if(!caching){
@@ -1463,7 +1487,7 @@ static bool drainTileWrite(){
         Job write{};write.kind=5;write.tile=entry.tile;write.complete=entry.complete;
         if(!submit(write))return false;
         if(!cacheProgress.active){
-            cacheProgress={};cacheProgress.active=true;
+            cacheProgress={};cacheProgress.active=true;cacheProgress.reason=reason;
             cacheProgress.total=tileWriteCount;cacheProgress.started=now();
         }
     }
@@ -1478,7 +1502,7 @@ static void deferTileWrite(const Job &j){
             memcpy(entry.tile.pixels,j.tile.pixels,131072);entry.complete=j.complete;return;
         }
     }
-    if(tileWriteCount==64&&!drainTileWrite()){writeErrors++;activity[Cache]=Failed;return;}
+    if(tileWriteCount==64&&!drainTileWrite("暂存已满")){writeErrors++;activity[Cache]=Failed;return;}
     if(cacheDriving()&&cacheReserveLow())cacheBatch=true;
     auto copy=(uint16_t*)ram(131072);
     if(!copy){writeErrors++;activity[Cache]=Failed;return;}
@@ -1638,9 +1662,9 @@ static void render(bool net){
         if(!caching){while(tileWriteCount)drainTileWrite();cacheBatch=false;cacheProgress.active=false;}
         else if(drivingCache){
             if(tileWriteCount>=64||cacheReserveLow())cacheBatch=true;
-            if(cacheBatch)drainTileWrite();
+            if(cacheBatch)drainTileWrite(tileWriteCount>=64?"暂存已满":"内存保护");
         }else if(tileWriteCount>=64||cacheReserveLow()||
-                  (t-lastMapGesture<1000&&tileWriteCount>=7))drainTileWrite();
+                  (t-lastMapGesture<1000&&tileWriteCount>=7))drainTileWrite(tileWriteCount>=64?"暂存已满":cacheReserveLow()?"内存保护":"拖图保护");
     }
     if(positioned&&(caching||allowed)&&!busy&&t>=settleUntil&&t>=retry){
         j.online=allowed;j.day=quota.day;j.skipNames=false;j.baseOnly=true;
@@ -1766,12 +1790,12 @@ static void updateNotices(int64_t t){
         double seconds=std::max<int64_t>(1,cacheProgress.micros)/1000000.;
         double rate=cacheProgress.saved*.125/seconds;
         if(cacheProgress.active)
-            snprintf(text,sizeof text,"TF %.2f MiB/s  %.2f / %.2f MiB",
-                rate,cacheProgress.saved*.125,cacheProgress.total*.125);
+            snprintf(text,sizeof text,"TF %s %.2f MiB/s  %.2f / %.2f MiB",
+                cacheProgress.reason,rate,cacheProgress.saved*.125,cacheProgress.total*.125);
         else if(cacheProgress.failed)
-            snprintf(text,sizeof text,"TF 写入失败 %u 张，已存 %.2f MiB",cacheProgress.failed,cacheProgress.saved*.125);
-        else snprintf(text,sizeof text,"TF 已存 %.2f MiB  %.1f 秒  %.2f MiB/s",
-                cacheProgress.saved*.125,(cacheProgress.finished-cacheProgress.started)/1000.,rate);
+            snprintf(text,sizeof text,"TF %s 失败 %u 张，已存 %.2f MiB",cacheProgress.reason,cacheProgress.failed,cacheProgress.saved*.125);
+        else snprintf(text,sizeof text,"TF %s 已存 %.2f MiB %.1f 秒 %.2f MiB/s",
+                cacheProgress.reason,cacheProgress.saved*.125,(cacheProgress.finished-cacheProgress.started)/1000.,rate);
         lv_label_set_text(toastText,text);lv_obj_center(toastText);
         lv_obj_set_style_text_color(toastText,lv_color_hex(cacheProgress.failed?0xffac57:0x45ebca),0);
         visible(toast,true);showing=Cache;hideToastAt=t+100;return;
@@ -1785,7 +1809,10 @@ static void updateNotices(int64_t t){
         }
         if(showing>=0&&showing!=i&&phase!=Failed)continue;
         if(phase!=Running&&!activity[i].compare_exchange_strong(phase,Idle))continue;
-        lv_label_set_text(toastText,messages[i][phase-1]);
+        if(i==Backup){
+            char text[120];snprintf(text,sizeof text,"%s · %s",messages[i][phase-1],backupReason);
+            lv_label_set_text(toastText,text);
+        }else lv_label_set_text(toastText,messages[i][phase-1]);
         lv_obj_set_style_text_color(toastText,lv_color_hex(phase==Failed?0xffac57:phase==Running?0x5acaff:0x45ebca),0);
         visible(toast,true);showing=i;
         hideToastAt=t+(phase==Failed?3000:1500);
@@ -1797,7 +1824,7 @@ static void tick(lv_timer_t*){
     static int64_t phoneRetry;
     if(accept&&now()>=phoneRetry){phoneRetry=now()+5000;cruise_ble(true);}
     resetQuota();result();sample();
-    if(!root&&!busy)drainTileWrite();
+    if(!root&&!busy)drainTileWrite("退出地图");
     auto t=now();
 #ifdef _WIN32
     time_t utc=time(nullptr);
@@ -1815,21 +1842,27 @@ static void tick(lv_timer_t*){
     bool net=wifi&&synced;
     static Job update; // UI timer owns this scratch job. Queues copy it by value.
 #ifndef _WIN32
-    if(receipts&&xQueueReceive(receipts,&update,0)&&reporting&&fix.stamp&&!strcmp(cfg.url,update.settings.url))
+    if(receipts&&xQueueReceive(receipts,&update,0)&&reporting&&!strcmp(cfg.url,update.settings.url)&&!strcmp(cfg.token,update.settings.token)&&!strcmp(cfg.device,update.settings.device))
     {
+        parkingPause.acknowledge(update.parkingEpoch,update.success[0],update.skipNames);
         strcpy(report,update.result);
         if(update.online&&(!update.success[0]||update.skipNames))reportAt=std::min<int64_t>(reportAt,t+(update.success[0]?1500:3000));
     }
 #endif
     static bool lastNet=false,parked=false,located=false;
-    bool stop=clockKnown&&clockPark;
+    bool stop=parkingPause.parked;
     if(net!=lastNet||stop!=parked||located!=bool(fix.stamp))reportAt=0;
     lastNet=net;parked=stop;located=bool(fix.stamp);
-    if(reporting&&fix.stamp&&synced&&t>=reportAt){
+    static Config reportOwner{};
+    if(strcmp(reportOwner.url,cfg.url)||strcmp(reportOwner.token,cfg.token)||strcmp(reportOwner.device,cfg.device)){
+        reportOwner=cfg;parkingPause.acknowledged=false;++parkingPause.epoch;reportAt=0;
+    }
+    if(reporting&&(fix.stamp||stop)&&!parkingPause.acknowledged&&synced&&t>=reportAt){
 #ifdef _WIN32
         strcpy(report,"模拟不上传");
 #else
-        update.success[0]=false;update.skipNames=false;update.kind=0;update.page=nullptr;update.settings=cfg;update.fix=fix;update.online=net;
+        update.success[0]=false;update.skipNames=false;update.kind=0;update.page=nullptr;update.settings=cfg;update.fix=stop?parkingPause.finalFix:fix;update.online=net;
+        update.parkingEpoch=stop?parkingPause.epoch:0;update.fixTimeMs=stop?parkingPause.timeMs:0;
         if(!uploads)strcpy(report,"上报启动失败");
         else xQueueOverwrite(uploads,&update);
 #endif
@@ -1842,6 +1875,7 @@ static void tick(lv_timer_t*){
             unsigned begin=std::max(backed,count>capacity?count-capacity:0u);
             a.last=std::min(count,begin+512);a.page->size=a.last-begin;
             for(unsigned k=begin;k<a.last;k++)a.page->points[k-begin]=history[k/16%blocks].p[k%16];
+            backupReason=sampling.stopped?"停车收尾":"新增256点";
             if(!submit(a))free(a.page);
         }
     }
