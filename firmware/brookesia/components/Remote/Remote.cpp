@@ -1,6 +1,7 @@
 #include "input.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/task.h"
 #include "lvgl.h"
 #include "systems/phone/esp_brookesia_phone_app.hpp"
 #include "esp_lib_utils.h"

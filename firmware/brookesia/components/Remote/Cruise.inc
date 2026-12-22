@@ -961,6 +961,8 @@ static void uploadWorker(void*){
         }
         confirmed=j.success[0];
         xQueueOverwrite(receipts,&j);
+        printf("[P4-MEM][stack] cruise_report_free=%u bytes\n",
+            unsigned(uxTaskGetStackHighWaterMark(nullptr)));
     }
 }
 static void worker(void*){
@@ -976,6 +978,8 @@ static void worker(void*){
         else if(job.kind==2)lookup(job);
         else fetch(job);
         xQueueSend(done,&job,portMAX_DELAY);
+        printf("[P4-MEM][stack] cruise_io_free=%u bytes map_http_used=%u\n",
+            unsigned(uxTaskGetStackHighWaterMark(nullptr)),10000u-updateBudget());
     }
 }
 #endif
@@ -1715,6 +1719,21 @@ static void deferTileWrite(const Job &j){
     if(cacheDriving()&&(tileWriteCount>=64||cacheReserveLow()))cacheBatch=true;
     cachePressure.observe(tileWriteCount,cacheReserveLow());
 }
+static void reportTileMemory(){
+    unsigned usedSlots=0;
+    for(const auto &slot:slots)if(slot.tile.pixels)++usedSlots;
+#ifdef _WIN32
+    printf("[P4-MEM][Cruise] tiles=%u/32 tile_bytes=%zu pending=%u pending_bytes=%zu cache=%u hold=%u blocked=%u\n",
+        usedSlots,size_t(usedSlots)*131072,tileWriteCount,size_t(tileWriteCount)*131072,
+        unsigned(caching),unsigned(cachePressure.holding),unsigned(cachePressure.blocked));
+#else
+    printf("[P4-MEM][Cruise] tiles=%u/32 tile_bytes=%zu pending=%u pending_bytes=%zu cache=%u hold=%u blocked=%u guard=%u psram_free=%zu largest=%zu\n",
+        usedSlots,size_t(usedSlots)*131072,tileWriteCount,size_t(tileWriteCount)*131072,
+        unsigned(caching),unsigned(cachePressure.holding),unsigned(cachePressure.blocked),
+        unsigned(cacheReserveLow()),heap_caps_get_free_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT),
+        heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+#endif
+}
 static void result(){
     Job j{};
 #ifdef _WIN32
@@ -1803,6 +1822,7 @@ static void result(){
     img.header.w=256;img.header.h=256;img.header.stride=512;
     img.data_size=131072;img.data=(uint8_t*)s.tile.pixels;
     if(j.cacheSave)deferTileWrite(j);
+    reportTileMemory();
     if(j.online&&j.attempt[1]&&!j.success[1])mapState=std::string("注记 ")+j.result;
     else mapState.clear();
 }

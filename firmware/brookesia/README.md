@@ -287,6 +287,14 @@ heap tracing; they are aggregate diagnostics, not a per-allocation heap trace.
 Set `EXAMPLE_SHOW_MEM_INFO_LOG` in `main/main.cpp` to `false` to disable the
 serial snapshots while keeping the existing Recents memory label.
 
+Cruise reports `[P4-MEM][Cruise]` when a downloaded map tile is accepted. It
+shows occupied tile slots, estimated tile bytes, queued tile-write bytes and
+cache-pressure state; each tile is estimated at 128 KiB. `[P4-MEM][stack]` and
+`mem_info_stack_free` report the minimum free stack bytes for existing tasks;
+`cruise_io` also reports its existing map-request quota count. These diagnostics
+add no task, queue, heap buffer or retained counter, and do not change the
+map-cache or TF-write policy.
+
 When reporting an issue, include the board and silicon revision, ESP-IDF version,
 complete reproduction steps and the first actual error in the logs.
 

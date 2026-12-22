@@ -364,6 +364,10 @@ extern "C" void app_main(void)
                 external_total = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
                 if (EXAMPLE_SHOW_MEM_INFO_LOG) {
                     log_memory_snapshot("periodic");
+                    ESP_UTILS_LOGI(
+                        "[MEM][periodic] mem_info_stack_free=%u bytes",
+                        static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr))
+                    );
                 }
                 {
                     LvLockGuard gui_guard;

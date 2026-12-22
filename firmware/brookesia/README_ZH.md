@@ -254,6 +254,11 @@ DMA 属于 internal 的子集，不能把两者的 total 相加。比较不同�
 将 `main/main.cpp` 中的 `EXAMPLE_SHOW_MEM_INFO_LOG` 设为 `false` 可关闭串口快照，最近应用
 界面原有的内存显示仍会保留。
 
+Cruise 接收并采用地图瓦片时会输出 `[P4-MEM][Cruise]`，包含已占用瓦片槽、估算瓦片字节数、
+待写队列字节数和缓存压力状态；每个瓦片按 128 KiB 估算。`[P4-MEM][stack]` 与
+`mem_info_stack_free` 显示现有任务历史最低剩余栈字节数；`cruise_io` 还输出已有的地图请求
+配额计数。本诊断不增加任务、队列、堆缓冲或常驻计数器，也不改变地图缓存或 TF 写入策略。
+
 反馈问题时，请提供开发板和芯片版本、ESP-IDF 版本、完整复现步骤和日志中第一个实际错误。
 
 本地 Brookesia core 使用 [Apache-2.0 许可证](components/brookesia_core/license.txt)，
