@@ -287,6 +287,21 @@ static int verifyCruise(){
     pause.observe(true,parkedFix,789000);
     pause.acknowledge(ticket,true,false);
     if(pause.acknowledged)return 126;
+    MoveEvidence motion;
+    Fix movingFix{36.65,117.12,10,-1,5,1};
+    if(motion.observe(0,movingFix))return 132;
+    movingFix.lon+=.0003;movingFix.stamp++;
+    if(motion.observe(1000,movingFix))return 133;
+    movingFix.speed=0;movingFix.stamp++;
+    if(motion.observe(2000,movingFix))return 134;
+    movingFix.speed=10;
+    for(int i=0;i<5;i++){
+        movingFix.stamp++;movingFix.lon+=.00005;
+        if(motion.observe(3000+i*1000,movingFix))return 135;
+    }
+    movingFix.stamp++;movingFix.lon+=.00005;
+    if(!motion.observe(8000,movingFix))return 136;
+    if(motion.observe(12000,movingFix))return 137;
     StopEvidence evidence;
     Fix still{36.65,117.12,0,-1,5,1};
     for(int i=0;i<30;i++){
@@ -445,6 +460,8 @@ static int verifyCruise(){
     if(drive!=990)return 43;
     advanceDrive(1200,true,0);
     if(rest!=1200||drive!=2190)return 44;
+    advanceDrive(1,true,8,false,false);
+    if(rest!=1201||!clockPark)return 138;
     advanceDrive(5,true,60);
     if(drive||rest||km||!clockKnown||clockPark)return 45;
     advanceDrive(600,true,60);advanceDrive(1200,true,0);

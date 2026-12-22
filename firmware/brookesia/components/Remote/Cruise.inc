@@ -915,10 +915,32 @@ struct StopEvidence {
         return t-since>=30000;
     }
 };
+struct MoveEvidence {
+    int64_t since=-1,lastStamp{},lastSeen{};
+    double lat{},lon{};
+    bool confirmed{};
+    bool observe(int64_t t,const Fix &f){
+        bool valid=f.stamp&&std::isfinite(f.lat)&&std::isfinite(f.lon)&&
+            std::isfinite(f.speed)&&f.speed>=3&&std::isfinite(f.accuracy)&&f.accuracy>=0&&f.accuracy<=30;
+        if(!valid){since=-1;confirmed=false;return false;}
+        if(f.stamp==lastStamp){
+            if(t-lastSeen>3500){since=-1;confirmed=false;}
+            return confirmed;
+        }
+        if(lastSeen&&t-lastSeen>3500){since=-1;confirmed=false;}
+        lastStamp=f.stamp;lastSeen=t;
+        if(since<0){since=t;lat=f.lat;lon=f.lon;return false;}
+        double dy=(f.lat-lat)*111320.;
+        double dx=(f.lon-lon)*111320.*cos(lat*3.141592653589793/180.);
+        if(t-since>=5000&&dx*dx+dy*dy>=225)confirmed=true;
+        return confirmed;
+    }
+};
+static MoveEvidence moveEvidence;
 static StopEvidence stopEvidence;
-static void advanceDrive(int dt,bool valid,double speed,bool parkConfirmed=true){
+static void advanceDrive(int dt,bool valid,double speed,bool parkConfirmed=true,bool moveConfirmed=true){
     dt=std::max(0,dt);
-    bool moving=valid&&speed>=3;
+    bool moving=valid&&speed>=3&&moveConfirmed;
     if(moving)movedThisBoot=true;
     if(!movedThisBoot){
         // Retain an existing driving cycle across reboot without starting a new rest timer.
@@ -995,10 +1017,11 @@ static void sample(){
     bool priorPark=clockPark,priorKnown=clockKnown;
     int priorRest=rest;
     bool confirmedStop=stopEvidence.observe(t,fix);
+    bool confirmedMove=moveEvidence.observe(t,fix);
     if(confirmedStop)parkedForMenu=true;
-    else if(fix.stamp&&fix.speed>=3)parkedForMenu=false;
+    else if(confirmedMove)parkedForMenu=false;
     parkingPause.observe(parkedForMenu,fix,(long long)time(nullptr)*1000);
-    advanceDrive(dt,fix.stamp&&fix.speed>=0,fix.speed,confirmedStop);
+    advanceDrive(dt,fix.stamp&&fix.speed>=0,fix.speed,confirmedStop,confirmedMove);
     if(clockPark!=priorPark||clockKnown!=priorKnown||(rest>=1200&&priorRest<1200)||t-driveSavedAt>=15000)
         persistDrive();
     if(dirty&&t-dirtySince>=30000){flushTrack();if(dirty)dirtySince=t;}
@@ -1178,8 +1201,11 @@ static void showDrive(){
     visible(driveBox,!complete);
     if(complete){lv_obj_set_y(driveCaption,22);lv_obj_set_y(driveMessage,60);}
     lv_label_set_text(driveMessage,complete?"下次移动开始新一轮":parked?"连续休息满 20 分钟":drive>=14400?"已满 4 小时，请安全停车":drive>=13200?"即将满 4 小时，请安排休息":drive>=10800?"请提前寻找安全停车点":"请提前安排途中休息");
-    visible(progress,parked&&!complete);
-    lv_bar_set_value(progress,std::clamp(rest*100/1200,0,100),LV_ANIM_OFF);
+    visible(progress,!complete);
+    lv_obj_set_pos(progress,expanded?54:10,expanded?86:32);
+    lv_obj_set_size(progress,expanded?260:314,expanded?10:8);
+    lv_obj_set_style_bg_color(progress,lv_color_hex(color),LV_PART_INDICATOR);
+    lv_bar_set_value(progress,std::clamp(parked?rest*100/1200:drive*100/14400,0,100),LV_ANIM_OFF);
 }
 static bool quotaOpen;
 static int detail;
@@ -2063,7 +2089,9 @@ static void openMap(){
     driveDistance=label(driveCard,208,10,"0.0 km",0xabc1d4);
     driveMessage=label(driveCard,54,72,"");
     progress=lv_bar_create(driveCard);lv_obj_remove_style_all(progress);
-    lv_obj_set_pos(progress,54,88);lv_obj_set_size(progress,260,5);
+    lv_obj_set_pos(progress,54,88);lv_obj_set_size(progress,260,10);
+    lv_obj_set_style_radius(progress,5,LV_PART_MAIN);
+    lv_obj_set_style_radius(progress,5,LV_PART_INDICATOR);
     lv_obj_set_style_bg_opa(progress,255,LV_PART_MAIN);
     lv_obj_set_style_bg_color(progress,lv_color_hex(0x294965),LV_PART_MAIN);
     lv_obj_set_style_bg_opa(progress,255,LV_PART_INDICATOR);
