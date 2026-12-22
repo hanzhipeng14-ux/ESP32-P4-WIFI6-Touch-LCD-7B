@@ -599,7 +599,7 @@ static void scan(){
         if(!snap.row[0][0])snprintf(snap.row[0],sizeof snap.row[0],"%s",imuStatus);
         for(size_t i=0;i<7;i++){
             auto &r=snap.row[i];
-            if(!*r||(i!=5&&i!=0&&!strchr("0123456789-NS",r[0])&&strncmp(r,"约 ",4)&&strncmp(r,"系统",6)))strcpy(r,"--");
+            if(!*r||(i!=5&&i!=0&&i!=1&&!strchr("0123456789-NS",r[0])&&strncmp(r,"约 ",4)&&strncmp(r,"系统",6)))strcpy(r,"--");
         }
         bool gnssFresh=gps.gnssAltitudeGood&&snap.stamp-gps.gnssAltitudeAt<3500000&&
             snap.stamp-gps.gnssGoodSince>=10000000;
