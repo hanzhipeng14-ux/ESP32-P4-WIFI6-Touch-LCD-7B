@@ -858,7 +858,7 @@ static Fix fix;
 static bool fromPhone;
 static char village[100]="--",report[100]="--";
 static int drive,rest;
-static bool clockKnown,clockPark,movedThisBoot;
+static bool clockKnown,clockPark,movedThisBoot,parkedForMenu;
 static char readings[7][100];
 static double km;
 static const int reminderPoints[]={3600,7200,10800,11400,12000,12600,13200,13500,13800,14100,14400};
@@ -975,6 +975,8 @@ static void sample(){
     bool priorPark=clockPark,priorKnown=clockKnown;
     int priorRest=rest;
     bool confirmedStop=stopEvidence.observe(t,fix);
+    if(confirmedStop)parkedForMenu=true;
+    else if(fix.stamp&&fix.speed>=3)parkedForMenu=false;
     advanceDrive(dt,fix.stamp&&fix.speed>=0,fix.speed,confirmedStop);
     if(clockPark!=priorPark||clockKnown!=priorKnown||(rest>=1200&&priorRest<1200)||t-driveSavedAt>=15000)
         persistDrive();
@@ -1742,11 +1744,16 @@ static void render(bool net){
 static lv_obj_t *toolsLayer,*menuHandle,*toast,*toastText;
 static int64_t hideToolsAt,hideToastAt,nextNotice[ActivityCount];
 static int showing=-1;
+static bool lastMenuParked;
 static void showTools(bool on){
     visible(toolsLayer,on);
-    hideToolsAt=on?now()+6500:0;
+    hideToolsAt=on&&!parkedForMenu?now()+6500:0;
+    if(zoom)lv_obj_set_x(lv_obj_get_parent(zoom),on?834:934);
 }
 static void updateNotices(int64_t t){
+    if(parkedForMenu!=lastMenuParked){
+        lastMenuParked=parkedForMenu;showTools(parkedForMenu);
+    }
     if(hideToolsAt&&t>=hideToolsAt)showTools(false);
     static const char *messages[][3]={
         {"正在上报位置","位置已上报","位置上报失败"},
@@ -2030,15 +2037,19 @@ static void openMap(){
     toastText=label(toast,0,0,"");lv_obj_center(toastText);
     visible(toast,false);showing=-1;
     for(int i=0;i<ActivityCount;i++){nextNotice[i]=0;int phase=activity[i];if(phase!=Running)activity[i].compare_exchange_strong(phase,Idle);}
+    zoom=label(box(root,934,60,76,44),0,0,"");
+    lv_label_set_text_fmt(zoom,"Z%d",level);lv_obj_center(zoom);
+    lv_obj_remove_flag(lv_obj_get_parent(zoom),LV_OBJ_FLAG_CLICKABLE);
     toolsLayer=box(root,0,0,1024,600,0,0);
     lv_obj_set_style_bg_opa(toolsLayer,0,0);
     lv_obj_remove_flag(toolsLayer,LV_OBJ_FLAG_CLICKABLE);
-    showTools(false);
+    lastMenuParked=parkedForMenu;
+    showTools(parkedForMenu);
     button(toolsLayer,924,60,86,"设置",[](lv_event_t*){settings();});
     for(int i:{1,-1})button(toolsLayer,938,i==1?190:248,70,i==1?"+":"-",[](lv_event_t *e){
         showTools(true);change(level+(intptr_t)lv_event_get_user_data(e));manual=now()+30000;settleUntil=now()+180;render(networkReady);
     },i);
-    zoom=label(box(toolsLayer,938,306,70,44),12,8,"");
+
     button(toolsLayer,924,362,86,"定位",[](lv_event_t*){follow=true;manual=0;});
     style=button(toolsLayer,796,528,106,"矢量",[](lv_event_t*){
         cfg.style=(cfg.style+1)%3;change(level);save();settleUntil=now()+180;render(networkReady);

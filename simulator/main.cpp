@@ -477,6 +477,20 @@ static int verifyCruise(){
     if(lv_obj_has_flag(toolsLayer,LV_OBJ_FLAG_HIDDEN)||lv_obj_has_flag(menuHandle,LV_OBJ_FLAG_HIDDEN))return 62;
     lv_obj_send_event(menuHandle,LV_EVENT_CLICKED,nullptr);paint();
     if(!lv_obj_has_flag(toolsLayer,LV_OBJ_FLAG_HIDDEN)||lv_obj_has_flag(menuHandle,LV_OBJ_FLAG_HIDDEN))return 63;
+    parkedForMenu=true;updateNotices(now());paint();
+    if(lv_obj_has_flag(toolsLayer,LV_OBJ_FLAG_HIDDEN)||hideToolsAt||
+       lv_obj_get_x(lv_obj_get_parent(zoom))!=834)return 113;
+    updateNotices(now()+10000);paint();
+    if(lv_obj_has_flag(toolsLayer,LV_OBJ_FLAG_HIDDEN))return 114;
+    showTools(false);updateNotices(now());paint();
+    if(!lv_obj_has_flag(toolsLayer,LV_OBJ_FLAG_HIDDEN))return 115;
+    parkedForMenu=false;updateNotices(now());paint();
+    if(!lv_obj_has_flag(toolsLayer,LV_OBJ_FLAG_HIDDEN)||
+       lv_obj_get_x(lv_obj_get_parent(zoom))!=934||
+       lv_obj_get_parent(lv_obj_get_parent(zoom))!=root||
+       lv_obj_has_flag(lv_obj_get_parent(zoom),LV_OBJ_FLAG_HIDDEN))return 116;
+    showTools(true);updateNotices(hideToolsAt+1);paint();
+    if(!lv_obj_has_flag(toolsLayer,LV_OBJ_FLAG_HIDDEN))return 117;
     // Parked cache writes must not get ahead of visible base tiles or labels.
     cfg.on[1]=false;cfg.on[7]=true;follow=false;level=3;centerX=centerY=.5;
     caching=true;clockPark=true;clockKnown=movedThisBoot=true;lastMapGesture=0;
@@ -567,6 +581,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR args,int){
             using namespace cruise;
             static const int elapsed[]={5100,3600,10800,13200,14400,5100,5100};
             movedThisBoot=true;drive=elapsed[state];clockKnown=true;clockPark=state>=5;
+            parkedForMenu=clockPark;updateNotices(now());
             rest=state==6?1200:state==5?1:0;km=68.2;
             reminder=-1;reminderUntil=0;
             cfg.on[4]=true;strcpy(village,"锦山村 / 西环路");render(false);
