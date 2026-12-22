@@ -207,6 +207,7 @@ extern "C" void app_main(void)
     /* Install registered apps group by group, in BOOT_APP_GROUPS order. */
     std::vector<systems::base::Manager::RegistryAppInfo> registry_apps;
     auto &app_manager = phone->getManager();
+    int cruise_app_id = -1;
     const size_t group_count = std::size(BOOT_APP_GROUPS);
     for (size_t group_index = 0; group_index < group_count; ++group_index) {
         const BootAppGroup &group = BOOT_APP_GROUPS[group_index];
@@ -220,7 +221,12 @@ extern "C" void app_main(void)
 
         auto install = [&](const std::string & name, systems::base::App * app) {
             ESP_UTILS_LOGI("Install app: %s", name.c_str());
-            return app_manager.checkAppID_Valid(app_manager.installApp(app));
+            const int id = app_manager.installApp(app);
+            const bool installed = app_manager.checkAppID_Valid(id);
+            if (installed && name == "Cruise") {
+                cruise_app_id = id;
+            }
+            return installed;
         };
         for (const char *app_name : group.apps) {
             auto it = std::find_if(registry_apps.begin(), registry_apps.end(), [app_name](const auto & info) {
@@ -288,9 +294,20 @@ extern "C" void app_main(void)
 
         phone_owner.release();
         boot_failure_guard.dismiss();
-        // Keep the completed state visible briefly, then reveal the home screen smoothly.
+        // Keep the completed state visible briefly, then reveal the startup screen smoothly.
         boot_loading.finish();
         remote_start();
+        if (!app_manager.checkAppID_Valid(cruise_app_id)) {
+            ESP_LOGW(ESP_UTILS_LOG_TAG, "Cruise app unavailable; keep home screen");
+        } else {
+            const systems::base::Context::AppEventData event{
+                cruise_app_id, systems::base::Context::AppEventType::START, nullptr
+            };
+            if (!phone->sendAppEvent(&event) ||
+                app_manager.getActiveApp() != app_manager.getInstalledApp(cruise_app_id)) {
+                ESP_LOGE(ESP_UTILS_LOG_TAG, "Cruise auto-start failed; keep home screen");
+            }
+        }
     }
 
     if constexpr(EXAMPLE_SHOW_MEM_INFO) {
