@@ -480,6 +480,7 @@ esp_err_t Camera::setupCameraBuffers()
         return ESP_FAIL;
     }
 
+    size_t allocated_bytes = 0;
     for (int i = 0; i < CAMERA_BUFFER_COUNT; i++) {
         struct v4l2_buffer buf = {};
         buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -498,6 +499,7 @@ esp_err_t Camera::setupCameraBuffers()
             ESP_LOGE(ESP_UTILS_LOG_TAG, "Camera buffer %d allocation failed", i);
             return ESP_ERR_NO_MEM;
         }
+        allocated_bytes += alloc_size;
 
         buf.m.userptr = (unsigned long)_camera_buffers[i];
         buf.length = alloc_size;
@@ -508,6 +510,14 @@ esp_err_t Camera::setupCameraBuffers()
         }
     }
 
+    ESP_LOGI(
+        ESP_UTILS_LOG_TAG,
+        "Frame buffers: count=%d allocated=%zu bytes PSRAM free=%zu largest=%zu",
+        CAMERA_BUFFER_COUNT,
+        allocated_bytes,
+        heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+        heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)
+    );
     return ESP_OK;
 }
 

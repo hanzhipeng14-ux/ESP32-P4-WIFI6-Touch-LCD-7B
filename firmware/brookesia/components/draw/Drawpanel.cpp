@@ -194,7 +194,14 @@ bool Drawpanel::createCanvas(lv_obj_t *parent, int32_t width, int32_t height)
     lv_canvas_fill_bg(_canvas, lv_color_hex(CANVAS_BG_COLOR), LV_OPA_COVER);
     lv_obj_add_event_cb(_canvas, touch_event_cb, LV_EVENT_ALL, this);
 
-    ESP_UTILS_LOGI("Canvas %dx%d, %zu bytes in PSRAM", (int)width, (int)height, size);
+    ESP_UTILS_LOGI(
+        "Canvas %dx%d, %zu bytes in PSRAM; free=%zu largest=%zu",
+        (int)width,
+        (int)height,
+        size,
+        heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+        heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)
+    );
 
     return true;
 }

@@ -77,10 +77,12 @@ bool SpecAnalyzer::run(void)
 
     // Prefer PSRAM for the large canvas buffer and fall back to SRAM if PSRAM is exhausted.
     size_t buf_size = _canvas_width * _canvas_height * sizeof(lv_color_t);
+    bool allocated_in_psram = true;
     _draw_buf = (lv_color_t*)heap_caps_malloc(buf_size, MALLOC_CAP_SPIRAM);
 
     if (!_draw_buf) {
-        ESP_UTILS_LOGE("PSRAM allocation failed! Using fallback SRAM");
+        ESP_UTILS_LOGE("PSRAM allocation failed; using malloc fallback");
+        allocated_in_psram = false;
         _draw_buf = (lv_color_t*)malloc(buf_size);
     }
 
@@ -101,6 +103,15 @@ bool SpecAnalyzer::run(void)
     lv_obj_set_size(_canvas, _canvas_width, _canvas_height);
     lv_obj_align(_canvas, LV_ALIGN_CENTER, 0, 0);
     lv_canvas_set_buffer(_canvas, _draw_buf, _canvas_width, _canvas_height, LV_COLOR_FORMAT_RGB565);
+    ESP_UTILS_LOGI(
+        "Canvas %dx%d buffer=%zu bytes in %s; PSRAM free=%zu largest=%zu",
+        (int)_canvas_width,
+        (int)_canvas_height,
+        buf_size,
+        allocated_in_psram ? "PSRAM" : "malloc fallback",
+        heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+        heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)
+    );
 
     // Initialize the ESP-DSP radix-2 FFT tables once before the audio task starts.
     esp_err_t ret = dsps_fft2r_init_fc32(NULL, CONFIG_DSP_MAX_FFT_SIZE);

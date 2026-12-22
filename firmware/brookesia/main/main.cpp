@@ -37,7 +37,7 @@ using namespace esp_brookesia::gui;
 using namespace esp_brookesia::systems::phone;
 
 constexpr bool EXAMPLE_SHOW_MEM_INFO = true;
-constexpr bool EXAMPLE_SHOW_MEM_INFO_LOG = false;
+constexpr bool EXAMPLE_SHOW_MEM_INFO_LOG = true;
 
 /*
  * Apps register themselves with ESP_UTILS_REGISTER_PLUGIN_WITH_CONSTRUCTOR and
@@ -91,17 +91,45 @@ static bool is_wifi_connected()
     return s_wifi_connected.load(std::memory_order_relaxed);
 }
 
+static void log_heap_caps_snapshot(const char *stage, const char *name, uint32_t caps)
+{
+    const size_t total = heap_caps_get_total_size(caps);
+    if (total == 0) {
+        ESP_UTILS_LOGI("[MEM][%s] %s unavailable (total=0)", stage, name);
+        return;
+    }
+
+    ESP_UTILS_LOGI(
+        "[MEM][%s] %s bytes free=%zu min=%zu largest=%zu total=%zu",
+        stage,
+        name,
+        heap_caps_get_free_size(caps),
+        heap_caps_get_minimum_free_size(caps),
+        heap_caps_get_largest_free_block(caps),
+        total
+    );
+}
+
+static void log_memory_snapshot(const char *stage)
+{
+    log_heap_caps_snapshot(stage, "INTERNAL", MALLOC_CAP_INTERNAL);
+    log_heap_caps_snapshot(stage, "DMA", MALLOC_CAP_DMA);
+    log_heap_caps_snapshot(stage, "PSRAM", MALLOC_CAP_SPIRAM);
+}
+
 extern "C" void app_main(void)
 {
     esp_log_level_set("rpc_rsp", ESP_LOG_ERROR);
     // Its INFO log prints whole MCP requests, and initialize carries the vision bearer token.
     esp_log_level_set("esp_mcp_mgr", ESP_LOG_WARN);
 
+    if (EXAMPLE_SHOW_MEM_INFO_LOG) log_memory_snapshot("app_main");
     ESP_UTILS_LOGI("Reset reason: %d", static_cast<int>(esp_reset_reason()));
     ESP_UTILS_LOGI("Display ESP-Brookesia phone demo");
 
     lv_display_t *disp = board_display_start();
     ESP_UTILS_CHECK_NULL_EXIT(disp, "Start display failed");
+    if (EXAMPLE_SHOW_MEM_INFO_LOG) log_memory_snapshot("display");
     board_display_backlight_off();
 
     /* Configure GUI lock */
@@ -149,6 +177,7 @@ extern "C" void app_main(void)
     if (!services::StorageNVS::requestInstance().begin()) {
         ESP_LOGW(ESP_UTILS_LOG_TAG, "StorageNVS service failed to start; settings will not persist");
     }
+    if (EXAMPLE_SHOW_MEM_INFO_LOG) log_memory_snapshot("settings");
 
     // The "Initializing settings..." frame was rendered above; let the panel
     // scan it out, then light the backlight at the user's saved brightness.
@@ -162,6 +191,7 @@ extern "C" void app_main(void)
         return;
     }
     ESP_LOGI(ESP_UTILS_LOG_TAG, "SPIFFS mount successfully");
+    if (EXAMPLE_SHOW_MEM_INFO_LOG) log_memory_snapshot("spiffs");
 
     refresh_boot_loading(boot_loading, "Starting audio...", 28);
     err = board_codec_init();
@@ -176,6 +206,7 @@ extern "C" void app_main(void)
         ESP_LOGE(ESP_UTILS_LOG_TAG, "Codec volume setup failed: %s", esp_err_to_name(err));
         return;
     }
+    if (EXAMPLE_SHOW_MEM_INFO_LOG) log_memory_snapshot("audio_codec");
 
     /* Create a phone object */
     // From here on app_main needs the LVGL lock, and holds it long enough to freeze the spinner anyway.
@@ -203,6 +234,7 @@ extern "C" void app_main(void)
         boot_loading.attachToSystemLayer(disp);
         // assert(phone->getDisplay().showContainerBorder() && "Show container border failed");
     }
+    if (EXAMPLE_SHOW_MEM_INFO_LOG) log_memory_snapshot("phone_started");
 
     /* Install registered apps group by group, in BOOT_APP_GROUPS order. */
     std::vector<systems::base::Manager::RegistryAppInfo> registry_apps;
@@ -247,6 +279,7 @@ extern "C" void app_main(void)
             registry_apps.clear();
         }
     }
+    if (EXAMPLE_SHOW_MEM_INFO_LOG) log_memory_snapshot("apps_installed");
 
     // Apps subscribed to Wi-Fi service events during install; start Wi-Fi last so it does not delay the UI.
     refresh_boot_loading(boot_loading, "Starting Wi-Fi...", 93);
@@ -260,6 +293,7 @@ extern "C" void app_main(void)
     if (board_wifi_service_is_connected()) {
         s_wifi_connected.store(true, std::memory_order_relaxed);
     }
+    if (EXAMPLE_SHOW_MEM_INFO_LOG) log_memory_snapshot("wifi_ready");
 
     refresh_boot_loading(boot_loading, "Finishing setup...", 96);
 
@@ -310,13 +344,14 @@ extern "C" void app_main(void)
         }
     }
 
+    if (EXAMPLE_SHOW_MEM_INFO_LOG) log_memory_snapshot("startup_complete");
+
     if constexpr(EXAMPLE_SHOW_MEM_INFO) {
         esp_utils::thread_config_guard thread_config({
             .name = "mem_info",
             .stack_size = 4096,
         });
         boost::thread([ = ]() {
-            char buffer[128];    /* Make sure buffer is enough for `sprintf` */
             size_t internal_free = 0;
             size_t internal_total = 0;
             size_t external_free = 0;
@@ -328,16 +363,7 @@ extern "C" void app_main(void)
                 external_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
                 external_total = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
                 if (EXAMPLE_SHOW_MEM_INFO_LOG) {
-                    snprintf(
-                        buffer,
-                        sizeof(buffer),
-                        "\t           Biggest /     Free /    Total\n"
-                        "\t  SRAM : [%8zu / %8zu / %8zu]\n"
-                        "\t PSRAM : [%8zu / %8zu / %8zu]",
-                        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), internal_free, internal_total,
-                        heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM), external_free, external_total
-                    );
-                    ESP_UTILS_LOGI("\n%s", buffer);
+                    log_memory_snapshot("periodic");
                 }
                 {
                     LvLockGuard gui_guard;

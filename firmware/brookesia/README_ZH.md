@@ -238,8 +238,21 @@ MusicPlayer 播放 `/spiffs/music` 中的 MP3。更换曲目后需要重新生�
 - Host 组件需要与 ESP32-C6 上的协处理器固件保持兼容。`esp_wifi_remote` 和 `esp_hosted`
   的版本固定在 `main/idf_component.yml` 中，升级前请先确认协处理器固件。
 
-`main/main.cpp` 中的 `EXAMPLE_SHOW_MEM_INFO` 当前为 `true`，会周期性统计 SRAM/PSRAM；
-详细日志输出由 `EXAMPLE_SHOW_MEM_INFO_LOG` 单独控制。
+### RAM/PSRAM 内存诊断
+
+`main/main.cpp` 默认输出启动阶段快照，并每 5 秒输出一次运行数据。先以 **2,000,000
+波特率**连接开发板的 COM6 控制台，再复位开发板，即可捕获应用启动过程。第一组
+`[MEM]` 数据从 `app_main` 开始；ROM 启动信息使用 115,200 波特率，是另一段日志。
+
+每组数据以字节报告 `INTERNAL`、`DMA` 和 `PSRAM`：`free` 是当前空闲量，`min` 是本次开机
+以来的最低空闲量，`largest` 是最大连续空闲块，`total` 是该 capability 可用的堆总量。
+DMA 属于 internal 的子集，不能把两者的 total 相加。比较不同启动阶段的快照，以及打开/
+关闭应用前后的周期数据，可观察内存变化。`free` 与 `largest` 差距很大，通常表示碎片或
+缺少足够大的连续内存块。已知的大块分配还会输出组件名称、申请大小及分配后的 PSRAM
+余量。这些日志不保存历史，也不启用 heap tracing；它们是总体统计，不能提供逐次分配追踪。
+
+将 `main/main.cpp` 中的 `EXAMPLE_SHOW_MEM_INFO_LOG` 设为 `false` 可关闭串口快照，最近应用
+界面原有的内存显示仍会保留。
 
 反馈问题时，请提供开发板和芯片版本、ESP-IDF 版本、完整复现步骤和日志中第一个实际错误。
 

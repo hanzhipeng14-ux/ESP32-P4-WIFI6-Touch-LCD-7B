@@ -398,6 +398,7 @@ bool XiaozhiUi::loadTextFont()
     }
 
     size_t size = static_cast<size_t>(file_size);
+    size_t psram_free_before = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
     auto *data = static_cast<uint8_t *>(
                      heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
                  );
@@ -433,7 +434,14 @@ bool XiaozhiUi::loadTextFont()
     _font_data = data;
     _cbin_font = font;
     _text_font = font;
-    ESP_LOGI(TAG, "Loaded common font from PSRAM (%u bytes)", static_cast<unsigned>(size));
+    ESP_LOGI(
+        TAG,
+        "Loaded common font from PSRAM (%u bytes; free before=%zu after=%zu largest=%zu)",
+        static_cast<unsigned>(size),
+        psram_free_before,
+        heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+        heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)
+    );
     return true;
 }
 

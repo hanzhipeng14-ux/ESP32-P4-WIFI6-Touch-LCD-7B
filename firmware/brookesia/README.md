@@ -267,9 +267,25 @@ regenerate and flash `storage.bin`; `app-flash` alone does not update it.
   the ESP32-C6. `esp_wifi_remote` and `esp_hosted` are pinned in
   `main/idf_component.yml`; confirm the coprocessor firmware before upgrading.
 
-`EXAMPLE_SHOW_MEM_INFO` in `main/main.cpp` is currently `true`, so periodic
-SRAM/PSRAM statistics are enabled. The detailed log output is controlled
-separately by `EXAMPLE_SHOW_MEM_INFO_LOG`.
+### RAM/PSRAM diagnostics
+
+`main/main.cpp` enables startup snapshots and a five-second runtime report by
+default. Connect to the board's COM6 console at **2,000,000 baud before
+resetting** to capture the application startup stages. The first `[MEM]` lines
+begin at `app_main`; ROM boot messages use 115,200 baud and are separate.
+
+Each snapshot reports `INTERNAL`, `DMA` and `PSRAM` in bytes: `free` is current
+free heap, `min` is the lowest free heap since boot, `largest` is the largest
+contiguous free block, and `total` is the heap available for that capability.
+DMA is a subset of internal memory, so do not add those totals. Compare stage
+snapshots and periodic reports before/after opening and closing an app. A large
+gap between `free` and `largest` indicates fragmentation or a lack of a suitably
+large contiguous block. Known large allocations also log their component,
+requested size and remaining PSRAM. These reports do not retain history or use
+heap tracing; they are aggregate diagnostics, not a per-allocation heap trace.
+
+Set `EXAMPLE_SHOW_MEM_INFO_LOG` in `main/main.cpp` to `false` to disable the
+serial snapshots while keeping the existing Recents memory label.
 
 When reporting an issue, include the board and silicon revision, ESP-IDF version,
 complete reproduction steps and the first actual error in the logs.

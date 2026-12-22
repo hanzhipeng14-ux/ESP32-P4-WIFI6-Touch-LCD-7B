@@ -114,6 +114,7 @@ bool XiaozhiAudioProcessor::initialize()
         return false;
     }
 
+    const size_t psram_free_before_afe = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
     if (!createAfe()) {
         releaseResources();
         return false;
@@ -145,10 +146,13 @@ bool XiaozhiAudioProcessor::initialize()
     ready_.store(true);
     ESP_LOGI(
         TAG,
-        "Ready: input=%s, feed=%u frames, output=%u samples",
+        "Ready: input=%s, feed=%u frames, output=%u samples; PSRAM free before AFE=%zu after AFE/task=%zu; task stack=%u bytes",
         AFE_INPUT_FORMAT,
         static_cast<unsigned>(feed_frames_.load()),
-        static_cast<unsigned>(PCM_FRAME_SAMPLES)
+        static_cast<unsigned>(PCM_FRAME_SAMPLES),
+        psram_free_before_afe,
+        heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+        static_cast<unsigned>(PROCESS_TASK_STACK_SIZE)
     );
     return true;
 }
