@@ -190,22 +190,28 @@ class Remote final: public systems::phone::App {
         button(846,10,148,"返回",[](lv_event_t*e){static_cast<Remote*>(lv_event_get_user_data(e))->stopDetection();});
         const char* titles[]={"九轴姿态   BNO055","GPS   RX28 / 9600","气压   BMP390 / 388","车内温湿度   SHT4x","车外温度   DS18B20","环境光   VEML7700","电压与电流   INA226"};
         for(int i=0;i<7;i++){
-            int x=24+(i%2)*492,y=80+(i/2)*108;
+            const bool lightCard=i==5;
+            const int position=i>5?i-1:i;
+            int x=lightCard?24:24+(position%2)*492;
+            int y=lightCard?374:80+(position/2)*98;
+            int cardWidth=lightCard?976:476;
+            int cardHeight=lightCard?148:90;
             auto card=lv_obj_create(page);
             lv_obj_remove_style_all(card);
-            lv_obj_set_pos(card,x,y);lv_obj_set_size(card,476,98);
+            lv_obj_set_pos(card,x,y);lv_obj_set_size(card,cardWidth,cardHeight);
             lv_obj_set_style_bg_color(card,lv_color_hex(0x12283e),0);
             lv_obj_set_style_bg_opa(card,255,0);lv_obj_set_style_radius(card,16,0);
             lv_obj_remove_flag(card,LV_OBJ_FLAG_SCROLLABLE);
             auto name=label(x+18,y+12,titles[i]);
-            lv_obj_set_width(name,444);
-            values[i]=label(x+18,y+52,"检测中");
-            lv_obj_set_width(values[i],444);
+            lv_obj_set_width(name,cardWidth-36);
+            values[i]=label(x+18,y+(lightCard?44:52),"检测中");
+            lv_obj_set_width(values[i],cardWidth-36);
+            if(lightCard)lv_obj_set_height(values[i],104);
             lv_obj_set_style_text_color(values[i],lv_color_hex(0x55e2c4),0);
         }
-        hint=label(532,418,"");
-        lv_obj_set_width(hint,450);
-        lv_obj_set_height(hint,94);
+        hint=label(24,530,"");
+        lv_obj_set_width(hint,976);
+        lv_obj_set_height(hint,60);
         lv_obj_set_style_text_color(hint,lv_color_hex(0xffc574),0);
         page=original;
         diagnostics::Snapshot blank{};

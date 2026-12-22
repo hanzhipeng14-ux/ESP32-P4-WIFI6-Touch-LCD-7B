@@ -7,7 +7,7 @@
 
 namespace diagnostics {
 struct Fix { double lat{},lon{},speed{-1},course{-1},accuracy{-1}; int64_t stamp{}; };
-struct Snapshot { char row[7][100]; char imuStatus[100]; Fix fix; int64_t stamp{}; };
+struct Snapshot { char row[7][192]; char imuStatus[100]; Fix fix; int64_t stamp{}; };
 static std::atomic<bool> tracking{};
 static Snapshot latest{};
 static portMUX_TYPE guard=portMUX_INITIALIZER_UNLOCKED;
@@ -224,16 +224,49 @@ static void cabin(ExternalDevice &d,char *s){
     snprintf(s,100,"%.1f °C    湿度 %.0f%%",-45+175.*be(b)/65535,std::clamp(-6+125.*be(b+3)/65535,0.,100.));
 }
 static void light(ExternalDevice &d,char *s){
-    uint8_t b[2],cfg[]={0,0,0x18};
-    if(!d.read(0,b,2))return;
-    if(le(b)!=0x1800){
-        if(!d.io(cfg,3,nullptr,0))return;
-        waitMs(200);
-        if(!d.read(0,b,2)||le(b)!=0x1800)return;
+    uint8_t b[2],als[2],white[2],interrupt[2],cfg[]={0,0,0x18};
+    if(!d.read(0,b,2)){
+        snprintf(s,192,"VEML7700 配置读取失败\n总线状态：%s",d.bus.fault);
+        return;
     }
-    if(d.read(4,b,2)){
-        if(le(b)==65535)strcpy(s,"超量程");
-        else snprintf(s,100,"约 %.1f lx",le(b)*0.4608);
+    if(le(b)!=0x1800){
+        if(!d.io(cfg,3,nullptr,0)){
+            snprintf(s,192,"VEML7700 配置写入失败\n总线状态：%s",d.bus.fault);
+            return;
+        }
+        waitMs(200);
+        if(!d.read(0,b,2)){
+            snprintf(s,192,"VEML7700 配置回读失败\n总线状态：%s",d.bus.fault);
+            return;
+        }
+        if(le(b)!=0x1800){
+            snprintf(s,192,"VEML7700 配置未生效\n读回：0x%04X",static_cast<unsigned>(le(b)));
+            return;
+        }
+    }
+    if(!d.read(4,als,2)){
+        snprintf(s,192,"ALS 数据读取失败\n总线状态：%s",d.bus.fault);
+        return;
+    }
+    if(!d.read(5,white,2)){
+        snprintf(s,192,"WHITE 数据读取失败\n总线状态：%s",d.bus.fault);
+        return;
+    }
+    if(!d.read(6,interrupt,2)){
+        snprintf(s,192,"中断状态读取失败\n总线状态：%s",d.bus.fault);
+        return;
+    }
+    const int alsValue=le(als),whiteValue=le(white),configValue=le(b),interruptValue=le(interrupt);
+    if(alsValue==65535){
+        snprintf(s,192,"照度：超量程\nALS 原始：%u\nWHITE 原始：%u%s\n配置：0x%04X 中断：0x%04X",
+            static_cast<unsigned>(alsValue),static_cast<unsigned>(whiteValue),
+            whiteValue==65535?"（饱和）":"",
+            static_cast<unsigned>(configValue),static_cast<unsigned>(interruptValue));
+    }else{
+        snprintf(s,192,"照度：%.1f lx\nALS 原始：%u\nWHITE 原始：%u%s\n配置：0x%04X 中断：0x%04X",
+            alsValue*0.4608,static_cast<unsigned>(alsValue),static_cast<unsigned>(whiteValue),
+            whiteValue==65535?"（饱和）":"",
+            static_cast<unsigned>(configValue),static_cast<unsigned>(interruptValue));
     }
 }
 static void power(ExternalDevice &d,char *s){
@@ -411,6 +444,7 @@ static void scan(){
         {Device d(board,0x76);if(!d.h){Device alt(board,0x77);pressure(alt,snap.row[2]);}else pressure(d,snap.row[2]);}
         if(sht.due(force))cabin(sht,snap.row[3]);
         if(lux.due(force))light(lux,snap.row[5]);
+        else if(!lux.online)strcpy(snap.row[5],"VEML7700 未响应，等待重试");
         if(ina.due(force))power(ina,snap.row[6]);
         while(wanted&&converting&&esp_timer_get_time()-begin<760000)waitMs(25);
         if(!wanted)break;
@@ -419,8 +453,10 @@ static void scan(){
         gps.sample(snap.row[1]);
         snap.fix=gps.fix;
         snap.stamp=esp_timer_get_time();
-        for(auto &r:snap.row)
-            if(!*r||(!strchr("0123456789-NS",r[0])&&strncmp(r,"约 ",4)&&strncmp(r,"系统",6)))strcpy(r,"--");
+        for(size_t i=0;i<7;i++){
+            auto &r=snap.row[i];
+            if(!*r||(i!=5&&!strchr("0123456789-NS",r[0])&&strncmp(r,"约 ",4)&&strncmp(r,"系统",6)))strcpy(r,"--");
+        }
         snprintf(snap.imuStatus,sizeof snap.imuStatus,"%s",imuStatus);
         portENTER_CRITICAL(&guard);latest=snap;portEXIT_CRITICAL(&guard);
         ++rounds;detecting=false;
