@@ -10,6 +10,8 @@
 #include "esp_jpeg_dec.h"
 #include "board_storage.h"
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include "png.h"
 #include "cJSON.h"
 #include "nvs.h"
@@ -56,6 +58,61 @@ struct Options {
     int interval=3,stopped=30,source=0,sensitivity=1;
 };
 static Options options;
+#ifdef _WIN32
+int appendBarometer(const Fix &fix){
+    (void)fix;
+    return 6;
+}
+#else
+static bool writeAll(int fd,const char *data,size_t size){
+    while(size){
+        ssize_t written=write(fd,data,size);
+        if(written<0&&errno==EINTR)continue;
+        if(written<=0)return false;
+        data+=written;size-=size_t(written);
+    }
+    return true;
+}
+int appendBarometer(const diagnostics::BarometerSample &sample,const Fix &fix){
+    CardAccess access;
+    if(!access.held)return 2;
+    if(board_sdcard_mount()!=ESP_OK)return 3;
+    if(mkdir("/sdcard/p4jk",0775)&&errno!=EEXIST)return 3;
+    static constexpr char path[]="/sdcard/p4jk/barometer.csv";
+    static constexpr char header[]=
+        "utc_epoch,uptime_ms,latitude,longitude,speed_kmh,accuracy_m,pressure_hpa,temperature_c,"
+        "raw_pressure,raw_temperature,altitude_m,relative_altitude_m,vertical_speed_mpm,grade_percent\n";
+    struct stat st{};
+    bool missing=stat(path,&st)!=0;
+    if(missing&&errno!=ENOENT)return 4;
+    int fd=open(path,O_WRONLY|O_CREAT|O_APPEND,0666);
+    if(fd<0)return 4;
+    bool ok=true;
+    if(missing||st.st_size==0)ok=writeAll(fd,header,sizeof(header)-1);
+    char line[256];
+    bool hasFix=fix.stamp&&esp_timer_get_time()-fix.stamp<3500000&&
+        std::isfinite(fix.lat)&&std::isfinite(fix.lon);
+    int length=hasFix?
+        snprintf(line,sizeof(line),"%lld,%lld,%.7f,%.7f,%.2f,%.1f,%.2f,%.2f,%u,%u,%.2f,%.2f,%.2f,",
+            (long long)sample.utcEpoch,(long long)sample.uptimeMs,fix.lat,fix.lon,fix.speed,fix.accuracy,
+            sample.pressure,sample.temperature,unsigned(sample.rawPressure),unsigned(sample.rawTemperature),
+            sample.altitude,sample.relativeAltitude,sample.verticalSpeed):
+        snprintf(line,sizeof(line),"%lld,%lld,,,,,%.2f,%.2f,%u,%u,%.2f,%.2f,%.2f,",
+            (long long)sample.utcEpoch,(long long)sample.uptimeMs,sample.pressure,sample.temperature,
+            unsigned(sample.rawPressure),unsigned(sample.rawTemperature),sample.altitude,
+            sample.relativeAltitude,sample.verticalSpeed);
+    if(length<0||size_t(length)>=sizeof(line))ok=false;
+    if(ok){
+        int tail=sample.hasGrade&&hasFix?
+            snprintf(line+length,sizeof(line)-size_t(length),"%.2f\n",sample.grade):
+            snprintf(line+length,sizeof(line)-size_t(length),"\n");
+        if(tail<0||size_t(length+tail)>=sizeof(line))ok=false;
+        else ok=writeAll(fd,line,size_t(length+tail));
+    }
+    bool closed=close(fd)==0;
+    return ok&&closed?1:5;
+}
+#endif
 static bool checkTileUpdates=false;
 static std::atomic<bool> caching{};
 static std::atomic<unsigned> readErrors{},writeErrors{},villageErrors{},hits{},writes{};
@@ -155,11 +212,19 @@ static void load(){
     loaded=true;
     Config tmp;
     if(get("settings",&tmp,sizeof tmp)&&tmp.style>=0&&tmp.style<3)cfg=tmp;
-    get("options",&options,sizeof options);
+    Options loadedOptions=options;
+    get("options",&loadedOptions,sizeof loadedOptions);
     get("tileUpdates",&checkTileUpdates,sizeof checkTileUpdates);
-    if(options.interval==15)options.interval=3;
-    if(options.stopped==300)options.stopped=30;
-    if(options.source<0||options.source>2)options={};
+    if(loadedOptions.interval==15)loadedOptions.interval=3;
+    if(loadedOptions.stopped==300)loadedOptions.stopped=30;
+    if(loadedOptions.source<0||loadedOptions.source>2)loadedOptions={};
+#ifndef _WIN32
+    portENTER_CRITICAL(&diagnostics::guard);
+#endif
+    options=loadedOptions;
+#ifndef _WIN32
+    portEXIT_CRITICAL(&diagnostics::guard);
+#endif
     for(unsigned i=0;i<blocks;i++){
         char k[12];snprintf(k,sizeof k,"track%u",i);
         if(get(k,&history[i],sizeof(Block))&&history[i].seq&&((history[i].seq-1)/16)%blocks==i)
@@ -860,6 +925,23 @@ static void worker(void*){
 }
 #endif
 static Fix fix;
+Fix selectFix(Fix onboard){
+    Fix selected{};
+    int source;
+#ifdef _WIN32
+    selected=fix;
+    source=options.source;
+#else
+    portENTER_CRITICAL(&diagnostics::guard);
+    selected=fix;source=options.source;
+    portEXIT_CRITICAL(&diagnostics::guard);
+#endif
+    auto fresh=[](Fix value){return value.stamp&&esp_timer_get_time()-value.stamp<3500000;};
+    if(fresh(selected))return selected;
+    if(source==2)return {};
+    if(fresh(onboard))return onboard;
+    return {};
+}
 static bool fromPhone;
 static char village[100]="--",report[100]="--";
 static int drive,rest;
@@ -1004,11 +1086,18 @@ static void sample(){
 #endif
     auto fresh=[](Fix f){return f.stamp&&esp_timer_get_time()-f.stamp<3500000;};
     fromPhone=cfg.on[0]&&options.source!=1&&fresh(mobile);
-    fix=fromPhone?mobile:options.source!=2&&fresh(data.fix)?data.fix:Fix{};
+    Fix selected=fromPhone?mobile:options.source!=2&&fresh(data.fix)?data.fix:Fix{};
     if(data.stamp&&esp_timer_get_time()-data.stamp<3500000&&!strstr(data.row[0],"待校准")){
         double a;
-        if(sscanf(data.row[0],"%lf",&a)==1&&a>=0&&a<360)fix.course=a;
+        if(sscanf(data.row[0],"%lf",&a)==1&&a>=0&&a<360)selected.course=a;
     }
+#ifdef _WIN32
+    fix=selected;
+#else
+    portENTER_CRITICAL(&diagnostics::guard);
+    fix=selected;
+    portEXIT_CRITICAL(&diagnostics::guard);
+#endif
     for(int i=0;i<7;i++)snprintf(readings[i],100,"%s",data.stamp&&esp_timer_get_time()-data.stamp<3500000&&*data.row[i]?data.row[i]:"--");
     if(t-lastSample<1000)return;
     int dt=lastSample?int((t-lastSample)/1000):0;
@@ -1331,12 +1420,28 @@ static void more(){
         button(panel,355,72+i*60,288,val,[](lv_event_t *e){
             int k=(intptr_t)lv_event_get_user_data(e);
             auto old=options;
-            if(k==0)options.source=(options.source+1)%3;
+            if(k==0){
+#ifndef _WIN32
+                portENTER_CRITICAL(&diagnostics::guard);
+#endif
+                options.source=(options.source+1)%3;
+#ifndef _WIN32
+                portEXIT_CRITICAL(&diagnostics::guard);
+#endif
+            }
             if(k==1)options.interval=options.interval==3?30:options.interval==30?60:3;
             if(k==2)options.stopped=options.stopped==30?600:30;
             if(k==3)options.names=!options.names;
             if(k==4)options.alerts=!options.alerts;
-            if(!saveOptions())options=old;
+            if(!saveOptions()){
+#ifndef _WIN32
+                portENTER_CRITICAL(&diagnostics::guard);
+#endif
+                options=old;
+#ifndef _WIN32
+                portEXIT_CRITICAL(&diagnostics::guard);
+#endif
+            }
             reportAt=0;retry=0;more();
         },i);
     }

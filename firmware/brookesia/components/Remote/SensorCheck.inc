@@ -4,10 +4,17 @@
 #include "esp_rom_sys.h"
 #include <cmath>
 #include <cstdlib>
+#include <ctime>
 
 namespace diagnostics {
 struct Fix { double lat{},lon{},speed{-1},course{-1},accuracy{-1}; int64_t stamp{}; };
-struct Snapshot { char row[7][192]; char imuStatus[100]; Fix fix; int64_t stamp{}; };
+struct BarometerSample {
+    double pressure{},temperature{},altitude{},relativeAltitude{},verticalSpeed{},grade{};
+    uint32_t rawPressure{},rawTemperature{};
+    int64_t uptimeMs{},utcEpoch{};
+    bool hasGrade{};
+};
+struct Snapshot { char row[7][192]; char detail[100]; Fix fix; int64_t stamp{}; };
 static std::atomic<bool> tracking{};
 static Snapshot latest{};
 static portMUX_TYPE guard=portMUX_INITIALIZER_UNLOCKED;
@@ -16,6 +23,12 @@ static std::atomic<unsigned> rounds{};
 static void waitMs(unsigned ms){vTaskDelay(pdMS_TO_TICKS(ms)+1);}
 static int le(const uint8_t *p){return p[0]+256*p[1];}
 static int be(const uint8_t *p){return p[1]+256*p[0];}
+}
+namespace cruise {
+diagnostics::Fix selectFix(diagnostics::Fix onboard);
+int appendBarometer(const diagnostics::BarometerSample &sample,const diagnostics::Fix &fix);
+}
+namespace diagnostics {
 struct Device {
     i2c_master_dev_handle_t h{};
     esp_err_t status=ESP_ERR_INVALID_STATE;
@@ -192,21 +205,35 @@ static bool heading(ExternalDevice &d,char *s,bool force){
     }
     return true;
 }
-static void pressure(Device &d,char *s){
+static bool pressure(Device &d,char *s,BarometerSample &sample){
     uint8_t id,c[21],b[6],status;
-    if(!d.ready(s)||!d.read(0,&id,1))return;
-    if(id!=0x60&&id!=0x50){strcpy(s,"型号不符");return;}
-    if(!d.read(0x31,c,21)||!d.set(0x1b,0x13))return;
+    if(!d.ready(s))return false;
+    if(!d.read(0,&id,1)){strcpy(s,"BMP390 读取失败");return false;}
+    if(id!=0x60&&id!=0x50){strcpy(s,"型号不符");return false;}
+    if(!d.read(0x31,c,21)||!d.set(0x1b,0x13)){strcpy(s,"BMP390 校准读取失败");return false;}
     waitMs(50);
-    if(!d.read(3,&status,1)||(status&0x60)!=0x60||!d.read(4,b,6))return;
+    if(!d.read(3,&status,1)||(status&0x60)!=0x60||!d.read(4,b,6)){
+        strcpy(s,"BMP390 测量未就绪");return false;
+    }
     auto signed16=[&](int i){return int16_t(le(c+i));};
     auto signed8=[&](int i){return int8_t(c[i]);};
-    double x=le(b)+65536.*b[2],delta=le(b+3)+65536.*b[5]-256.*le(c);
-    double t=delta*(le(c+2)*0x1p-30+delta*signed8(4)*0x1p-48);
-    double offset=8.*le(c+11)+t*(le(c+13)*0x1p-6+t*(signed8(15)*0x1p-8+t*signed8(16)*0x1p-15));
-    double gain=(signed16(5)-16384)*0x1p-20+t*((signed16(7)-16384)*0x1p-29+t*(signed8(9)*0x1p-32+t*signed8(10)*0x1p-37));
-    double p=(offset+x*(gain+x*((signed16(17)+t*signed8(19))*0x1p-48+x*signed8(20)*0x1p-65)))/100.;
-    if(p>=300&&p<=1250)snprintf(s,100,"%.2f hPa",p);
+    uint32_t rawPressure=uint32_t(le(b))+65536u*b[2];
+    uint32_t rawTemperature=uint32_t(le(b+3))+65536u*b[5];
+    double delta=rawTemperature-256.*le(c);
+    double tLin=delta*(le(c+2)*0x1p-30+delta*signed8(4)*0x1p-48);
+    double temperature=tLin*0.00390625;
+    double offset=8.*le(c+11)+tLin*(le(c+13)*0x1p-6+tLin*(signed8(15)*0x1p-8+tLin*signed8(16)*0x1p-15));
+    double gain=(signed16(5)-16384)*0x1p-20+tLin*((signed16(7)-16384)*0x1p-29+tLin*(signed8(9)*0x1p-32+tLin*signed8(10)*0x1p-37));
+    double x=rawPressure;
+    double p=(offset+x*(gain+x*((signed16(17)+tLin*signed8(19))*0x1p-48+x*signed8(20)*0x1p-65)))/100.;
+    if(p<300||p>1250||!std::isfinite(temperature)){strcpy(s,"BMP390 补偿数据异常");return false;}
+    sample.pressure=p;
+    sample.temperature=temperature;
+    sample.rawPressure=rawPressure;
+    sample.rawTemperature=rawTemperature;
+    snprintf(s,192,"%.2f hPa\n%.1f °C P%u T%u",p,temperature,
+        unsigned(rawPressure),unsigned(rawTemperature));
+    return true;
 }
 static void cabin(ExternalDevice &d,char *s){
     uint8_t cmd=0xfd,b[6];
@@ -408,6 +435,10 @@ struct Gps {
 };
 static void scan(){
     Gps gps;
+    double baseAltitude=0,rateBaseAltitude=0;
+    int64_t rateBaseStamp=0;
+    bool baseAltitudeSet=false;
+    int logState=0;
     i2c_master_bus_handle_t board=nullptr;
     i2c_master_get_bus_handle(I2C_NUM_0,&board);
     ExternalBus ext;
@@ -441,7 +472,8 @@ static void scan(){
             }
             identified=found;
         }
-        {Device d(board,0x76);if(!d.h){Device alt(board,0x77);pressure(alt,snap.row[2]);}else pressure(d,snap.row[2]);}
+        BarometerSample barometer{};
+        {Device d(board,0x76);if(!d.h){Device alt(board,0x77);pressure(alt,snap.row[2],barometer);}else pressure(d,snap.row[2],barometer);}
         if(sht.due(force))cabin(sht,snap.row[3]);
         if(lux.due(force))light(lux,snap.row[5]);
         else if(!lux.online)strcpy(snap.row[5],"VEML7700 未响应，等待重试");
@@ -451,13 +483,73 @@ static void scan(){
         if(converting)wire::finish(snap.row[4]);
         else strcpy(snap.row[4],active?"未响应":"未启用 · GPIO29");
         gps.sample(snap.row[1]);
-        snap.fix=gps.fix;
+        snap.fix=cruise::selectFix(gps.fix);
         snap.stamp=esp_timer_get_time();
+        double previousPressure=0;
+        Fix previousFix{};
+        int64_t previousStamp=0;
+        portENTER_CRITICAL(&guard);
+        if(latest.stamp){
+            char *end=nullptr;
+            double value=strtod(latest.row[2],&end);
+            if(end!=latest.row[2]&&std::isfinite(value)&&value>=300&&value<=1250)
+                previousPressure=value;
+            previousFix=latest.fix;
+            previousStamp=latest.stamp;
+        }
+        portEXIT_CRITICAL(&guard);
+        if(barometer.pressure>0){
+            barometer.altitude=44330.0*(1.0-std::pow(barometer.pressure/1013.25,0.190294957));
+            if(!baseAltitudeSet){baseAltitude=barometer.altitude;baseAltitudeSet=true;}
+            barometer.relativeAltitude=barometer.altitude-baseAltitude;
+            if(!rateBaseStamp){rateBaseAltitude=barometer.altitude;rateBaseStamp=snap.stamp;}
+            auto rateElapsed=snap.stamp-rateBaseStamp;
+            if(rateElapsed>0&&rateElapsed<=120000000)
+                barometer.verticalSpeed=(barometer.altitude-rateBaseAltitude)*60000000.0/rateElapsed;
+            if(previousPressure>0&&previousStamp&&snap.fix.stamp&&previousFix.stamp&&
+               snap.stamp-previousStamp<=3500000&&snap.fix.accuracy>0&&snap.fix.accuracy<=25&&
+               previousFix.accuracy>0&&previousFix.accuracy<=25){
+                constexpr double radians=3.14159265358979323846/180.0;
+                double meanLat=(snap.fix.lat+previousFix.lat)*0.5*radians;
+                double dx=(snap.fix.lon-previousFix.lon)*radians*6371000.0*std::cos(meanLat);
+                double dy=(snap.fix.lat-previousFix.lat)*radians*6371000.0;
+                double distance=std::hypot(dx,dy);
+                double minDistance=std::max(4.0,(snap.fix.accuracy+previousFix.accuracy)*0.5);
+                if(distance>=minDistance&&distance<=200){
+                    double previousAltitude=44330.0*(1.0-std::pow(previousPressure/1013.25,0.190294957));
+                    double grade=(barometer.altitude-previousAltitude)/distance*100.0;
+                    if(std::isfinite(grade)&&std::fabs(grade)<=50){
+                        barometer.grade=grade;
+                        barometer.hasGrade=true;
+                    }
+                }
+            }
+            bool moving=snap.fix.stamp&&snap.fix.speed>=3;
+            unsigned interval=moving?5:60;
+            bool logDue=(rounds.load()+1)%interval==0;
+            if(logDue){
+                auto utc=std::time(nullptr);
+                barometer.uptimeMs=snap.stamp/1000;
+                barometer.utcEpoch=utc>=1700000000?int64_t(utc):0;
+                logState=cruise::appendBarometer(barometer,snap.fix);
+                rateBaseAltitude=barometer.altitude;
+                rateBaseStamp=snap.stamp;
+            }
+        }
+        if(!snap.row[0][0])snprintf(snap.row[0],sizeof snap.row[0],"%s",imuStatus);
         for(size_t i=0;i<7;i++){
             auto &r=snap.row[i];
-            if(!*r||(i!=5&&!strchr("0123456789-NS",r[0])&&strncmp(r,"约 ",4)&&strncmp(r,"系统",6)))strcpy(r,"--");
+            if(!*r||(i!=5&&i!=0&&!strchr("0123456789-NS",r[0])&&strncmp(r,"约 ",4)&&strncmp(r,"系统",6)))strcpy(r,"--");
         }
-        snprintf(snap.imuStatus,sizeof snap.imuStatus,"%s",imuStatus);
+        if(barometer.pressure>0){
+            char grade[20];
+            if(barometer.hasGrade)snprintf(grade,sizeof grade,"%+.1f%%",barometer.grade);
+            else strcpy(grade,"等待GPS");
+            const char *logText=logState==1?"已写":logState==2?"TF忙":logState==3?"TF不可用":
+                logState==4?"文件失败":logState==5?"写失败":logState==6?"模拟器":"待记录";
+            snprintf(snap.detail,sizeof snap.detail,"估算海拔%.0fm 相对%+.0fm\n垂速%+.1fm/min 坡度%s TF%s",
+                barometer.altitude,barometer.relativeAltitude,barometer.verticalSpeed,grade,logText);
+        }else snprintf(snap.detail,sizeof snap.detail,"BMP390 无有效数据 · TF暂停");
         portENTER_CRITICAL(&guard);latest=snap;portEXIT_CRITICAL(&guard);
         ++rounds;detecting=false;
         if(force)printf("[SENSOR] manual detection complete round=%u\n",rounds.load());

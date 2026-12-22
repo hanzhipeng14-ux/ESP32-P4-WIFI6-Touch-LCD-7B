@@ -204,14 +204,19 @@ class Remote final: public systems::phone::App {
             lv_obj_remove_flag(card,LV_OBJ_FLAG_SCROLLABLE);
             auto name=label(x+18,y+12,titles[i]);
             lv_obj_set_width(name,cardWidth-36);
-            values[i]=label(x+18,y+(lightCard?44:52),"检测中");
+            values[i]=label(x+18,y+(lightCard?44:i==2?38:52),"检测中");
             lv_obj_set_width(values[i],cardWidth-36);
             if(lightCard)lv_obj_set_height(values[i],104);
+            if(i==2){
+                lv_obj_set_height(values[i],50);
+                lv_label_set_long_mode(values[i],LV_LABEL_LONG_MODE_WRAP);
+            }
             lv_obj_set_style_text_color(values[i],lv_color_hex(0x55e2c4),0);
         }
         hint=label(24,530,"");
         lv_obj_set_width(hint,976);
         lv_obj_set_height(hint,60);
+        lv_label_set_long_mode(hint,LV_LABEL_LONG_MODE_WRAP);
         lv_obj_set_style_text_color(hint,lv_color_hex(0xffc574),0);
         page=original;
         diagnostics::Snapshot blank{};
@@ -252,11 +257,10 @@ class Remote final: public systems::phone::App {
             portEXIT_CRITICAL(&diagnostics::guard);
             for(int i=0;i<7;i++)lv_label_set_text(values[i],data.stamp&&esp_timer_get_time()-data.stamp<3500000?data.row[i]:"--");
             if(diagnostics::detecting)lv_label_set_text(values[0],"正在重新检测");
-            else if(!strcmp(data.row[0],"--")&&*data.imuStatus)lv_label_set_text(values[0],data.imuStatus);
             lv_label_set_text(hint,diagnostics::detecting?"正在检测九轴地址及其他已连接传感器":
                 !diagnostics::running?"采样停止，请点重新检测":
                 diagnostics::calibrating?"停车后缓慢转动模块，分别静置六面\n各项最高 3 级，再点校准返回":
-                diagnostics::enableWire?"探头已启用 · 电流按 10 mΩ 换算":"确认 GPIO29 未接 GPS 后启用探头\n电流按 10 mΩ 换算");
+                data.stamp&&esp_timer_get_time()-data.stamp<3500000?data.detail:"传感器数据超时 · 等待重新采样");
             return;
         }
         char buf[256];

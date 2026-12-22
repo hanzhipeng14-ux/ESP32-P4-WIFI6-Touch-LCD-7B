@@ -66,6 +66,12 @@ firmware images differ from CI artifacts.
 | Settings | WLAN scan/connect, sound, display brightness, SNTP time and device information | ESP32-C6 hosted Wi-Fi |
 | AIChats | Network check, Xiaozhi activation, WakeNet wake word, AEC/VAD, Opus uplink/downlink, server transcript and TTS | Wi-Fi, `model`/`storage` images, ES8311, ES7210 |
 
+## BMP390 pressure and TF logging
+
+The Hardware Detection Center keeps the existing hPa value on the first line of the BMP390 card; the second line adds temperature and raw pressure/temperature counts. Its hint area shows standard-pressure altitude estimate, relative height, vertical speed, GPS grade and TF status. Altitude uses `1013.25 hPa` as its reference and relative height starts at the first valid reading after scanning starts. These are estimates, not calibrated absolute altitude; weather pressure changes also affect them. Grade is omitted when GPS is stale or insufficiently accurate.
+
+While the sensor scan task is running, samples append to `/sdcard/p4jk/barometer.csv`: about every 5 seconds while moving and every 60 seconds while stationary or without a valid GPS fix. The CSV includes timestamps (UTC epoch is `0` when system time is unsynchronized, with uptime retained), GPS, pressure, temperature, raw counts and altitude data. If the TF card is missing, busy or a write fails, logging stops with a visible status; records are not buffered in RAM, old files are not automatically deleted, and data is not uploaded to a server.
+
 ## Build
 
 ### Requirements
