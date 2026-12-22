@@ -163,13 +163,13 @@ extern "C" void remote_start() {
 #include "SensorCheck.inc"
 namespace esp_brookesia::apps {
 class Remote final: public systems::phone::App {
-    lv_obj_t *overlay=nullptr,*values[7]{},*hint=nullptr;
+    lv_obj_t *overlay=nullptr,*values[7]{},*hint=nullptr,*p0Back=nullptr,*p0Emphasis=nullptr;
     void stopDetection(){
         if(!diagnostics::tracking)diagnostics::wanted=false;
         diagnostics::enableWire=false;
         diagnostics::calibrating=false;
         if(overlay&&lv_obj_is_valid(overlay))lv_obj_delete(overlay);
-        overlay=nullptr;
+        overlay=p0Back=p0Emphasis=nullptr;
     }
     void detect(){
         if(overlay)return;
@@ -188,7 +188,7 @@ class Remote final: public systems::phone::App {
         button(520,10,138,"九轴校准",[](lv_event_t*){diagnostics::calibrating=!diagnostics::calibrating;});
         button(672,10,160,"启用探头",[](lv_event_t*){diagnostics::enableWire=true;});
         button(846,10,148,"返回",[](lv_event_t*e){static_cast<Remote*>(lv_event_get_user_data(e))->stopDetection();});
-        const char* titles[]={"九轴姿态   BNO055","GPS   RX28 / 9600","气压   BMP390 / 388","车内温湿度   SHT4x","车外温度   DS18B20","环境光   VEML7700","电压与电流   INA226"};
+        const char* titles[]={"九轴姿态   BNO055","GPS   LC76G / 9600","气压   BMP390 / 388","车内温湿度   SHT4x","车外温度   DS18B20","环境光   VEML7700","电压与电流   INA226"};
         const int xs[]={24,516,24,24,354,24,684};
         const int ys[]={80,80,178,336,336,414,336};
         const int widths[]={476,476,976,314,314,976,314};
@@ -203,19 +203,29 @@ class Remote final: public systems::phone::App {
             lv_obj_remove_flag(card,LV_OBJ_FLAG_SCROLLABLE);
             auto name=label(x+18,y+12,titles[i]);
             lv_obj_set_width(name,cardWidth-36);
-            int valueY=y+(i==2?38:i==5?44:i>=3?42:52);
+            if(i==2){
+                lv_obj_set_width(name,150);
+                p0Back=label(x+185,y+10,"P0 1013.25 hPa · 待GNSS");
+                // A one-pixel overprint gives the calibrated baseline a bold appearance.
+                p0Emphasis=label(x+186,y+10,"P0 1013.25 hPa · 待GNSS");
+                lv_obj_set_width(p0Back,cardWidth-220);
+                lv_obj_set_width(p0Emphasis,cardWidth-220);
+                lv_obj_set_style_text_color(p0Back,lv_color_hex(0xffd166),0);
+                lv_obj_set_style_text_color(p0Emphasis,lv_color_hex(0xffd166),0);
+            }
+            int valueY=y+(i==2?40:i==5?44:i>=3?42:52);
             values[i]=label(x+18,valueY,"检测中");
             lv_obj_set_width(values[i],cardWidth-36);
             if(i==5)lv_obj_set_height(values[i],104);
             if(i==2){
-                lv_obj_set_height(values[i],50);
+                lv_obj_set_height(values[i],54);
                 lv_label_set_long_mode(values[i],LV_LABEL_LONG_MODE_WRAP);
             }
             lv_obj_set_style_text_color(values[i],lv_color_hex(0x55e2c4),0);
         }
-        hint=label(42,268,"");
+        hint=label(42,272,"");
         lv_obj_set_width(hint,940);
-        lv_obj_set_height(hint,54);
+        lv_obj_set_height(hint,52);
         lv_label_set_long_mode(hint,LV_LABEL_LONG_MODE_WRAP);
         lv_obj_set_style_text_color(hint,lv_color_hex(0xffc574),0);
         page=original;
@@ -255,12 +265,28 @@ class Remote final: public systems::phone::App {
             portENTER_CRITICAL(&diagnostics::guard);
             data=diagnostics::latest;
             portEXIT_CRITICAL(&diagnostics::guard);
-            for(int i=0;i<7;i++)lv_label_set_text(values[i],data.stamp&&esp_timer_get_time()-data.stamp<3500000?data.row[i]:"--");
+            const bool fresh=data.stamp&&esp_timer_get_time()-data.stamp<3500000;
+            for(int i=0;i<7;i++){
+                const char *text=fresh?data.row[i]:"--";
+                if(i==2&&fresh){
+                    const char *separator=strchr(data.row[2],'\n');
+                    if(separator){
+                        char baseline[64];
+                        size_t length=std::min(size_t(separator-data.row[2]),sizeof(baseline)-1);
+                        memcpy(baseline,data.row[2],length);
+                        baseline[length]=0;
+                        lv_label_set_text(p0Back,baseline);
+                        lv_label_set_text(p0Emphasis,baseline);
+                        text=separator+1;
+                    }
+                }
+                lv_label_set_text(values[i],text);
+            }
             if(diagnostics::detecting)lv_label_set_text(values[0],"正在重新检测");
             lv_label_set_text(hint,diagnostics::detecting?"正在检测九轴地址及其他已连接传感器":
                 !diagnostics::running?"采样停止，请点重新检测":
                 diagnostics::calibrating?"停车后缓慢转动模块，分别静置六面\n各项最高 3 级，再点校准返回":
-                data.stamp&&esp_timer_get_time()-data.stamp<3500000?data.detail:"传感器数据超时 · 等待重新采样");
+                fresh?data.detail:"传感器数据超时 · 等待重新采样");
             return;
         }
         char buf[256];
