@@ -172,11 +172,16 @@ struct ExternalDevice {
     }
 };
 static bool heading(ExternalDevice &d,char *s,bool force){
-    uint8_t id,mode,b[6],cal,sys;
+    uint8_t ids[4],mode,b[6],cal,sys;
     bool announce=force||!d.online;
-    if(!d.read(0,&id,1))return false;
-    if(announce||id!=0xa0)printf("[BNO055] addr=0x%02X CHIP_ID=0x%02X\n",unsigned(d.addr),unsigned(id));
-    if(id!=0xa0){
+    if(!d.read(0,ids,sizeof ids))return false;
+    bool idsMatch=ids[0]==0xa0&&ids[1]==0xfb&&ids[2]==0x32&&ids[3]==0x0f;
+    if(announce||!idsMatch)
+        printf("[BNO055] addr=0x%02X IDs expected=A0/FB/32/0F actual=%02X/%02X/%02X/%02X\n",
+            unsigned(d.addr),unsigned(ids[0]),unsigned(ids[1]),unsigned(ids[2]),unsigned(ids[3]));
+    if(!idsMatch){
+        snprintf(s,100,"地址%02X ID期望A0/FB/32/0F 实测%02X/%02X/%02X/%02X",
+            unsigned(d.addr),unsigned(ids[0]),unsigned(ids[1]),unsigned(ids[2]),unsigned(ids[3]));
         d.online=false;d.next=esp_timer_get_time()+30000000LL;return false;
     }
     if(!d.read(0x3d,&mode,1))return false;
@@ -492,7 +497,8 @@ static void scan(){
                     snprintf(imuStatus,sizeof imuStatus,"九轴已识别 0x%02X",unsigned(dev->addr));
                     found=true;break;
                 }
-                if(dev->online)snprintf(imuStatus,sizeof imuStatus,"0x%02X 应答，芯片或融合未就绪",unsigned(dev->addr));
+                if(snap.row[0][0])snprintf(imuStatus,sizeof imuStatus,"%s",snap.row[0]);
+                else if(dev->online)snprintf(imuStatus,sizeof imuStatus,"0x%02X 应答，芯片或融合未就绪",unsigned(dev->addr));
                 else if(!imu28.online&&!imu29.online&&!imu49.online)
                     strcpy(imuStatus,"0x28 / 0x29 / 0x49 无有效数据");
             }

@@ -66,6 +66,10 @@ firmware images differ from CI artifacts.
 | Settings | WLAN scan/connect, sound, display brightness, SNTP time and device information | ESP32-C6 hosted Wi-Fi |
 | AIChats | Network check, Xiaozhi activation, WakeNet wake word, AEC/VAD, Opus uplink/downlink, server transcript and TTS | Wi-Fi, `model`/`storage` images, ES8311, ES7210 |
 
+## BNO055 ID diagnostics
+
+The Hardware Detection Center reads registers `0x00–0x03` and expects `A0/FB/32/0F` for CHIP/ACC/MAG/GYR IDs. It displays the values when they differ and does not configure NDOF unless all match. An I²C read failure is reported separately from an ID mismatch. Matching IDs indicate the expected register response, but do not by themselves prove Bosch authenticity.
+
 ## BMP390 pressure and TF logging
 
 The Hardware Detection Center shows a highlighted P0 baseline in the BMP390 card, along with pressure, temperature, estimated altitude, relative height, vertical speed, grade and TF status. The LC76G NMEA GGA MSL altitude calibrates P0 only with a valid fix, at least 6 satellites, HDOP no greater than 1.5 and 10 seconds of continuous good samples. P0 is inferred from pressure and GNSS altitude, then low-pass filtered with an approximately 5-minute time constant; it freezes when GNSS is lost. Before the first good fix, the temporary baseline is `1013.25 hPa`. P0 compensates for slow weather-pressure changes; during a tunnel/bridge GNSS outage, BMP390 pressure changes can still indicate short-term climbing or descending. Prolonged GNSS outages can still accumulate weather-related drift, so altitude remains an estimate, not a substitute for GNSS altitude.
