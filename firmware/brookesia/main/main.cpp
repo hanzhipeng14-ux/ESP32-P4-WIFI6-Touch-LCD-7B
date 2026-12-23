@@ -29,6 +29,7 @@
 #include "esp_timer.h"
 #include "nvs_flash.h"
 #include <cstdio>
+#include <cstring>
 
 #include "board.h"
 #include "board_wifi.h"
@@ -121,6 +122,209 @@ static void log_memory_snapshot(const char *stage)
     log_heap_caps_snapshot(stage, "PSRAM", MALLOC_CAP_SPIRAM);
 }
 
+/* 把任务名转成日志里可安全解析的标识：非字母数字替换为下划线。 */
+static void diag_copy_task_name(char *dst, size_t size, const char *src)
+{
+    if (size == 0) {
+        return;
+    }
+    if (src == nullptr || src[0] == '\0') {
+        src = "unnamed";
+    }
+    size_t i = 0;
+    for (; i + 1 < size && src[i] != '\0'; ++i) {
+        const char c = src[i];
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+        dst[i] = ok ? c : '_';
+    }
+    dst[i] = '\0';
+}
+
+/* 内存分配失败回调：只记录一行并打印，带重入保护，避免 printf 失败时递归。 */
+static void log_alloc_failure(size_t size, uint32_t caps, const char *function_name)
+{
+    static std::atomic<bool> in_hook{false};
+    if (in_hook.exchange(true)) {
+        return;
+    }
+
+    const bool spiram = (caps & MALLOC_CAP_SPIRAM) != 0;
+    const uint32_t pool_caps = spiram ? MALLOC_CAP_SPIRAM : MALLOC_CAP_INTERNAL;
+    const char *pool = (caps & MALLOC_CAP_SPIRAM) ? "SPIRAM"
+                       : ((caps & MALLOC_CAP_DMA) ? "DMA" : ((caps & MALLOC_CAP_INTERNAL) ? "INTERNAL" : "OTHER"));
+    char caps_text[40];
+    std::snprintf(caps_text, sizeof(caps_text), "%s(0x%x)", pool, static_cast<unsigned>(caps));
+    char task_name[32];
+    diag_copy_task_name(task_name, sizeof(task_name), pcTaskGetName(nullptr));
+
+    std::printf(
+        "[P4-DIAG][mem] size=%u caps=%s free=%u largest=%u task=%s fn=%s\r\n",
+        static_cast<unsigned>(size),
+        caps_text,
+        static_cast<unsigned>(heap_caps_get_free_size(pool_caps)),
+        static_cast<unsigned>(heap_caps_get_largest_free_block(pool_caps)),
+        task_name,
+        function_name ? function_name : "?");
+    in_hook.store(false);
+}
+
+/*
+ * 系统级 CPU 与任务栈汇总（[P4-DIAG][cpu] + [P4-MEM][stack]），供电脑端监控器解析。
+ * 依赖 FreeRTOS 运行时间统计（sdkconfig.defaults 已开启）；用前后两次采样差值计算
+ * 周期内的空闲率和占用最高任务，避免计数器回绕影响。每 5 秒调用一次。
+ */
+struct TaskRunSample {
+    uint32_t number;
+    uint32_t run;
+};
+#if (configGENERATE_RUN_TIME_STATS == 1)
+static TaskRunSample s_prev_task_run[64];
+static size_t s_prev_task_run_count = 0;
+static uint32_t s_prev_total_run = 0;
+static bool s_prev_total_valid = false;
+static unsigned s_stack_print_countdown = 0;
+#endif
+
+static void log_cpu_diag(const char *stage)
+{
+#if (configGENERATE_RUN_TIME_STATS == 1)
+    const UBaseType_t task_count = uxTaskGetNumberOfTasks();
+    const UBaseType_t capacity = task_count + 4;
+    TaskStatus_t *status = static_cast<TaskStatus_t *>(
+        heap_caps_malloc(sizeof(TaskStatus_t) * capacity, MALLOC_CAP_INTERNAL));
+    if (status == nullptr) {
+        std::printf("[P4-DIAG][cpu] stage=%s task_count=%u sample_failed=1\r\n",
+                    stage, static_cast<unsigned>(task_count));
+        return;
+    }
+
+    configRUN_TIME_COUNTER_TYPE total = 0;
+    const UBaseType_t filled = uxTaskGetSystemState(status, capacity, &total);
+    const uint32_t total_now = static_cast<uint32_t>(total);
+    const uint32_t dt = s_prev_total_valid ? (total_now - s_prev_total_run) : 0;
+
+    /* 任务栈明细每 6 次采样（约 30 秒）输出一轮，避免每 5 秒刷出几十行串口日志。 */
+    const bool print_stacks = (s_stack_print_countdown == 0);
+    s_stack_print_countdown = print_stacks ? 5 : (s_stack_print_countdown - 1);
+
+    uint64_t idle_delta = 0;
+    uint32_t top_delta[3] = {0, 0, 0};
+    char top_name[3][24] = {{0}, {0}, {0}};
+    const char *min_stack_name = nullptr;
+    unsigned min_stack_free = 0;
+
+    for (UBaseType_t i = 0; i < filled; ++i) {
+        const TaskStatus_t &task = status[i];
+        const char *name = task.pcTaskName[0] ? task.pcTaskName : "unnamed";
+        const unsigned stack_free = static_cast<unsigned>(task.usStackHighWaterMark);
+
+        if (print_stacks) {
+            char safe_name[32];
+            diag_copy_task_name(safe_name, sizeof(safe_name), name);
+            std::printf("[P4-MEM][stack] %s_free=%u bytes\r\n", safe_name, stack_free);
+        }
+        if (min_stack_name == nullptr || stack_free < min_stack_free) {
+            min_stack_name = name;
+            min_stack_free = stack_free;
+        }
+
+        uint32_t delta = 0;
+        if (s_prev_total_valid) {
+            for (size_t p = 0; p < s_prev_task_run_count; ++p) {
+                if (s_prev_task_run[p].number == static_cast<uint32_t>(task.xTaskNumber)) {
+                    delta = static_cast<uint32_t>(task.ulRunTimeCounter) - s_prev_task_run[p].run;
+                    break;
+                }
+            }
+        }
+        if (std::strncmp(name, "IDLE", 4) == 0) {
+            idle_delta += delta;
+            continue;
+        }
+        if (delta > top_delta[0] || delta > top_delta[1] || delta > top_delta[2]) {
+            const int pos = (delta > top_delta[0]) ? 0 : ((delta > top_delta[1]) ? 1 : 2);
+            for (int k = 2; k > pos; --k) {
+                top_delta[k] = top_delta[k - 1];
+                std::strncpy(top_name[k], top_name[k - 1], sizeof(top_name[k]) - 1);
+                top_name[k][sizeof(top_name[k]) - 1] = '\0';
+            }
+            top_delta[pos] = delta;
+            diag_copy_task_name(top_name[pos], sizeof(top_name[pos]), name);
+        }
+    }
+
+    /* 保存本次采样，供下一次计算差值。 */
+    s_prev_task_run_count = (filled < std::size(s_prev_task_run)) ? filled : std::size(s_prev_task_run);
+    for (size_t p = 0; p < s_prev_task_run_count; ++p) {
+        s_prev_task_run[p].number = static_cast<uint32_t>(status[p].xTaskNumber);
+        s_prev_task_run[p].run = static_cast<uint32_t>(status[p].ulRunTimeCounter);
+    }
+    s_prev_total_run = total_now;
+    s_prev_total_valid = true;
+
+    char min_name[32] = "-";
+    if (min_stack_name != nullptr) {
+        diag_copy_task_name(min_name, sizeof(min_name), min_stack_name);
+    }
+
+    if (dt == 0) {
+        /* 首次采样只有任务数量与最低栈余量，任务占用与空闲率等下一次再算。 */
+        std::printf("[P4-DIAG][cpu] stage=%s task_count=%u stk_min=%s:%u\r\n",
+                    stage, static_cast<unsigned>(task_count), min_name, min_stack_free);
+        heap_caps_free(status);
+        return;
+    }
+
+    const uint64_t capacity_us = static_cast<uint64_t>(dt) * CONFIG_FREERTOS_NUMBER_OF_CORES;
+    const unsigned idle_permille = static_cast<unsigned>((idle_delta * 1000ULL) / capacity_us);
+    char top_text[3][40];
+    for (int k = 0; k < 3; ++k) {
+        if (top_delta[k] == 0) {
+            top_text[k][0] = '\0';
+            continue;
+        }
+        const unsigned permille = static_cast<unsigned>((static_cast<uint64_t>(top_delta[k]) * 1000ULL) / capacity_us);
+        std::snprintf(top_text[k], sizeof(top_text[k]), "%s:%u.%u%%",
+                      top_name[k][0] ? top_name[k] : "?", permille / 10, permille % 10);
+    }
+
+    std::printf("[P4-DIAG][cpu] stage=%s idle_pct=%u.%u task_count=%u stk_min=%s:%u",
+                stage, idle_permille / 10, idle_permille % 10,
+                static_cast<unsigned>(task_count), min_name, min_stack_free);
+    for (int k = 0; k < 3; ++k) {
+        if (top_text[k][0] != '\0') {
+            std::printf(" top%d=%s", k + 1, top_text[k]);
+        }
+    }
+    std::printf("\r\n");
+    heap_caps_free(status);
+#else
+    (void)stage;
+#endif
+}
+
+static const char *reset_reason_name(esp_reset_reason_t reason)
+{
+    switch (reason) {
+    case ESP_RST_POWERON:   return "POWERON";
+    case ESP_RST_EXT:       return "EXT";
+    case ESP_RST_SW:        return "SW";
+    case ESP_RST_PANIC:     return "PANIC";
+    case ESP_RST_INT_WDT:   return "INT_WDT";
+    case ESP_RST_TASK_WDT:  return "TASK_WDT";
+    case ESP_RST_WDT:       return "WDT";
+    case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+    case ESP_RST_BROWNOUT:  return "BROWNOUT";
+    case ESP_RST_SDIO:      return "SDIO";
+    case ESP_RST_USB:       return "USB";
+    case ESP_RST_JTAG:      return "JTAG";
+    case ESP_RST_EFUSE:     return "EFUSE";
+    case ESP_RST_PWR_GLITCH:return "PWR_GLITCH";
+    case ESP_RST_CPU_LOCKUP:return "CPU_LOCKUP";
+    default:                return "UNKNOWN";
+    }
+}
+
 /*
  * 系统级监控汇总（[P4-DIAG][sys]），供电脑端监控器解析。
  * 只读取缓存值，不会阻塞 Wi-Fi 或协处理器通信。
@@ -139,7 +343,7 @@ static void log_system_diag(const char *stage)
     std::printf(
         "[P4-DIAG][sys] stage=%s int_free=%u int_largest=%u int_min=%u "
         "dma_free=%u psram_free=%u psram_largest=%u psram_min=%u "
-        "wifi_link=%d rssi=%d c6_chip=%s c6_valid=%u c6_fw=%u.%u.%u uptime_ms=%llu\r\n",
+        "wifi_link=%d rssi=%d c6_chip=%s c6_valid=%u c6_fw=%u.%u.%u uptime_ms=%llu rst=%s\r\n",
         stage,
         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
         static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
@@ -155,7 +359,8 @@ static void log_system_diag(const char *stage)
         static_cast<unsigned>(copro.major),
         static_cast<unsigned>(copro.minor),
         static_cast<unsigned>(copro.patch),
-        static_cast<unsigned long long>(esp_timer_get_time() / 1000));
+        static_cast<unsigned long long>(esp_timer_get_time() / 1000),
+        reset_reason_name(esp_reset_reason()));
 }
 
 extern "C" void app_main(void)
@@ -165,7 +370,9 @@ extern "C" void app_main(void)
     esp_log_level_set("esp_mcp_mgr", ESP_LOG_WARN);
 
     if (EXAMPLE_SHOW_MEM_INFO_LOG) log_memory_snapshot("app_main");
-    ESP_UTILS_LOGI("Reset reason: %d", static_cast<int>(esp_reset_reason()));
+    const esp_reset_reason_t reset_reason = esp_reset_reason();
+    ESP_UTILS_LOGI("Reset reason: %d (%s)", static_cast<int>(reset_reason), reset_reason_name(reset_reason));
+    heap_caps_register_failed_alloc_callback(log_alloc_failure);
     ESP_UTILS_LOGI("Display ESP-Brookesia phone demo");
 
     lv_display_t *disp = board_display_start();
@@ -387,11 +594,12 @@ extern "C" void app_main(void)
 
     if (EXAMPLE_SHOW_MEM_INFO_LOG) log_memory_snapshot("startup_complete");
     log_system_diag("startup_complete");
+    log_cpu_diag("startup_complete");
 
     if constexpr(EXAMPLE_SHOW_MEM_INFO) {
         esp_utils::thread_config_guard thread_config({
             .name = "mem_info",
-            .stack_size = 4096,
+            .stack_size = 6144,
         });
         boost::thread([ = ]() {
             size_t internal_free = 0;
@@ -407,6 +615,7 @@ extern "C" void app_main(void)
                 if (EXAMPLE_SHOW_MEM_INFO_LOG) {
                     log_memory_snapshot("periodic");
                     log_system_diag("periodic");
+                    log_cpu_diag("periodic");
                     ESP_UTILS_LOGI(
                         "[MEM][periodic] mem_info_stack_free=%u bytes",
                         static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr))

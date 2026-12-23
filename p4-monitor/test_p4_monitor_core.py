@@ -96,6 +96,86 @@ class MonitorModelTests(unittest.TestCase):
         self.assertEqual(model.pools, {})
         self.assertTrue(model.history[-1][1] is None)
 
+    def test_freshness_three_states(self):
+        model = MonitorModel()
+        self.assertEqual(model.freshness(None, "sys"), ("当前固件未提供", "missing"))
+        now = datetime(2026, 12, 23, 12, 0, 10)
+        updated = datetime(2026, 12, 23, 12, 0, 0)
+        self.assertEqual(model.freshness(updated, "sys", now=now), ("正常", "ok"))
+        old = datetime(2026, 12, 23, 11, 59, 0)
+        text, level = model.freshness(old, "sys", now=now)
+        self.assertEqual(level, "stale")
+        self.assertIn("过期", text)
+
+    def test_capture_break_records_and_breaks_trend(self):
+        model = MonitorModel()
+        model.start_connection()
+        model.ingest("[MEM][periodic] PSRAM bytes free=1000 min=900 largest=800 total=2000")
+        self.assertEqual(len(model.capture_breaks), 0)
+        model.mark_disconnected()
+        self.assertEqual(len(model.capture_breaks), 1)
+        self.assertEqual(model.capture_breaks[-1][1], "串口断开")
+        self.assertTrue(model.history[-1][1] is None)
+
+    def test_parses_diag_sections(self):
+        model = MonitorModel()
+        model.ingest(
+            "[P4-DIAG][sys] stage=periodic int_free=200000 int_largest=100000 int_min=190000 "
+            "dma_free=90000 psram_free=10000000 psram_largest=9000000 psram_min=9800000 "
+            "wifi_link=3 rssi=-60 c6_chip=esp32c6 c6_valid=1 c6_fw=1.2.3 uptime_ms=123456 "
+            "rst=TASK_WDT"
+        )
+        model.ingest(
+            "[P4-DIAG][cpu] stage=periodic idle_pct=87.5 task_count=14 stk_min=mem_info:1540 "
+            "top1=LVGL:1.2% top2=cruise_io:0.8%"
+        )
+        model.ingest("[P4-DIAG][map] action=release freed_bytes=4194304")
+        model.ingest("[P4-DIAG][app] name=Cruise action=run id=3 us=8800")
+        model.ingest("[P4-DIAG][stage] tag=cruise.fetch.http app=Cruise id=3 us=120000")
+        model.ingest("[P4-DIAG][stage] tag=cruise.fetch.http app=Cruise id=3 us=240000")
+        model.ingest("[P4-DIAG][mem] size=131072 caps=SPIRAM free=1000 largest=500 task=cruise_io")
+        self.assertEqual(model.diag_sys["int_free"], 200000)
+        self.assertEqual(model.diag_sys["_stage"], "periodic")
+        self.assertEqual(model.diag_sys["rst"], "TASK_WDT")
+        self.assertEqual(model.diag_cpu["idle_pct"], 87.5)
+        self.assertEqual(model.diag_cpu["stk_min"], "mem_info:1540")
+        self.assertEqual(model.diag_cpu["top1"], "LVGL:1.2%")
+        self.assertEqual(model.diag_map["freed_bytes"], 4194304)
+        self.assertEqual(model.app_events[-1]["action"], "run")
+        summary = model.stage_summary("cruise.fetch.http")
+        self.assertEqual(summary["count"], 2)
+        self.assertEqual(summary["avg_us"], 180000)
+        self.assertEqual(summary["max_us"], 240000)
+        self.assertEqual(model.mem_failure_count, 1)
+        self.assertEqual(model.mem_failures[-1]["size"], 131072)
+        self.assertEqual(model.events[-1][1], "错误")
+
+    def test_first_cpu_sample_without_idle_pct_and_stack_window(self):
+        model = MonitorModel()
+        model.ingest("[P4-DIAG][cpu] stage=startup_complete task_count=12 stk_min=IDLE0:1200")
+        self.assertNotIn("idle_pct", model.diag_cpu)
+        self.assertEqual(model.diag_cpu["stk_min"], "IDLE0:1200")
+        now = datetime(2026, 12, 23, 12, 0, 35)
+        updated = datetime(2026, 12, 23, 12, 0, 0)
+        # 任务栈约 30 秒刷新一次，35 秒时仍在 stack 窗口内，但已超过 sys 窗口。
+        self.assertEqual(model.freshness(updated, "stack", now=now), ("正常", "ok"))
+        self.assertEqual(model.freshness(updated, "sys", now=now)[1], "stale")
+
+    def test_pool_warning_reports_threshold_source(self):
+        from p4_monitor_core import pool_warning
+
+        psram_ok = {"free": 20 * 1024 * 1024, "largest": 10 * 1024 * 1024, "total": 32 * 1024 * 1024}
+        warn, note = pool_warning("PSRAM", psram_ok)
+        self.assertFalse(warn)
+        self.assertIn("cacheReserveLow", note)
+        psram_low = {"free": 1024 * 1024, "largest": 1024 * 1024, "total": 32 * 1024 * 1024}
+        warn, _note = pool_warning("PSRAM", psram_low)
+        self.assertTrue(warn)
+        internal = {"free": 100, "largest": 80, "total": 1000}
+        warn, note = pool_warning("INTERNAL", internal)
+        self.assertTrue(warn)
+        self.assertIn("监控器经验阈值", note)
+
 
 if __name__ == "__main__":
     unittest.main()

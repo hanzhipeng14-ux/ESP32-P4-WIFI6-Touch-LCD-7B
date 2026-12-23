@@ -21,6 +21,11 @@ CRUISE_PATTERN = re.compile(
     r"psram_free=(?P<psram_free>\d+)\s+largest=(?P<largest>\d+)"
 )
 
+DIAG_LINE_PATTERN = re.compile(
+    r"\[P4-DIAG\]\[(?P<section>sys|cpu|map|app|stage|mem)\]\s+(?P<body>.+?)\s*$"
+)
+KEY_VALUE_PATTERN = re.compile(r"(?P<key>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>[^\s]+)")
+
 ERROR_TERMS = (
     "panic",
     "guru meditation",
@@ -40,6 +45,27 @@ ERROR_TERMS = (
 WARNING_TERMS = ("warning", " warn", " w (", "retry", "重试", "警告", "丢弃")
 ROM_RESET_PATTERN = re.compile(r"\brst:", re.IGNORECASE)
 FIRMWARE_RESET_PATTERN = re.compile(r"\bReset reason:", re.IGNORECASE)
+
+# 判定“过期”的时间窗（秒）。来自固件的周期输出间隔：
+# [P4-DIAG][sys] 与 [P4-DIAG][cpu] 每 5 秒、任务栈明细约 30 秒、Cruise 内存每 5 秒、地图阶段按需触发。
+FRESHNESS_WINDOWS = {
+    "sys": 15.0,
+    "cpu": 20.0,
+    "stack": 45.0,
+    "cruise": 20.0,
+    "map": 120.0,
+    "stage": 180.0,
+}
+
+# 告警阈值与来源，避免把监控器经验值当成固件阈值。
+THRESHOLD_NOTES = {
+    "INTERNAL": "已用 ≥ 75% 告警：监控器经验阈值，固件未定义此项",
+    "DMA": "已用 ≥ 75% 告警：监控器经验阈值，固件未定义此项",
+    "PSRAM": "空闲 < 8 MiB + 128 KiB 或最大连续块 < 256 KiB 告警：来源固件 Cruise cacheReserveLow()",
+}
+PSRAM_RESERVE_BYTES = 8 * 1024 * 1024
+PSRAM_TILE_BYTES = 131072
+PSRAM_LARGEST_MIN = 262144
 
 
 def classify_line(line):
@@ -63,6 +89,26 @@ def format_bytes(value):
     if value >= 1024:
         return "{:.1f} KiB".format(value / 1024)
     return "{} B".format(value)
+
+
+def parse_key_values(body):
+    result = {}
+    for match in KEY_VALUE_PATTERN.finditer(body):
+        result[match.group("key")] = match.group("value")
+    return result
+
+
+def to_number(text):
+    if text is None:
+        return None
+    try:
+        return int(text)
+    except (TypeError, ValueError):
+        pass
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return text
 
 
 class SerialLineFramer:
@@ -95,7 +141,7 @@ class SerialLineFramer:
 
 
 class MonitorModel:
-    def __init__(self, history_limit=180, event_limit=500):
+    def __init__(self, history_limit=180, event_limit=500, break_limit=200, app_event_limit=200):
         self.pools = {}
         self.pool_updated_at = {}
         self.stacks = {}
@@ -106,18 +152,44 @@ class MonitorModel:
         self.cruise_updated_at = None
         self.map_http_used = None
         self.map_http_updated_at = None
+        self.diag_sys = {}
+        self.diag_sys_at = None
+        self.diag_cpu = {}
+        self.diag_cpu_at = None
+        self.diag_map = {}
+        self.diag_map_at = None
+        self.stages = {}
+        self.mem_failures = deque(maxlen=50)
+        self.mem_failure_count = 0
+        self.app_events = deque(maxlen=app_event_limit)
+        self.capture_breaks = deque(maxlen=break_limit)
         self.events = deque(maxlen=event_limit)
         self.history = deque(maxlen=history_limit)
         self.connected = False
         self.boot_number = 0
         self._awaiting_firmware_reset_reason = False
 
+    # ---------- 采集完整性与新鲜度 ----------
+    def note_break(self, reason, received_at=None):
+        received_at = received_at or datetime.now()
+        self.capture_breaks.append((received_at, reason))
+        self.history.append((received_at, None))
+
+    def freshness(self, updated_at, kind, now=None):
+        """返回 (显示文字, 等级)。等级：ok 正常 / stale 过期 / missing 当前固件未提供。"""
+        if updated_at is None:
+            return ("当前固件未提供", "missing")
+        now = now or datetime.now()
+        age = max(0.0, (now - updated_at).total_seconds())
+        window = FRESHNESS_WINDOWS.get(kind, 30.0)
+        if age > window:
+            return ("过期（{:.0f} 秒前）".format(age), "stale")
+        return ("正常", "ok")
+
     def _expire_current(self, received_at=None):
         received_at = received_at or datetime.now()
         if not (self.pools or self.stacks or self.cruise or self.mem_info_stack_free is not None):
             return
-        for item in self.events:
-            pass
         self.events.append((received_at, "警告", "上一段 P4 数据已过期"))
         self.pools = {}
         self.pool_updated_at = {}
@@ -129,6 +201,13 @@ class MonitorModel:
         self.cruise_updated_at = None
         self.map_http_used = None
         self.map_http_updated_at = None
+        self.diag_sys = {}
+        self.diag_sys_at = None
+        self.diag_cpu = {}
+        self.diag_cpu_at = None
+        self.diag_map = {}
+        self.diag_map_at = None
+        self.stages = {}
         self.history.append((received_at, None))
 
     def start_connection(self, received_at=None):
@@ -140,10 +219,12 @@ class MonitorModel:
     def mark_disconnected(self, received_at=None):
         if self.connected:
             self._expire_current(received_at)
+            self.note_break("串口断开", received_at)
         self.connected = False
 
     def _begin_boot(self, received_at):
         self._expire_current(received_at)
+        self.note_break("设备重启", received_at)
         self.boot_number += 1
         self.events.append(
             (received_at, "警告", "设备启动分段 #{}".format(self.boot_number))
@@ -208,10 +289,115 @@ class MonitorModel:
             }
             self.cruise_updated_at = received_at
 
+        diag_match = DIAG_LINE_PATTERN.search(line)
+        if diag_match:
+            self._ingest_diag(
+                diag_match.group("section"), diag_match.group("body"), received_at, severity
+            )
+
         return severity
+
+    def _ingest_diag(self, section, body, received_at, severity):
+        fields = parse_key_values(body)
+        if section == "sys":
+            self.diag_sys = {key: to_number(value) for key, value in fields.items()}
+            self.diag_sys["_stage"] = self.diag_sys.pop("stage", "") or ""
+            self.diag_sys_at = received_at
+        elif section == "cpu":
+            self.diag_cpu = {key: to_number(value) for key, value in fields.items()}
+            self.diag_cpu_at = received_at
+        elif section == "map":
+            self.diag_map = {key: to_number(value) for key, value in fields.items()}
+            self.diag_map_at = received_at
+        elif section == "app":
+            action = fields.get("action", "?")
+            name = fields.get("name", "?")
+            micros = to_number(fields.get("us"))
+            self.app_events.append(
+                {
+                    "at": received_at,
+                    "name": name,
+                    "action": action,
+                    "id": to_number(fields.get("id")),
+                    "us": micros,
+                    "severity": severity,
+                }
+            )
+        elif section == "stage":
+            tag = fields.get("tag", "?")
+            micros = to_number(fields.get("us"))
+            entry = self.stages.get(tag)
+            if entry is None:
+                entry = {
+                    "tag": tag,
+                    "count": 0,
+                    "sum_us": 0,
+                    "min_us": None,
+                    "max_us": None,
+                    "last_us": None,
+                }
+                self.stages[tag] = entry
+            if isinstance(micros, (int, float)):
+                entry["count"] += 1
+                entry["sum_us"] += micros
+                entry["last_us"] = micros
+                entry["max_us"] = micros if entry["max_us"] is None else max(entry["max_us"], micros)
+                entry["min_us"] = micros if entry["min_us"] is None else min(entry["min_us"], micros)
+            entry["app"] = fields.get("app", entry.get("app", "-"))
+            entry["updated_at"] = received_at
+        elif section == "mem":
+            size = to_number(fields.get("size"))
+            caps = fields.get("caps", "?")
+            self.mem_failure_count += 1
+            self.mem_failures.append(
+                {
+                    "at": received_at,
+                    "size": size,
+                    "caps": caps,
+                    "task": fields.get("task", "?"),
+                    "free": to_number(fields.get("free")),
+                    "largest": to_number(fields.get("largest")),
+                }
+            )
+            self.events.append(
+                (
+                    received_at,
+                    "错误",
+                    "内存分配失败：请求 {} 字节 caps={} free={} largest={}".format(
+                        size, caps, fields.get("free", "?"), fields.get("largest", "?")
+                    ),
+                )
+            )
+
+    def stage_summary(self, tag):
+        entry = self.stages.get(tag)
+        if not entry or not entry["count"]:
+            return None
+        return {
+            "tag": tag,
+            "count": entry["count"],
+            "last_us": entry["last_us"],
+            "avg_us": entry["sum_us"] / float(entry["count"]),
+            "max_us": entry["max_us"],
+            "min_us": entry["min_us"],
+            "app": entry.get("app", "-"),
+            "updated_at": entry.get("updated_at"),
+        }
 
 
 def used_percent(pool):
     if not pool or pool["total"] <= 0:
         return None
     return max(0.0, min(100.0, (pool["total"] - pool["free"]) * 100.0 / pool["total"]))
+
+
+def pool_warning(pool_name, pool):
+    """按来源明确的阈值判断是否需要告警，返回 (是否告警, 阈值说明)。"""
+    if not pool:
+        return (False, THRESHOLD_NOTES.get(pool_name, ""))
+    if pool_name == "PSRAM":
+        low = pool["free"] < PSRAM_RESERVE_BYTES + PSRAM_TILE_BYTES or pool["largest"] < PSRAM_LARGEST_MIN
+        return (low, THRESHOLD_NOTES["PSRAM"])
+    percent = used_percent(pool)
+    warn = percent is not None and percent >= 75.0
+    return (warn, THRESHOLD_NOTES.get(pool_name, ""))
