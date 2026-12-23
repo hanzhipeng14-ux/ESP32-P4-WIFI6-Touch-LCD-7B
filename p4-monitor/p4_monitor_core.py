@@ -38,6 +38,8 @@ ERROR_TERMS = (
     "可用内存不足",
 )
 WARNING_TERMS = ("warning", " warn", " w (", "retry", "重试", "警告", "丢弃")
+ROM_RESET_PATTERN = re.compile(r"\brst:", re.IGNORECASE)
+FIRMWARE_RESET_PATTERN = re.compile(r"\bReset reason:", re.IGNORECASE)
 
 
 def classify_line(line):
@@ -63,6 +65,35 @@ def format_bytes(value):
     return "{} B".format(value)
 
 
+class SerialLineFramer:
+    def __init__(self, max_line_bytes=8192):
+        if max_line_bytes < 1:
+            raise ValueError("max_line_bytes must be positive")
+        self.max_line_bytes = max_line_bytes
+        self._partial = bytearray()
+        self._discarding = False
+
+    def feed(self, chunk):
+        records = []
+        for value in chunk:
+            if self._discarding:
+                if value == 0x0A:
+                    self._discarding = False
+                continue
+            if value == 0x0A:
+                if self._partial.endswith(b"\r"):
+                    del self._partial[-1]
+                records.append(("line", self._partial.decode("utf-8", errors="replace")))
+                self._partial.clear()
+            elif len(self._partial) >= self.max_line_bytes:
+                self._partial.clear()
+                self._discarding = True
+                records.append(("overlong", self.max_line_bytes))
+            else:
+                self._partial.append(value)
+        return records
+
+
 class MonitorModel:
     def __init__(self, history_limit=180, event_limit=500):
         self.pools = {}
@@ -77,11 +108,60 @@ class MonitorModel:
         self.map_http_updated_at = None
         self.events = deque(maxlen=event_limit)
         self.history = deque(maxlen=history_limit)
+        self.connected = False
+        self.boot_number = 0
+        self._awaiting_firmware_reset_reason = False
+
+    def _expire_current(self, received_at=None):
+        received_at = received_at or datetime.now()
+        if not (self.pools or self.stacks or self.cruise or self.mem_info_stack_free is not None):
+            return
+        for item in self.events:
+            pass
+        self.events.append((received_at, "警告", "上一段 P4 数据已过期"))
+        self.pools = {}
+        self.pool_updated_at = {}
+        self.stacks = {}
+        self.stack_updated_at = {}
+        self.mem_info_stack_free = None
+        self.mem_info_stack_updated_at = None
+        self.cruise = {}
+        self.cruise_updated_at = None
+        self.map_http_used = None
+        self.map_http_updated_at = None
+        self.history.append((received_at, None))
+
+    def start_connection(self, received_at=None):
+        if self.connected:
+            self._expire_current(received_at)
+        self.connected = True
+        self._awaiting_firmware_reset_reason = False
+
+    def mark_disconnected(self, received_at=None):
+        if self.connected:
+            self._expire_current(received_at)
+        self.connected = False
+
+    def _begin_boot(self, received_at):
+        self._expire_current(received_at)
+        self.boot_number += 1
+        self.events.append(
+            (received_at, "警告", "设备启动分段 #{}".format(self.boot_number))
+        )
 
     def ingest(self, line, received_at=None):
         received_at = received_at or datetime.now()
         severity = classify_line(line)
         self.events.append((received_at, severity, line))
+
+        if ROM_RESET_PATTERN.search(line):
+            self._begin_boot(received_at)
+            self._awaiting_firmware_reset_reason = True
+        elif FIRMWARE_RESET_PATTERN.search(line):
+            if self._awaiting_firmware_reset_reason:
+                self._awaiting_firmware_reset_reason = False
+            else:
+                self._begin_boot(received_at)
 
         memory_match = MEMORY_PATTERN.search(line)
         if memory_match:

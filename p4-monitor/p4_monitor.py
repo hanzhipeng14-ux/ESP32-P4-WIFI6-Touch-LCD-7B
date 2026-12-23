@@ -1,17 +1,23 @@
 import queue
+import os
+import re
 import threading
 import tkinter as tk
+import time
 from datetime import datetime
+from pathlib import Path
 from tkinter import messagebox, ttk
 
-from p4_monitor_core import MonitorModel, format_bytes, used_percent
+from p4_monitor_core import MonitorModel, SerialLineFramer, format_bytes, used_percent
 
 
 APP_TITLE = "P4 真机监控器"
 POLL_MS = 100
 SERIAL_TIMEOUT = 0.5
-MAX_LINE_BYTES = 8192
+READ_CHUNK_BYTES = 4096
 MAX_PENDING_MESSAGES = 2048
+MAX_RECORDS_PER_POLL = 500
+LOG_FLUSH_INTERVAL = 1.0
 BAUD_RATES = ("2000000", "115200", "921600", "460800", "230400")
 POOL_NAMES = ("INTERNAL", "DMA", "PSRAM")
 EVENT_COLORS = {"信息": "#cbd5e1", "警告": "#fbbf24", "错误": "#fb7185"}
@@ -28,16 +34,37 @@ def available_ports():
 
 
 class SerialReader(threading.Thread):
-    def __init__(self, port, baud, messages, stop_event):
+    def __init__(self, port, baud, data_messages, control_messages, stop_event, log_directory=None):
         super().__init__(name="p4-serial-reader", daemon=True)
         self.port = port
         self.baud = baud
-        self.messages = messages
+        self.data_messages = data_messages
+        self.control_messages = control_messages
         self.stop_event = stop_event
+        self.log_directory = Path(log_directory) if log_directory else None
+        self.reason = "已断开"
+        self.log_path = None
 
     def run(self):
-        reason = "已断开"
         dropped_lines = 0
+        log_file = None
+        connection = None
+        framer = SerialLineFramer()
+        last_flush = time.monotonic()
+
+        def enqueue(record):
+            nonlocal dropped_lines
+            if dropped_lines:
+                try:
+                    self.data_messages.put_nowait(("dropped", dropped_lines))
+                    dropped_lines = 0
+                except queue.Full:
+                    return
+            try:
+                self.data_messages.put_nowait(record)
+            except queue.Full:
+                dropped_lines += 1
+
         try:
             import serial
 
@@ -45,35 +72,77 @@ class SerialReader(threading.Thread):
             connection.port = self.port
             connection.dtr = False
             connection.rts = False
-            with connection:
-                self.messages.put(("connected", self.port, self.baud))
-                while not self.stop_event.is_set():
-                    raw = connection.read_until(b"\n", size=MAX_LINE_BYTES)
-                    if raw:
-                        if dropped_lines:
-                            try:
-                                self.messages.put_nowait(("dropped", dropped_lines))
-                                dropped_lines = 0
-                            except queue.Full:
-                                dropped_lines += 1
-                                continue
+            connection.open()
+            self.log_path = self._create_log_path()
+            try:
+                log_file = self.log_path.open("xb")
+            except OSError as exc:
+                self.control_messages.put(("log_error", "无法创建会话日志 {}: {}".format(self.log_path, exc)))
+                self.log_path = None
+            self.control_messages.put(
+                ("connected", self.port, self.baud, str(self.log_path) if self.log_path else None)
+            )
+            while not self.stop_event.is_set():
+                raw = connection.read(READ_CHUNK_BYTES)
+                if not raw:
+                    continue
+                if log_file:
+                    try:
+                        log_file.write(raw)
+                        if time.monotonic() - last_flush >= LOG_FLUSH_INTERVAL:
+                            log_file.flush()
+                            last_flush = time.monotonic()
+                    except OSError as exc:
+                        self.control_messages.put(
+                            ("log_error", "会话日志写入失败，后续串口数据未保存: {}".format(exc))
+                        )
                         try:
-                            self.messages.put_nowait(
-                                ("line", raw.decode("utf-8", errors="replace").rstrip("\r\n"))
-                            )
-                        except queue.Full:
-                            dropped_lines += 1
-                reason = "已由用户断开"
+                            log_file.close()
+                        except OSError:
+                            pass
+                        log_file = None
+                for kind, value in framer.feed(raw):
+                    if kind == "line":
+                        enqueue(("line", value))
+                    else:
+                        enqueue(("overlong", value))
+            self.reason = "已由用户断开"
         except ImportError:
-            reason = "缺少 pyserial，请安装 requirements.txt 中的依赖"
-            self.messages.put(("error", reason))
-        except Exception as exc:
-            reason = "{}: {}".format(type(exc).__name__, exc)
-            self.messages.put(("error", reason))
+            self.reason = "缺少 pyserial，请安装 requirements.txt 后重试"
+            self.control_messages.put(("error", self.reason))
+        except (OSError, ValueError) as exc:
+            self.reason = "{}: {}".format(type(exc).__name__, exc)
+            self.control_messages.put(("error", self.reason))
         finally:
+            if log_file:
+                try:
+                    log_file.flush()
+                    log_file.close()
+                except OSError as exc:
+                    self.control_messages.put(("log_error", "关闭会话日志失败: {}".format(exc)))
+            if connection and getattr(connection, "is_open", False):
+                try:
+                    connection.close()
+                except (OSError, ValueError) as exc:
+                    self.control_messages.put(("error", "释放串口 {} 失败: {}".format(self.port, exc)))
+                    self.reason = "释放串口失败"
             if dropped_lines:
-                self.messages.put(("dropped", dropped_lines))
-            self.messages.put(("disconnected", reason))
+                try:
+                    self.data_messages.put_nowait(("dropped", dropped_lines))
+                except queue.Full:
+                    self.control_messages.put(("warning", "串口数据队列满，丢弃 {} 行".format(dropped_lines)))
+
+    def _create_log_path(self):
+        if self.log_directory:
+            root = self.log_directory
+        else:
+            local_app_data = os.environ.get("LOCALAPPDATA")
+            root = (Path(local_app_data) if local_app_data else Path.home() / "AppData" / "Local")
+            root = root / "P4Monitor" / "logs"
+        root.mkdir(parents=True, exist_ok=True)
+        safe_port = re.sub(r"[^A-Za-z0-9_-]", "_", self.port)
+        timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        return root / "p4-{}-{}-{}.log".format(safe_port, timestamp, os.getpid())
 
 
 class P4MonitorApp:
@@ -85,11 +154,13 @@ class P4MonitorApp:
         self.root.configure(bg="#0b1220")
 
         self.model = MonitorModel()
-        self.messages = queue.Queue(maxsize=MAX_PENDING_MESSAGES)
+        self.data_messages = queue.Queue(maxsize=MAX_PENDING_MESSAGES)
+        self.control_messages = queue.SimpleQueue()
         self.reader = None
         self.stop_event = None
         self.connected = False
         self.connecting = False
+        self.closing = False
         self.event_filter = tk.StringVar(value="全部日志")
         self._displayed_filter = self.event_filter.get()
         self.port_choice = tk.StringVar(value="COM6")
@@ -288,7 +359,13 @@ class P4MonitorApp:
         self.connect_button.configure(state="disabled")
         self.disconnect_button.configure(state="normal")
         self.stop_event = threading.Event()
-        self.reader = SerialReader(port, baud, self.messages, self.stop_event)
+        self.reader = SerialReader(
+            port,
+            baud,
+            self.data_messages,
+            self.control_messages,
+            self.stop_event,
+        )
         self.reader.start()
 
     def disconnect(self):
@@ -297,6 +374,8 @@ class P4MonitorApp:
             self.connection_text.set("正在断开...")
 
     def _schedule_poll(self):
+        if self.closing:
+            return
         self.root.after(POLL_MS, self._poll_messages)
 
     def _poll_messages(self):
@@ -304,17 +383,36 @@ class P4MonitorApp:
         new_events = []
         while True:
             try:
-                message = self.messages.get_nowait()
+                message = self.control_messages.get_nowait()
             except queue.Empty:
                 break
             kind = message[0]
             if kind == "connected":
                 self.connected = True
                 self.connecting = False
-                self.connection_text.set("已连接 {} @ {} baud".format(message[1], message[2]))
+                self.model.start_connection()
+                log_status = "；日志 {}".format(message[3]) if message[3] else "；会话日志不可用"
+                self.connection_text.set(
+                    "已连接 {} @ {} baud{}".format(message[1], message[2], log_status)
+                )
                 self.connect_button.configure(state="disabled")
                 self.disconnect_button.configure(state="normal")
-            elif kind == "line":
+            elif kind == "error":
+                self._show_error(message[1])
+            elif kind == "log_error":
+                self._show_error(message[1])
+            elif kind == "warning":
+                self._show_error(message[1])
+
+        processed = 0
+        while processed < MAX_RECORDS_PER_POLL:
+            try:
+                message = self.data_messages.get_nowait()
+            except queue.Empty:
+                break
+            processed += 1
+            kind = message[0]
+            if kind == "line":
                 self.model.ingest(message[1])
                 new_events.append(self.model.events[-1])
                 changed = True
@@ -322,16 +420,27 @@ class P4MonitorApp:
                 self.model.ingest("监控器警告：串口数据过载，丢弃 {} 行日志".format(message[1]))
                 new_events.append(self.model.events[-1])
                 changed = True
-            elif kind == "error":
-                self._show_error(message[1])
-            elif kind == "disconnected":
+            elif kind == "overlong":
+                text = "串口记录超过 {} 字节，已跳过至下一换行".format(message[1])
+                self.model.ingest(text)
+                new_events.append(self.model.events[-1])
+                changed = True
+
+        if self.reader and not self.reader.is_alive():
+            reason = self.reader.reason
+            if not self.closing:
                 self.connected = False
                 self.connecting = False
-                self.connection_text.set(message[1])
+                self.model.mark_disconnected()
+                self.connection_text.set(reason)
                 self.connect_button.configure(state="normal")
                 self.disconnect_button.configure(state="disabled")
-                self.reader = None
-                self.stop_event = None
+                changed = True
+            self.reader = None
+            self.stop_event = None
+            if self.closing:
+                self.root.destroy()
+                return
         if changed:
             self.append_events(new_events)
             self.render_status()
@@ -394,7 +503,7 @@ class P4MonitorApp:
         http_updated_at = self.model.map_http_updated_at
         rows.append(
             (
-                "地图 HTTP 活动数",
+                "地图 HTTP 配额使用量",
                 "暂无数据" if self.model.map_http_used is None else str(self.model.map_http_used),
                 http_updated_at.strftime("%H:%M:%S") if http_updated_at else "暂无数据",
             )
@@ -427,6 +536,27 @@ class P4MonitorApp:
                 cruise_updated_at.strftime("%H:%M:%S") if cruise_updated_at else "暂无数据",
             )
         )
+        if cruise:
+            rows.append(
+                (
+                    "瓦片内存",
+                    "{}（{}）".format(
+                        format_bytes(cruise["tile_bytes"]),
+                        cruise["tiles"],
+                    ),
+                    cruise_updated_at.strftime("%H:%M:%S") if cruise_updated_at else "暂无数据",
+                )
+            )
+            rows.append(
+                (
+                    "待写 TF 内存",
+                    "{}（{} 项）".format(
+                        format_bytes(cruise["pending_bytes"]),
+                        cruise["pending"],
+                    ),
+                    cruise_updated_at.strftime("%H:%M:%S") if cruise_updated_at else "暂无数据",
+                )
+            )
         for item in self.runtime_tree.get_children():
             self.runtime_tree.delete(item)
         for row in rows:
@@ -455,7 +585,8 @@ class P4MonitorApp:
             legend_x += 115
 
         history = list(self.model.history)
-        if len(history) < 2:
+        dated_history = [item for item in history if item[1] is not None]
+        if len(dated_history) < 2:
             canvas.create_text(
                 (left + right) / 2,
                 (top + bottom) / 2,
@@ -464,19 +595,36 @@ class P4MonitorApp:
             )
             return
 
-        sample_count = len(history)
+        start_time = dated_history[0][0]
+        end_time = dated_history[-1][0]
+        span_seconds = max((end_time - start_time).total_seconds(), 1.0)
         for name in POOL_NAMES:
             points = []
-            for index, (_received_at, values) in enumerate(history):
+            previous_was_break = True
+            line_points = []
+            for received_at, values in history:
+                if values is None:
+                    if len(line_points) >= 4:
+                        canvas.create_line(*line_points, fill=colors[name], width=2, smooth=False)
+                    line_points = []
+                    previous_was_break = True
+                    continue
                 free = values.get(name)
                 total = self.model.pools.get(name, {}).get("total")
                 if free is None or not total:
+                    previous_was_break = True
                     continue
-                x = left + (right - left) * index / max(sample_count - 1, 1)
+                elapsed = (received_at - start_time).total_seconds()
+                x = left + (right - left) * max(0.0, min(1.0, elapsed / span_seconds))
                 y = bottom - (bottom - top) * max(0.0, min(1.0, free / total))
+                if previous_was_break:
+                    line_points = [x, y]
+                    previous_was_break = False
+                else:
+                    line_points.extend((x, y))
                 points.extend((x, y))
-            if len(points) >= 4:
-                canvas.create_line(*points, fill=colors[name], width=2, smooth=True)
+            if len(line_points) >= 4:
+                canvas.create_line(*line_points, fill=colors[name], width=2, smooth=False)
 
     def render_events(self):
         self._displayed_filter = self.event_filter.get()
@@ -524,6 +672,7 @@ class P4MonitorApp:
         self.render_events()
 
     def close(self):
+        self.closing = True
         if self.stop_event:
             self.stop_event.set()
             self.connection_text.set("正在释放 COM 端口...")

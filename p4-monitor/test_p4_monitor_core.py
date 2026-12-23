@@ -1,7 +1,12 @@
 import unittest
 from datetime import datetime
 
-from p4_monitor_core import MonitorModel, classify_line, used_percent
+from p4_monitor_core import (
+    MonitorModel,
+    SerialLineFramer,
+    classify_line,
+    used_percent,
+)
 
 
 class MonitorModelTests(unittest.TestCase):
@@ -52,6 +57,44 @@ class MonitorModelTests(unittest.TestCase):
         self.assertEqual(classify_line("Brownout detector was triggered"), "错误")
         self.assertEqual(classify_line("E (10) heap_caps_malloc failed"), "错误")
         self.assertEqual(classify_line("W (10) retry connection"), "警告")
+
+    def test_framer_combines_partial_chunks(self):
+        framer = SerialLineFramer(max_line_bytes=64)
+        first = framer.feed(b"[MEM][periodic] INTERNAL bytes free")
+        self.assertEqual(first, [])
+        second = framer.feed(b"=123 total=500\r\nnext")
+        self.assertEqual(second[0][0], "line")
+        self.assertIn("free=123", second[0][1])
+        self.assertEqual(framer.feed(b""), [])
+
+    def test_framer_rejects_overlong_line_until_newline(self):
+        framer = SerialLineFramer(max_line_bytes=8)
+        records = framer.feed(b"0123456789")
+        self.assertIn(("overlong", 8), records)
+        records = framer.feed(b"tail")
+        self.assertEqual(records, [])
+        records = framer.feed(b"\n")
+        self.assertEqual(records, [])
+
+    def test_reboot_and_disconnect_expire_current_memory(self):
+        model = MonitorModel()
+        model.start_connection()
+        model.ingest(
+            "[MEM][periodic] INTERNAL bytes free=300 min=250 largest=200 total=1000"
+        )
+        model.ingest("[P4-MEM][stack] cruise_io_free=9400 bytes")
+        model.ingest("rst:0x1 (POWERON_RESET),boot:")
+        self.assertEqual(model.pools, {})
+        self.assertEqual(model.stacks, {})
+        self.assertTrue(model.history[-1][1] is None)
+        model.ingest("Reset reason: POWER_ON")
+        self.assertEqual(model.boot_number, 1)
+        model.ingest(
+            "[MEM][periodic] INTERNAL bytes free=400 min=350 largest=300 total=1000"
+        )
+        model.mark_disconnected()
+        self.assertEqual(model.pools, {})
+        self.assertTrue(model.history[-1][1] is None)
 
 
 if __name__ == "__main__":
