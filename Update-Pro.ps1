@@ -40,9 +40,58 @@ function Assert-ProIdle {
         Where-Object { $_.Name -in 'ninja.exe','cmake.exe','esptool.exe' -or $_.CommandLine -match 'idf\.py|esptool(\.py)?\s|arduino-cli.*\s(compile|upload)\s' }
     if($busy){throw '发现正在编译或上传的任务，本次不重复启动'}
 }
+function Get-P4MonitorProcess {
+    Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" |
+        Where-Object { $_.CommandLine -and $_.CommandLine -match 'p4_monitor\.py' }
+}
+function Stop-P4Monitor {
+    $monitors=@(Get-P4MonitorProcess)
+    if(!$monitors.Count){return $false}
+    Write-Host '检测到 P4 监控器正在运行，先关闭以释放串口' -ForegroundColor Cyan
+    $ids=@($monitors | ForEach-Object {[int]$_.ProcessId})
+    $parents=@($monitors | ForEach-Object {[int]$_.ParentProcessId})
+    $deadline=(Get-Date).AddSeconds(8)
+    try {
+        foreach($id in $ids){
+            $p=Get-Process -Id $id -ErrorAction Stop
+            if($p.MainWindowHandle -ne 0){[void]$p.CloseMainWindow()}
+        }
+    } catch {}
+    while((Get-Date) -lt $deadline){
+        $alive=@(Get-P4MonitorProcess | Where-Object {$ids -contains [int]$_.ProcessId})
+        if(!$alive.Count){break}
+        Start-Sleep -Milliseconds 300
+    }
+    $alive=@(Get-P4MonitorProcess | Where-Object {$ids -contains [int]$_.ProcessId})
+    if($alive.Count){
+        foreach($m in $alive){
+            try {Stop-Process -Id ([int]$m.ProcessId) -Force -ErrorAction Stop} catch {}
+        }
+        Start-Sleep -Milliseconds 500
+        Write-Host '监控器未在 8 秒内正常退出，已强制关闭' -ForegroundColor Yellow
+    } else {
+        Write-Host 'P4 监控器已关闭' -ForegroundColor Cyan
+    }
+    foreach($parentId in $parents){
+        try {
+            $parent=Get-CimInstance Win32_Process -Filter "ProcessId=$parentId" -ErrorAction Stop
+            if($parent.CommandLine -match '运行监控器\.cmd|p4_monitor'){
+                Stop-Process -Id $parentId -Force -ErrorAction SilentlyContinue
+            }
+        } catch {}
+    }
+    return $true
+}
+function Start-P4Monitor {
+    $launcher=Join-Path $PSScriptRoot 'p4-monitor\运行监控器.cmd'
+    if(!(Test-Path -LiteralPath $launcher)){Write-Host '未找到监控器启动脚本，跳过自动打开' -ForegroundColor Yellow;return}
+    Start-Process -FilePath $launcher -WorkingDirectory (Split-Path -LiteralPath $launcher) -WindowStyle Normal
+    Write-Host '已重新打开 P4 监控器，将自动连接 COM6' -ForegroundColor Cyan
+}
 $lock=New-Object Threading.Mutex($false,'Local\P4JKProUpdate')
 $held=$false
 $rc=1
+$monitorStopped=$false
 try {
     try {$held=$lock.WaitOne(0)} catch [Threading.AbandonedMutexException] {$held=$true}
     if(!$held){throw '更新窗口已经打开'}
@@ -112,6 +161,7 @@ try {
     }
     Write-Host ('环境准备耗时 {0:N1} 秒' -f $started.Elapsed.TotalSeconds)
     if($CheckOnly -or $WarmOnly){Write-Host '检查通过，未编译、未刷机'} else {
+        if(!$BuildOnly){$monitorStopped=Stop-P4Monitor}
         Write-Host '[3/4] 增量编译，请查看 [已完成/总数]' -ForegroundColor Cyan
         $ready=Join-Path $dir 'prebuilt.txt'
         $head=git rev-parse HEAD
@@ -175,6 +225,9 @@ try {
 } catch {
     Write-Host "已停止  $($_.Exception.Message)" -ForegroundColor Red
 } finally {
+    if($monitorStopped){
+        try {Start-P4Monitor} catch {Write-Host "监控器自动打开失败  $($_.Exception.Message)" -ForegroundColor Yellow}
+    }
     if($held){$lock.ReleaseMutex()}
     $lock.Dispose()
 }
