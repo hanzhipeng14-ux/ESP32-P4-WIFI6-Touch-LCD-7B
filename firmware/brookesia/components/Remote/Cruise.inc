@@ -472,7 +472,8 @@ static int request(const char *url,uint8_t *buf,int cap,const char *body=nullptr
         int tlsErr=0,tlsFlags=0;
         esp_http_client_get_and_clear_last_tls_error(h,&tlsErr,&tlsFlags);
         printf("[P4-MAP] tile failed stage=%s ms=%lld open=%d write=%d headers=%lld http=%d errno=%d tls=%d tls_flags=%d reused=%d mem_ok=%d\n",
-            stage,long long(now()-started),int(openRc),writeRc,long long(headersRc),status,
+            stage,static_cast<long long>(now()-started),static_cast<int>(openRc),writeRc,
+            static_cast<long long>(headersRc),status,
             esp_http_client_get_errno(h),tlsErr,tlsFlags,reused?1:0,tileMemoryReady()?1:0);
     }
     if(body&&(!size||status!=200))printf("[P4-REPORT] stage=%s HTTP=%d bytes=%d internal=%u largest=%u DMA=%u DMA-largest=%u\n",
