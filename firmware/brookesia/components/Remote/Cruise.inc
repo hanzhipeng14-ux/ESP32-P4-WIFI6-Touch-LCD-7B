@@ -1319,8 +1319,8 @@ static void drawAddressIcon(lv_event_t *e){
     icon.arc(0,-3,3);
 }
 static void showDrive(){
-    visible(driveCard,movedThisBoot&&clockKnown);
-    if(!movedThisBoot||!clockKnown)return;
+    visible(driveCard,clockKnown&&(movedThisBoot||clockPark));
+    if(!clockKnown||(!movedThisBoot&&!clockPark))return;
     bool parked=clockKnown&&clockPark;
     bool complete=parked&&rest>=1200;
     int latest=-1;
