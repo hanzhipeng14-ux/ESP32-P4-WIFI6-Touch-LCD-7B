@@ -33,7 +33,7 @@ static Fix phone;
 static std::atomic<bool> accept{};
 static int64_t now(){return esp_timer_get_time()/1000;}
 #ifndef _WIN32
-static esp_brookesia::systems::phone::App *mapOwner;
+static void (*closeRequest)();
 static bool exitRequested;
 extern "C" void cruise_packet(const uint8_t *p){
     if(!accept||p[0]!=0x50||p[1]!=1)return;
@@ -2123,7 +2123,7 @@ static void releaseMapCache(){
 static void tick(lv_timer_t*){
     static int64_t phoneRetry;
 #ifndef _WIN32
-    if(exitRequested){exitRequested=false;if(mapOwner)mapOwner->notifyCoreClosed();return;}
+    if(exitRequested){exitRequested=false;if(closeRequest)closeRequest();return;}
 #endif
     if(accept&&now()>=phoneRetry){phoneRetry=now()+5000;cruise_ble(true);}
     resetQuota();result();sample();
@@ -2441,9 +2441,11 @@ static void closeMap(){
 namespace esp_brookesia::apps {
 class Cruise final:public systems::phone::App {
 public:
+    static Cruise *active;
+    static void requestExit(){if(active)active->notifyCoreClosed();}
     Cruise():App("Cruise",&remote_icon,true,false,false){}
-    bool init() override {cruise::mapOwner=this;return true;}
-    bool deinit() override {if(cruise::mapOwner==this)cruise::mapOwner=nullptr;return close();}
+    bool init() override {active=this;cruise::closeRequest=requestExit;return true;}
+    bool deinit() override {if(active==this){active=nullptr;cruise::closeRequest=nullptr;}return close();}
     bool run() override {
         cruise::closeMap();cruise::openMap();
         return true;
@@ -2453,6 +2455,7 @@ public:
     bool back() override {if(cruise::panel){cruise::dismiss();return true;}return notifyCoreClosed();}
     bool close() override {cruise::closeMap();return true;}
 };
+Cruise *Cruise::active = nullptr;
 ESP_UTILS_REGISTER_PLUGIN_WITH_CONSTRUCTOR(systems::base::App, Cruise, "Cruise", []()
 {
     return std::make_shared<Cruise>();
