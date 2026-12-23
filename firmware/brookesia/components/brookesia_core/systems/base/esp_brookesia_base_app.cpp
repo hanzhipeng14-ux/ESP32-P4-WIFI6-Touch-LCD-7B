@@ -12,6 +12,7 @@
 #include "lvgl/esp_brookesia_lv.hpp"
 #include "esp_brookesia_base_context.hpp"
 #include "esp_brookesia_base_app.hpp"
+#include "esp_brookesia_diag.hpp"
 
 #define RESOURCE_LOOP_COUNT_MAX     (1000)
 
@@ -341,6 +342,7 @@ bool App::cleanRecordResource(void)
 
 bool App::processInstall(Context *system_context, int id)
 {
+    diag::StageScope diag("app.install", _init_config.name, id);
     ESP_UTILS_CHECK_FALSE_RETURN(!checkInitialized(), false, "Already initialized");
     ESP_UTILS_CHECK_NULL_RETURN(_init_config.name, false, "App name is invalid");
     ESP_UTILS_CHECK_NULL_RETURN(system_context, false, "Context is invalid");
@@ -370,6 +372,7 @@ err:
 
 bool App::processUninstall(void)
 {
+    diag::StageScope diag("app.uninstall", getName(), _id);
     ESP_UTILS_CHECK_FALSE_RETURN(checkInitialized(), false, "Not initialized");
     ESP_UTILS_LOGD("App(%s: %d) uninstall", getName(), _id);
 
@@ -404,6 +407,7 @@ bool App::processUninstall(void)
 
 bool App::processRun()
 {
+    diag::StageScope diag("app.run", getName(), _id);
     bool ret = true;
 
     ESP_UTILS_CHECK_FALSE_RETURN(checkInitialized(), false, "Not initialized");
@@ -445,6 +449,7 @@ err:
 
 bool App::processResume(void)
 {
+    diag::StageScope diag("app.resume", getName(), _id);
     bool ret = true;
 
     ESP_UTILS_CHECK_FALSE_RETURN(checkInitialized(), false, "Not initialized");
@@ -471,6 +476,7 @@ err:
 
 bool App::processPause(void)
 {
+    diag::StageScope diag("app.pause", getName(), _id);
     bool ret = true;
 
     ESP_UTILS_CHECK_FALSE_RETURN(checkInitialized(), false, "Not initialized");
@@ -496,6 +502,7 @@ err:
 
 bool App::processClose(bool is_app_active)
 {
+    diag::StageScope diag("app.close", getName(), _id);
     ESP_UTILS_CHECK_FALSE_RETURN(checkInitialized(), false, "Not initialized");
     ESP_UTILS_LOGD("App(%s: %d) close", getName(), _id);
 

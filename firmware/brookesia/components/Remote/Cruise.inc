@@ -33,6 +33,8 @@ static Fix phone;
 static std::atomic<bool> accept{};
 static int64_t now(){return esp_timer_get_time()/1000;}
 #ifndef _WIN32
+static esp_brookesia::systems::phone::App *mapOwner;
+static bool exitRequested;
 extern "C" void cruise_packet(const uint8_t *p){
     if(!accept||p[0]!=0x50||p[1]!=1)return;
     auto u=[&](int i){return p[i]+256*p[i+1];};
@@ -2094,10 +2096,38 @@ static void updateNotices(int64_t t){
         return;
     }
 }
+static bool pendingRelease;
+static void releaseMapCache(){
+    if(busy){pendingRelease=true;return;}
+    pendingRelease=false;
+    size_t freed=0;
+    for(auto &s:slots){
+        if(s.tile.pixels){
+#if LV_CACHE_DEF_SIZE > 0
+            lv_image_cache_drop(&s.img);
+#endif
+            free(s.tile.pixels);freed+=131072;
+        }
+        s=Slot{};
+    }
+    for(unsigned i=0;i<tileWriteCount;i++){
+        if(tileWrites[i].tile.pixels){free(tileWrites[i].tile.pixels);freed+=131072;}
+        tileWrites[i]={};
+    }
+    tileWriteCount=0;
+    if(cloud){free(cloud);freed+=size_t(cloudLimit)*sizeof(Point);cloud=nullptr;}
+    cloudLimit=0;resetRange();
+    cacheWriteInFlight=false;cacheBatch=false;cacheProgress={};
+    printf("[P4-DIAG][map] action=release freed_bytes=%zu\n",freed);
+}
 static void tick(lv_timer_t*){
     static int64_t phoneRetry;
+#ifndef _WIN32
+    if(exitRequested){exitRequested=false;if(mapOwner)mapOwner->notifyCoreClosed();return;}
+#endif
     if(accept&&now()>=phoneRetry){phoneRetry=now()+5000;cruise_ble(true);}
     resetQuota();result();sample();
+    if(pendingRelease&&!busy)releaseMapCache();
     if(!root&&!busy)drainTileWrite("退出地图");
     auto t=now();
 #ifdef _WIN32
@@ -2233,6 +2263,7 @@ static bool edgeSwipe(int x,int dx,int dy){
     return x<=64&&dx>=52&&abs(dy)<dx/2;
 }
 static void openMap(){
+    pendingRelease=false;
     if(cachePressure.blocked){cachePressure.blocked=false;cachePressure.failures=0;}
     start();follow=true;change(15);
     root=box(lv_screen_active(),0,0,1024,600,0x112739,0);
@@ -2362,6 +2393,9 @@ static void openMap(){
     },i);
 
     button(toolsLayer,924,362,86,"定位",[](lv_event_t*){follow=true;manual=0;});
+#ifndef _WIN32
+    button(toolsLayer,924,424,86,"关闭",[](lv_event_t*){exitRequested=true;});
+#endif
     style=button(toolsLayer,796,528,106,"矢量",[](lv_event_t*){
         cfg.style=(cfg.style+1)%3;change(level);save();settleUntil=now()+180;render(networkReady);
     });
@@ -2400,6 +2434,7 @@ static void closeMap(){
     if(lv_obj_is_valid(root))lv_obj_delete(root);
     root=nullptr;
     for(auto &s:slots)s.view=nullptr;
+    releaseMapCache();
 }
 }
 #ifndef _WIN32
@@ -2407,8 +2442,8 @@ namespace esp_brookesia::apps {
 class Cruise final:public systems::phone::App {
 public:
     Cruise():App("Cruise",&remote_icon,true,false,false){}
-    bool init() override {return true;}
-    bool deinit() override {return close();}
+    bool init() override {cruise::mapOwner=this;return true;}
+    bool deinit() override {if(cruise::mapOwner==this)cruise::mapOwner=nullptr;return close();}
     bool run() override {
         cruise::closeMap();cruise::openMap();
         return true;

@@ -25,10 +25,14 @@
 
 #include "esp_system.h"
 #include "esp_heap_caps.h"
+#include "esp_wifi.h"
+#include "esp_timer.h"
 #include "nvs_flash.h"
+#include <cstdio>
 
 #include "board.h"
 #include "board_wifi.h"
+#include "systems/base/esp_brookesia_diag.hpp"
 #include "SettingsStorage.hpp"
 #include "BootLoading.hpp"
 
@@ -115,6 +119,43 @@ static void log_memory_snapshot(const char *stage)
     log_heap_caps_snapshot(stage, "INTERNAL", MALLOC_CAP_INTERNAL);
     log_heap_caps_snapshot(stage, "DMA", MALLOC_CAP_DMA);
     log_heap_caps_snapshot(stage, "PSRAM", MALLOC_CAP_SPIRAM);
+}
+
+/*
+ * 系统级监控汇总（[P4-DIAG][sys]），供电脑端监控器解析。
+ * 只读取缓存值，不会阻塞 Wi-Fi 或协处理器通信。
+ */
+static void log_system_diag(const char *stage)
+{
+    board_wifi_link_t link = {};
+    board_wifi_service_get_link(&link);
+
+    wifi_ap_record_t ap = {};
+    const bool has_ap = (esp_wifi_sta_get_ap_info(&ap) == ESP_OK);
+
+    board_wifi_coprocessor_info_t copro = {};
+    board_wifi_get_coprocessor_info(&copro);
+
+    std::printf(
+        "[P4-DIAG][sys] stage=%s int_free=%u int_largest=%u int_min=%u "
+        "dma_free=%u psram_free=%u psram_largest=%u psram_min=%u "
+        "wifi_link=%d rssi=%d c6_chip=%s c6_valid=%u c6_fw=%u.%u.%u uptime_ms=%llu\r\n",
+        stage,
+        static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+        static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
+        static_cast<unsigned>(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL)),
+        static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA)),
+        static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+        static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)),
+        static_cast<unsigned>(heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM)),
+        static_cast<int>(link.state),
+        has_ap ? static_cast<int>(ap.rssi) : -127,
+        copro.chip ? copro.chip : "unknown",
+        copro.valid ? 1u : 0u,
+        static_cast<unsigned>(copro.major),
+        static_cast<unsigned>(copro.minor),
+        static_cast<unsigned>(copro.patch),
+        static_cast<unsigned long long>(esp_timer_get_time() / 1000));
 }
 
 extern "C" void app_main(void)
@@ -345,6 +386,7 @@ extern "C" void app_main(void)
     }
 
     if (EXAMPLE_SHOW_MEM_INFO_LOG) log_memory_snapshot("startup_complete");
+    log_system_diag("startup_complete");
 
     if constexpr(EXAMPLE_SHOW_MEM_INFO) {
         esp_utils::thread_config_guard thread_config({
@@ -364,6 +406,7 @@ extern "C" void app_main(void)
                 external_total = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
                 if (EXAMPLE_SHOW_MEM_INFO_LOG) {
                     log_memory_snapshot("periodic");
+                    log_system_diag("periodic");
                     ESP_UTILS_LOGI(
                         "[MEM][periodic] mem_info_stack_free=%u bytes",
                         static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr))
