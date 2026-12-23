@@ -153,7 +153,7 @@ static void log_alloc_failure(size_t size, uint32_t caps, const char *function_n
     const char *pool = (caps & MALLOC_CAP_SPIRAM) ? "SPIRAM"
                        : ((caps & MALLOC_CAP_DMA) ? "DMA" : ((caps & MALLOC_CAP_INTERNAL) ? "INTERNAL" : "OTHER"));
     char caps_text[40];
-    std::snprintf(caps_text, sizeof(caps_text), "%s(0x%x)", pool, static_cast<unsigned>(caps));
+    std::snprintf(caps_text, sizeof(caps_text), "%.8s(0x%x)", pool, static_cast<unsigned>(caps));
     char task_name[32];
     diag_copy_task_name(task_name, sizeof(task_name), pcTaskGetName(nullptr));
 
@@ -245,8 +245,7 @@ static void log_cpu_diag(const char *stage)
             const int pos = (delta > top_delta[0]) ? 0 : ((delta > top_delta[1]) ? 1 : 2);
             for (int k = 2; k > pos; --k) {
                 top_delta[k] = top_delta[k - 1];
-                std::strncpy(top_name[k], top_name[k - 1], sizeof(top_name[k]) - 1);
-                top_name[k][sizeof(top_name[k]) - 1] = '\0';
+                diag_copy_task_name(top_name[k], sizeof(top_name[k]), top_name[k - 1]);
             }
             top_delta[pos] = delta;
             diag_copy_task_name(top_name[pos], sizeof(top_name[pos]), name);
@@ -277,14 +276,14 @@ static void log_cpu_diag(const char *stage)
 
     const uint64_t capacity_us = static_cast<uint64_t>(dt) * CONFIG_FREERTOS_NUMBER_OF_CORES;
     const unsigned idle_permille = static_cast<unsigned>((idle_delta * 1000ULL) / capacity_us);
-    char top_text[3][40];
+    char top_text[3][64];
     for (int k = 0; k < 3; ++k) {
         if (top_delta[k] == 0) {
             top_text[k][0] = '\0';
             continue;
         }
         const unsigned permille = static_cast<unsigned>((static_cast<uint64_t>(top_delta[k]) * 1000ULL) / capacity_us);
-        std::snprintf(top_text[k], sizeof(top_text[k]), "%s:%u.%u%%",
+        std::snprintf(top_text[k], sizeof(top_text[k]), "%.23s:%u.%u%%",
                       top_name[k][0] ? top_name[k] : "?", permille / 10, permille % 10);
     }
 
