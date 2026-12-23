@@ -451,17 +451,30 @@ static int request(const char *url,uint8_t *buf,int cap,const char *body=nullptr
     }
     int len=body?strlen(body):0;
     const char *stage="connect";
-    if(esp_http_client_open(h,len)==ESP_OK){
+    bool reused=tile&&h==tileConnection;
+    int64_t started=now();
+    esp_err_t openRc=ESP_FAIL;
+    int writeRc=-1;
+    int64_t headersRc=-1;
+    if((openRc=esp_http_client_open(h,len))==ESP_OK){
         stage="send";
-        if(!len||esp_http_client_write(h,body,len)==len){
+        if(!len||(writeRc=esp_http_client_write(h,body,len))==len){
             stage="headers";
-            if(esp_http_client_fetch_headers(h)>=0&&esp_http_client_get_status_code(h)==200){
+            if((headersRc=esp_http_client_fetch_headers(h))>=0&&esp_http_client_get_status_code(h)==200){
                 stage="response";size=esp_http_client_read_response(h,(char*)buf,cap);
                 if(size<0||!esp_http_client_is_complete_data_received(h))size=0;
             }
         }
     }
     int status=esp_http_client_get_status_code(h);
+    if(tile&&(size<=0||status!=200)){
+        // 瓦片失败时才输出：失败阶段、耗时、各阶段返回值和 TLS 错误，用于区分卡在 TCP 还是握手。
+        int tlsErr=0,tlsFlags=0;
+        esp_http_client_get_and_clear_last_tls_error(h,&tlsErr,&tlsFlags);
+        printf("[P4-MAP] tile failed stage=%s ms=%lld open=%d write=%d headers=%lld http=%d errno=%d tls=%d tls_flags=%d reused=%d mem_ok=%d\n",
+            stage,long long(now()-started),int(openRc),writeRc,long long(headersRc),status,
+            esp_http_client_get_errno(h),tlsErr,tlsFlags,reused?1:0,tileMemoryReady()?1:0);
+    }
     if(body&&(!size||status!=200))printf("[P4-REPORT] stage=%s HTTP=%d bytes=%d internal=%u largest=%u DMA=%u DMA-largest=%u\n",
         stage,status,size,unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)),
         unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)),
