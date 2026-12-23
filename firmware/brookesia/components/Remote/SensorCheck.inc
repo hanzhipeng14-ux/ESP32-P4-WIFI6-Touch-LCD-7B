@@ -484,7 +484,7 @@ static void scan(){
     do{
         bool force=retry.exchange(false);
         if(force){detecting=true;printf("[SENSOR] manual detection start\n");}
-        memset(&snap,0,sizeof snap);
+        snap=Snapshot{};
         if(active&&!enableWire){gpio_reset_pin(wire::pin);active=false;}
         if(enableWire&&!active){
             gpio_set_level(wire::pin,1);
