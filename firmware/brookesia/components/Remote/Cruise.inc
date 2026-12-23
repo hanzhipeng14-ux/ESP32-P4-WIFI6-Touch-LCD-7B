@@ -1085,8 +1085,12 @@ struct StopEvidence {
     double lat{},lon{};
     bool observe(int64_t t,const Fix &f){
         bool valid=f.stamp&&std::isfinite(f.lat)&&std::isfinite(f.lon)&&std::isfinite(f.speed)&&f.speed>=0&&
-            std::isfinite(f.accuracy)&&f.accuracy>=0&&f.accuracy<=30;
-        if(!valid){since=-1;return false;}
+            std::isfinite(f.accuracy)&&f.accuracy>=0&&f.accuracy<=50;
+        if(!valid){
+            // 精度抖动或单次差分无效时保留已累计的停车确认，断更超过3.5秒才清零。
+            if(since>=0&&t-lastSeen>3500)since=-1;
+            return false;
+        }
         if(f.stamp==lastStamp){if(t-lastSeen>3500)since=-1;return false;}
         if(lastSeen&&t-lastSeen>3500)since=-1;
         lastStamp=f.stamp;lastSeen=t;
@@ -1104,7 +1108,7 @@ struct MoveEvidence {
     bool confirmed{};
     bool observe(int64_t t,const Fix &f){
         bool valid=f.stamp&&std::isfinite(f.lat)&&std::isfinite(f.lon)&&
-            std::isfinite(f.speed)&&f.speed>=3&&std::isfinite(f.accuracy)&&f.accuracy>=0&&f.accuracy<=30;
+            std::isfinite(f.speed)&&f.speed>=3&&std::isfinite(f.accuracy)&&f.accuracy>=0&&f.accuracy<=50;
         if(!valid){since=-1;confirmed=false;return false;}
         if(f.stamp==lastStamp){
             if(t-lastSeen>3500){since=-1;confirmed=false;}
@@ -1126,9 +1130,14 @@ static void advanceDrive(int dt,bool valid,double speed,bool parkConfirmed=true,
     bool moving=valid&&speed>=3&&moveConfirmed;
     if(moving)movedThisBoot=true;
     if(!movedThisBoot&&!clockPark){
-        // Retain an existing driving cycle across reboot; a restored parking state keeps counting rest.
-        if(clockKnown&&rest<1200)drive=std::min(604800,drive+dt);
-        return;
+        if(clockKnown&&valid&&speed<1&&parkConfirmed){
+            // 本次开机尚未确认起步，但已确认停稳：进入休息计时，重启或熄火后再停车也能开始20分钟倒计时。
+            clockPark=true;
+        }else{
+            // Retain an existing driving cycle across reboot; a restored parking state keeps counting rest.
+            if(clockKnown&&rest<1200)drive=std::min(604800,drive+dt);
+            return;
+        }
     }
     if(moving){
         if(rest>=1200){drive=rest=0;km=0;clockKnown=false;reminder=-1;}
