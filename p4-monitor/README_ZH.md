@@ -18,7 +18,7 @@ python p4_monitor.py
 - **内存概览**：从 `[MEM][periodic]` 读取 INTERNAL、DMA、PSRAM 的空闲/最低空闲/最大连续块/总量，并计算各自已用比例。DMA 是 INTERNAL 子集，不可与 INTERNAL 相加。
 - **内存空闲趋势**：绘制周期内存日志中的空闲比例，固定最多保留 180 个采样点（约 15 分钟，假设每 5 秒一组）。
 - **任务栈**：显示日志中实际出现的 `mem_info_stack_free`、`*_free=... bytes` 栈余量。固件约每 30 秒输出一轮任务栈明细，单独按 45 秒窗口判定是否过期；其余周期项按 5 秒输出、15～20 秒窗口判定。
-- **系统诊断**（诊断页）：解析 `[P4-DIAG][sys]` 中的内部 RAM/DMA/PSRAM 空闲与最大连续块、Wi-Fi 链路与 RSSI、C6 协处理器芯片型号和固件版本、运行时长、复位原因（`rst=`，如 POWERON、TASK_WDT、PANIC）；`[P4-DIAG][cpu]` 中的 CPU 空闲率、任务数量、最低栈余量（`stk_min=任务名:剩余字节`）、占用最高的前三任务；`[P4-DIAG][map]`、`[P4-DIAG][app]`、`[P4-DIAG][stage]` 对应的地图缓存释放、应用生命周期事件和各阶段耗时（每次、平均、最大 ms）；`[P4-DIAG][mem]` 记录内存分配失败次数和最近一次的请求大小/能力/任务名。
+- **系统诊断**（诊断页）：解析 `[P4-DIAG][sys]` 中的内部 RAM/DMA/PSRAM 空闲与最大连续块、Wi-Fi 链路与 RSSI、C6 协处理器芯片型号和固件版本、运行时长、复位原因（`rst=`，如 POWERON、TASK_WDT、PANIC）；`[P4-DIAG][cpu]` 中的 CPU 空闲率、任务数量、最低栈余量（`stk_min=任务名:剩余字节`）、占用最高的前三任务；`[P4-DIAG][map]`、`[P4-DIAG][app]`、`[P4-DIAG][stage]` 对应的地图缓存释放、应用生命周期事件和各阶段耗时（每次、平均、最大 ms）；阶段耗时支持两种行：单次记录 `us=微秒`，以及固件每 5 秒输出一次的高频聚合行 `n=次数 us=平均微秒 max=最大微秒`（例如 `cruise.tick`、`cruise.render`、`cruise.fetch.http`、`cruise.fetch.decode`、`cruise.cache.read`、`cruise.cache.write`、`cruise.io.job`、`cruise.io.queue`、`cruise.upload`），监控器按 n 次合并计入平均与最大；`[P4-DIAG][mem]` 记录内存分配失败次数和最近一次的请求大小/能力/任务名。
 - **地图/瓦片状态**：显示地图 HTTP 配额使用量、瓦片槽位、瓦片内存、待写 TF 内存、缓存保护标志和瓦片 PSRAM 余量（若固件有输出）。
 - **串口日志与异常事件**：保留最近 500 行，标记 panic、Brownout、重启和常见内存/任务创建错误；可筛选警告与错误或清空显示。
 

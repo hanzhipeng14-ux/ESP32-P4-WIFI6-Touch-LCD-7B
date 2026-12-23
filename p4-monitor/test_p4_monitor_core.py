@@ -150,6 +150,16 @@ class MonitorModelTests(unittest.TestCase):
         self.assertEqual(model.mem_failures[-1]["size"], 131072)
         self.assertEqual(model.events[-1][1], "错误")
 
+    def test_parses_aggregated_stage_lines(self):
+        model = MonitorModel()
+        model.ingest("[P4-DIAG][stage] tag=cruise.fetch app=Cruise id=-1 n=10 us=4000 max=15000")
+        model.ingest("[P4-DIAG][stage] tag=cruise.fetch app=Cruise id=-1 n=5 us=2000 max=6000")
+        summary = model.stage_summary("cruise.fetch")
+        self.assertEqual(summary["count"], 15)
+        self.assertEqual(summary["avg_us"], 10000 / 3.0)
+        self.assertEqual(summary["max_us"], 15000)
+        self.assertEqual(summary["last_us"], 2000)
+
     def test_first_cpu_sample_without_idle_pct_and_stack_window(self):
         model = MonitorModel()
         model.ingest("[P4-DIAG][cpu] stage=startup_complete task_count=12 stk_min=IDLE0:1200")

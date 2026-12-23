@@ -19,6 +19,7 @@
  *  - 本头文件只依赖 esp_timer，不引入 LVGL 或其他子系统。
  */
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include "esp_timer.h"
@@ -76,5 +77,74 @@ static inline void stage(const char *tag, int64_t micros)
 {
     std::printf("[P4-DIAG][stage] tag=%s us=%lld\r\n", tag ? tag : "?", static_cast<long long>(micros));
 }
+
+/*
+ * 高频阶段聚合器：只累计次数、总耗时和最大耗时，不逐次打印。
+ * 适合 tick/render 等每秒调用多次的阶段；由调用方低频调用 report() 汇总输出一行：
+ *   [P4-DIAG][stage] tag=<名称> app=<应用> id=<编号> n=<次数> us=<平均微秒> max=<最大微秒>
+ * add() 可跨线程调用；report() 读取后清零，本周期内没有调用的阶段不输出。
+ * 电脑端监控器会把 n 次合并计入该阶段（us 为平均耗时，max 为最大耗时）。
+ */
+class StageAgg {
+public:
+    explicit StageAgg(const char *tag, const char *app = nullptr, int id = -1)
+        : _tag(tag), _app(app), _id(id) {}
+
+    void add(int64_t micros)
+    {
+        if (micros < 0) {
+            micros = 0;
+        }
+        if (micros > 0x7fffffff) {
+            micros = 0x7fffffff;
+        }
+        const uint32_t value = static_cast<uint32_t>(micros);
+        _count.fetch_add(1, std::memory_order_relaxed);
+        _sum.fetch_add(static_cast<uint64_t>(value), std::memory_order_relaxed);
+        uint32_t prev = _max.load(std::memory_order_relaxed);
+        while (value > prev &&
+               !_max.compare_exchange_weak(prev, value, std::memory_order_relaxed)) {
+        }
+    }
+
+    void report()
+    {
+        const uint32_t count = _count.exchange(0, std::memory_order_relaxed);
+        const uint64_t sum = _sum.exchange(0, std::memory_order_relaxed);
+        const uint32_t peak = _max.exchange(0, std::memory_order_relaxed);
+        if (count == 0 && peak == 0) {
+            return;
+        }
+        std::printf("[P4-DIAG][stage] tag=%s app=%s id=%d n=%u us=%llu max=%u\r\n",
+                    _tag ? _tag : "?", _app ? _app : "-", _id,
+                    static_cast<unsigned>(count),
+                    static_cast<unsigned long long>(count ? sum / count : 0),
+                    static_cast<unsigned>(peak));
+    }
+
+private:
+    const char *_tag;
+    const char *_app;
+    int _id;
+    std::atomic<uint32_t> _count{0};
+    std::atomic<uint64_t> _sum{0};
+    std::atomic<uint32_t> _max{0};
+};
+
+/* 作用域形式：离开作用域时把耗时计入聚合器。 */
+class StageAggScope {
+public:
+    explicit StageAggScope(StageAgg &agg) : _agg(agg), _start(nowUs()) {}
+    ~StageAggScope()
+    {
+        _agg.add(nowUs() - _start);
+    }
+    StageAggScope(const StageAggScope &) = delete;
+    StageAggScope &operator=(const StageAggScope &) = delete;
+
+private:
+    StageAgg &_agg;
+    int64_t _start;
+};
 
 } // namespace esp_brookesia::diag

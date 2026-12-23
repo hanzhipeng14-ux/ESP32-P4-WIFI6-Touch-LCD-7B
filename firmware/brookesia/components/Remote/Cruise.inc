@@ -18,6 +18,7 @@
 #include <ctime>
 #include <cmath>
 #include <string>
+#include "systems/base/esp_brookesia_diag.hpp"
 
 extern "C" void cruise_ble(bool);
 extern "C" bool p4_card_take(void);
@@ -32,6 +33,33 @@ using diagnostics::Fix;
 static Fix phone;
 static std::atomic<bool> accept{};
 static int64_t now(){return esp_timer_get_time()/1000;}
+// 地图阶段耗时统计：高频阶段只累计，每 5 秒由 tick 汇总输出一次（模拟器下不输出）。
+#ifdef _WIN32
+struct CruiseAgg {
+    CruiseAgg(const char *,const char * =nullptr,int =-1){}
+    void add(int64_t){}
+    void report(){}
+};
+#else
+using CruiseAgg=esp_brookesia::diag::StageAgg;
+#endif
+struct CruiseTimed {
+    CruiseAgg &agg;int64_t start;
+    explicit CruiseTimed(CruiseAgg &a):agg(a),start(esp_timer_get_time()){}
+    ~CruiseTimed(){agg.add(esp_timer_get_time()-start);}
+    CruiseTimed(const CruiseTimed &)=delete;
+    CruiseTimed &operator=(const CruiseTimed &)=delete;
+};
+static CruiseAgg aggFetch("cruise.fetch","Cruise"),aggHttp("cruise.fetch.http","Cruise"),
+    aggDecode("cruise.fetch.decode","Cruise"),aggDiskRead("cruise.cache.read","Cruise"),
+    aggDiskWrite("cruise.cache.write","Cruise"),aggIo("cruise.io.job","Cruise"),
+    aggQueue("cruise.io.queue","Cruise"),aggUpload("cruise.upload","Cruise"),
+    aggRender("cruise.render","Cruise"),aggTick("cruise.tick","Cruise");
+static void reportCruiseDiag(){
+    aggFetch.report();aggHttp.report();aggDecode.report();aggDiskRead.report();
+    aggDiskWrite.report();aggIo.report();aggQueue.report();aggUpload.report();
+    aggRender.report();aggTick.report();
+}
 #ifndef _WIN32
 static void (*closeRequest)();
 static bool exitRequested;
@@ -343,6 +371,7 @@ struct Job {
     bool labelsOnly{},baseOnly{},diskOnly{},complete{},refresh{},cacheSave{};
     uint32_t checked{},priorChecksum{};
     int64_t writeMicros{};
+    int64_t queuedAt{};
     unsigned parkingEpoch{};
     long long fixTimeMs{};
     uint32_t day;
@@ -487,6 +516,7 @@ struct ActivityScope {
     ~ActivityScope(){if(index>=0)activity[index]=ok?Complete:Failed;}
 };
 static bool diskTile(Tile t,uint16_t *pixels,bool write,uint32_t *stamp=nullptr,bool *complete=nullptr,bool full=true){
+    CruiseTimed timed(write?aggDiskWrite:aggDiskRead);
     if(!caching||!pixels)return false;
     ActivityScope notice(write?int(Cache):-1);
     auto &errors=write?writeErrors:readErrors;
@@ -615,6 +645,7 @@ static void account(Job &j){
     }
 }
 static void fetch(Job &j){
+    CruiseTimed timed(aggFetch);
     auto &t=j.tile;
     static const char *layers[][2]={{"vec","cva"},{"img","cia"},{"ter","cta"}};
     auto dst=(uint16_t*)ram(131072);
@@ -632,8 +663,10 @@ static void fetch(Job &j){
         snprintf(url,sizeof url,"https://t0.tianditu.gov.cn/%s_w/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=%s&STYLE=default&TILEMATRIXSET=w&FORMAT=tiles&TILEMATRIX=%d&TILEROW=%d&TILECOL=%d&tk=%s",l,l,t.z,t.y,t.x,j.settings.key);
         if(i&&j.skipNames)break;
         j.attempt[i]=true;
-        int bytes=request(url,src,262144);
-        j.success[i]=bytes>0&&decode(src,bytes,dst,i);
+        int bytes=0;
+        {CruiseTimed timer(aggHttp);bytes=request(url,src,262144);}
+        if(bytes>0){CruiseTimed timer(aggDecode);j.success[i]=decode(src,bytes,dst,i);}
+        else j.success[i]=false;
         if(!j.success[i]){
             if(bytes<0)snprintf(j.result,sizeof j.result,"地图 HTTP %d",-bytes);
             else strcpy(j.result,!bytes?"瓦片连接或读取失败":src[0]==137||src[0]==255?"瓦片解码失败":"地图返回非图片");
@@ -956,7 +989,7 @@ static QueueHandle_t uploads,receipts;
 static void uploadWorker(void*){
     Job j{};
     while(xQueueReceive(uploads,&j,portMAX_DELAY)){
-        sendFix(j);
+        {CruiseTimed t(aggUpload);sendFix(j);}
         static bool confirmed=false;
         if(j.online&&(!j.success[0]||!confirmed)){
             printf("[P4-REPORT] %s result=%s\n",j.success[0]?"confirmed":"not confirmed",j.result);
@@ -973,12 +1006,14 @@ static void worker(void*){
         if(!xQueueReceive(jobs,&job,pdMS_TO_TICKS(100))){
             serviceTileConnection();continue;
         }
+        if(job.queuedAt)aggQueue.add(esp_timer_get_time()-job.queuedAt);
         while(reportPause.load()!=0){serviceTileConnection();vTaskDelay(pdMS_TO_TICKS(25));}
+        {CruiseTimed t(aggIo);
         if(job.kind==3)readRange(job);
         else if(job.kind==4)archive(job);
         else if(job.kind==5)saveCacheJob(job);
         else if(job.kind==2)lookup(job);
-        else fetch(job);
+        else fetch(job);}
         xQueueSend(done,&job,portMAX_DELAY);
         printf("[P4-MEM][stack] cruise_io_free=%u bytes map_http_used=%u\n",
             unsigned(uxTaskGetStackHighWaterMark(nullptr)),10000u-updateBudget());
@@ -1646,7 +1681,7 @@ static void drawTrail(lv_event_t *e){
 }
 static bool submit(Job &j){
     if(!jobs||busy)return false;
-    j.settings=cfg;j.opts=options;j.fix=fix;
+    j.settings=cfg;j.opts=options;j.fix=fix;j.queuedAt=esp_timer_get_time();
 #ifdef _WIN32
     pending=std::async(std::launch::async,simulate,j);
     busy=true;
@@ -1882,6 +1917,7 @@ static AutoZoomWriteGuard autoZoomWrites;
 static bool networkReady;
 static int64_t settleUntil;
 static void render(bool net){
+    CruiseTimed timer(aggRender);
     networkReady=net;
     bool positioned=fix.stamp||cfg.on[7];
     int layer=cfg.style*2;
@@ -2121,11 +2157,14 @@ static void releaseMapCache(){
     printf("[P4-DIAG][map] action=release freed_bytes=%zu\n",freed);
 }
 static void tick(lv_timer_t*){
+    CruiseTimed timer(aggTick);
     static int64_t phoneRetry;
+    static int64_t diagAt;
 #ifndef _WIN32
     if(exitRequested){exitRequested=false;if(closeRequest)closeRequest();return;}
 #endif
     if(accept&&now()>=phoneRetry){phoneRetry=now()+5000;cruise_ble(true);}
+    {auto t=now();if(t>=diagAt){diagAt=t+5000;reportCruiseDiag();}}
     resetQuota();result();sample();
     if(pendingRelease&&!busy)releaseMapCache();
     if(!root&&!busy)drainTileWrite("退出地图");

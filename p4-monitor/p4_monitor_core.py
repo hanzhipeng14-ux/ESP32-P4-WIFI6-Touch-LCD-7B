@@ -326,6 +326,8 @@ class MonitorModel:
         elif section == "stage":
             tag = fields.get("tag", "?")
             micros = to_number(fields.get("us"))
+            repeat = to_number(fields.get("n", 1))
+            peak = to_number(fields.get("max"))
             entry = self.stages.get(tag)
             if entry is None:
                 entry = {
@@ -338,10 +340,14 @@ class MonitorModel:
                 }
                 self.stages[tag] = entry
             if isinstance(micros, (int, float)):
-                entry["count"] += 1
-                entry["sum_us"] += micros
+                # 单次记录没有 n/max 字段；固件聚合行带 n=次数 us=平均 max=最大。
+                samples = repeat if isinstance(repeat, int) and repeat > 0 else 1
+                entry["count"] += samples
+                entry["sum_us"] += micros * samples
                 entry["last_us"] = micros
-                entry["max_us"] = micros if entry["max_us"] is None else max(entry["max_us"], micros)
+                worst = peak if isinstance(peak, (int, float)) else micros
+                worst = max(micros, worst)
+                entry["max_us"] = worst if entry["max_us"] is None else max(entry["max_us"], worst)
                 entry["min_us"] = micros if entry["min_us"] is None else min(entry["min_us"], micros)
             entry["app"] = fields.get("app", entry.get("app", "-"))
             entry["updated_at"] = received_at
