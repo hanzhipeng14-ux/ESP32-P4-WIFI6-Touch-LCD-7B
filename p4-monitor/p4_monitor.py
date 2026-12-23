@@ -1,0 +1,548 @@
+import queue
+import threading
+import tkinter as tk
+from datetime import datetime
+from tkinter import messagebox, ttk
+
+from p4_monitor_core import MonitorModel, format_bytes, used_percent
+
+
+APP_TITLE = "P4 真机监控器"
+POLL_MS = 100
+SERIAL_TIMEOUT = 0.5
+MAX_LINE_BYTES = 8192
+MAX_PENDING_MESSAGES = 2048
+BAUD_RATES = ("2000000", "115200", "921600", "460800", "230400")
+POOL_NAMES = ("INTERNAL", "DMA", "PSRAM")
+EVENT_COLORS = {"信息": "#cbd5e1", "警告": "#fbbf24", "错误": "#fb7185"}
+
+
+def available_ports():
+    try:
+        from serial.tools import list_ports
+    except ImportError as exc:
+        raise RuntimeError(
+            "缺少 pyserial。请在 p4-monitor 目录运行：python -m pip install -r requirements.txt"
+        ) from exc
+    return sorted(port.device for port in list_ports.comports())
+
+
+class SerialReader(threading.Thread):
+    def __init__(self, port, baud, messages, stop_event):
+        super().__init__(name="p4-serial-reader", daemon=True)
+        self.port = port
+        self.baud = baud
+        self.messages = messages
+        self.stop_event = stop_event
+
+    def run(self):
+        reason = "已断开"
+        dropped_lines = 0
+        try:
+            import serial
+
+            connection = serial.Serial(port=None, baudrate=self.baud, timeout=SERIAL_TIMEOUT)
+            connection.port = self.port
+            connection.dtr = False
+            connection.rts = False
+            with connection:
+                self.messages.put(("connected", self.port, self.baud))
+                while not self.stop_event.is_set():
+                    raw = connection.read_until(b"\n", size=MAX_LINE_BYTES)
+                    if raw:
+                        if dropped_lines:
+                            try:
+                                self.messages.put_nowait(("dropped", dropped_lines))
+                                dropped_lines = 0
+                            except queue.Full:
+                                dropped_lines += 1
+                                continue
+                        try:
+                            self.messages.put_nowait(
+                                ("line", raw.decode("utf-8", errors="replace").rstrip("\r\n"))
+                            )
+                        except queue.Full:
+                            dropped_lines += 1
+                reason = "已由用户断开"
+        except ImportError:
+            reason = "缺少 pyserial，请安装 requirements.txt 中的依赖"
+            self.messages.put(("error", reason))
+        except Exception as exc:
+            reason = "{}: {}".format(type(exc).__name__, exc)
+            self.messages.put(("error", reason))
+        finally:
+            if dropped_lines:
+                self.messages.put(("dropped", dropped_lines))
+            self.messages.put(("disconnected", reason))
+
+
+class P4MonitorApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title(APP_TITLE)
+        self.root.geometry("1380x900")
+        self.root.minsize(1080, 700)
+        self.root.configure(bg="#0b1220")
+
+        self.model = MonitorModel()
+        self.messages = queue.Queue(maxsize=MAX_PENDING_MESSAGES)
+        self.reader = None
+        self.stop_event = None
+        self.connected = False
+        self.connecting = False
+        self.event_filter = tk.StringVar(value="全部日志")
+        self._displayed_filter = self.event_filter.get()
+        self.port_choice = tk.StringVar(value="COM6")
+        self.baud_choice = tk.StringVar(value="2000000")
+        self.connection_text = tk.StringVar(value="未连接")
+
+        self._configure_style()
+        self._build_ui()
+        self.refresh_ports()
+        self._schedule_poll()
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+
+    def _configure_style(self):
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+        style.configure("TFrame", background="#0b1220")
+        style.configure("TLabelframe", background="#0b1220", foreground="#cbd5e1")
+        style.configure("TLabelframe.Label", background="#0b1220", foreground="#94a3b8")
+        style.configure("TLabel", background="#0b1220", foreground="#cbd5e1")
+        style.configure("TButton", padding=(10, 5))
+        style.configure("TCombobox", fieldbackground="#111c2e", foreground="#e2e8f0")
+        style.configure(
+            "Treeview",
+            background="#111c2e",
+            fieldbackground="#111c2e",
+            foreground="#e2e8f0",
+            rowheight=25,
+            borderwidth=0,
+        )
+        style.configure("Treeview.Heading", background="#1e293b", foreground="#cbd5e1")
+        style.map("Treeview", background=[("selected", "#1d4ed8")])
+
+    def _build_ui(self):
+        outer = ttk.Frame(self.root, padding=12)
+        outer.pack(fill="both", expand=True)
+
+        header = ttk.Frame(outer)
+        header.pack(fill="x", pady=(0, 9))
+        ttk.Label(header, text="P4 真机监控器", font=("Segoe UI", 18, "bold")).pack(side="left")
+        ttk.Label(
+            header,
+            text="只读取固件已有串口日志；未输出的项目显示“暂无数据”",
+            foreground="#94a3b8",
+        ).pack(side="left", padx=(16, 0), pady=(6, 0))
+
+        connection = ttk.LabelFrame(outer, text="串口连接", padding=8)
+        connection.pack(fill="x", pady=(0, 9))
+        ttk.Label(connection, text="端口").pack(side="left")
+        self.port_box = ttk.Combobox(
+            connection,
+            textvariable=self.port_choice,
+            values=("COM6",),
+            width=12,
+            state="normal",
+        )
+        self.port_box.pack(side="left", padx=(5, 6))
+        ttk.Button(connection, text="刷新端口", command=self.refresh_ports).pack(side="left")
+        ttk.Label(connection, text="波特率").pack(side="left", padx=(16, 4))
+        self.baud_box = ttk.Combobox(
+            connection,
+            textvariable=self.baud_choice,
+            values=BAUD_RATES,
+            width=11,
+            state="normal",
+        )
+        self.baud_box.pack(side="left", padx=(0, 6))
+        self.connect_button = ttk.Button(connection, text="连接", command=self.connect)
+        self.connect_button.pack(side="left")
+        self.disconnect_button = ttk.Button(
+            connection, text="断开", command=self.disconnect, state="disabled"
+        )
+        self.disconnect_button.pack(side="left", padx=(6, 12))
+        ttk.Label(connection, textvariable=self.connection_text).pack(side="left")
+        ttk.Label(
+            connection,
+            text="提示：刷机前请先断开；COM 端口同一时间通常只能由一个程序占用",
+            foreground="#fbbf24",
+        ).pack(side="right", padx=(8, 0))
+
+        memory_frame = ttk.LabelFrame(outer, text="内存概览", padding=7)
+        memory_frame.pack(fill="x", pady=(0, 9))
+        columns = ("内存池", "已用", "空闲", "最低空闲", "最大连续块", "总量", "更新时间")
+        self.memory_tree = ttk.Treeview(
+            memory_frame, columns=columns, show="headings", height=3, selectmode="none"
+        )
+        for column, width in zip(columns, (110, 110, 130, 130, 140, 130, 190)):
+            self.memory_tree.heading(column, text=column)
+            self.memory_tree.column(column, width=width, anchor="center", stretch=True)
+        self.memory_tree.pack(fill="x")
+        self.memory_tree.tag_configure("warn", foreground="#fbbf24")
+        self.memory_tree.tag_configure("normal", foreground="#e2e8f0")
+        ttk.Label(
+            memory_frame,
+            text="DMA 是 INTERNAL 的子集，不能与 INTERNAL 相加。百分比按各自 capability 总量计算。",
+            foreground="#94a3b8",
+        ).pack(anchor="w", pady=(5, 0))
+
+        middle = ttk.Panedwindow(outer, orient="horizontal")
+        middle.pack(fill="both", expand=True, pady=(0, 9))
+
+        chart_frame = ttk.LabelFrame(middle, text="内存空闲趋势（最近 15 分钟）", padding=8)
+        middle.add(chart_frame, weight=3)
+        self.chart = tk.Canvas(
+            chart_frame, height=245, bg="#0f172a", highlightthickness=0
+        )
+        self.chart.pack(fill="both", expand=True)
+        self.chart.bind("<Configure>", lambda _event: self.draw_chart())
+
+        runtime_frame = ttk.LabelFrame(middle, text="运行状态与任务栈", padding=8)
+        middle.add(runtime_frame, weight=2)
+        runtime_columns = ("项目", "当前值", "更新时间")
+        self.runtime_tree = ttk.Treeview(
+            runtime_frame, columns=runtime_columns, show="headings", height=9, selectmode="none"
+        )
+        for column, width in zip(runtime_columns, (180, 160, 130)):
+            self.runtime_tree.heading(column, text=column)
+            self.runtime_tree.column(column, width=width, anchor="w", stretch=True)
+        self.runtime_tree.pack(fill="both", expand=True)
+        self.runtime_tree.tag_configure("warn", foreground="#fbbf24")
+        self.runtime_tree.tag_configure("normal", foreground="#e2e8f0")
+
+        logs_frame = ttk.LabelFrame(outer, text="串口日志与异常事件", padding=7)
+        logs_frame.pack(fill="both", expand=True)
+        log_toolbar = ttk.Frame(logs_frame)
+        log_toolbar.pack(fill="x", pady=(0, 5))
+        ttk.Label(log_toolbar, text="显示").pack(side="left")
+        filter_box = ttk.Combobox(
+            log_toolbar,
+            textvariable=self.event_filter,
+            values=("全部日志", "仅警告与错误"),
+            width=15,
+            state="readonly",
+        )
+        filter_box.pack(side="left", padx=(5, 10))
+        filter_box.bind("<<ComboboxSelected>>", lambda _event: self.render_events())
+        ttk.Button(log_toolbar, text="清空日志", command=self.clear_events).pack(side="left")
+        self.log_count = ttk.Label(log_toolbar, text="等待串口数据", foreground="#94a3b8")
+        self.log_count.pack(side="right")
+
+        log_body = ttk.Frame(logs_frame)
+        log_body.pack(fill="both", expand=True)
+        self.log_text = tk.Text(
+            log_body,
+            height=9,
+            wrap="none",
+            bg="#020617",
+            fg="#cbd5e1",
+            insertbackground="#e2e8f0",
+            relief="flat",
+            font=("Consolas", 9),
+            state="disabled",
+        )
+        scrollbar_y = ttk.Scrollbar(log_body, orient="vertical", command=self.log_text.yview)
+        scrollbar_x = ttk.Scrollbar(logs_frame, orient="horizontal", command=self.log_text.xview)
+        self.log_text.configure(yscrollcommand=scrollbar_y.set, xscrollcommand=scrollbar_x.set)
+        self.log_text.pack(side="left", fill="both", expand=True)
+        scrollbar_y.pack(side="right", fill="y")
+        scrollbar_x.pack(fill="x")
+        for tag, color in EVENT_COLORS.items():
+            self.log_text.tag_configure(tag, foreground=color)
+
+    def refresh_ports(self):
+        selected = self.port_choice.get().strip() or "COM6"
+        try:
+            ports = available_ports()
+            values = list(ports)
+            if selected not in values:
+                values.insert(0, selected)
+            if "COM6" not in values:
+                values.insert(0, "COM6")
+            self.port_box.configure(values=values)
+            self.port_choice.set(selected)
+            self.connection_text.set("发现 {} 个串口".format(len(ports)))
+        except RuntimeError as exc:
+            self.port_box.configure(values=("COM6",))
+            self.connection_text.set("串口依赖不可用")
+            self._show_error(str(exc))
+
+    def connect(self):
+        if self.connected or self.connecting:
+            return
+        port = self.port_choice.get().strip()
+        if not port:
+            messagebox.showerror("串口错误", "请选择或输入 COM 端口。", parent=self.root)
+            return
+        try:
+            baud = int(self.baud_choice.get().strip())
+            if baud <= 0:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("波特率错误", "请输入有效的正整数波特率。", parent=self.root)
+            return
+
+        self.connecting = True
+        self.connection_text.set("正在连接 {} ...".format(port))
+        self.connect_button.configure(state="disabled")
+        self.disconnect_button.configure(state="normal")
+        self.stop_event = threading.Event()
+        self.reader = SerialReader(port, baud, self.messages, self.stop_event)
+        self.reader.start()
+
+    def disconnect(self):
+        if self.stop_event:
+            self.stop_event.set()
+            self.connection_text.set("正在断开...")
+
+    def _schedule_poll(self):
+        self.root.after(POLL_MS, self._poll_messages)
+
+    def _poll_messages(self):
+        changed = False
+        new_events = []
+        while True:
+            try:
+                message = self.messages.get_nowait()
+            except queue.Empty:
+                break
+            kind = message[0]
+            if kind == "connected":
+                self.connected = True
+                self.connecting = False
+                self.connection_text.set("已连接 {} @ {} baud".format(message[1], message[2]))
+                self.connect_button.configure(state="disabled")
+                self.disconnect_button.configure(state="normal")
+            elif kind == "line":
+                self.model.ingest(message[1])
+                new_events.append(self.model.events[-1])
+                changed = True
+            elif kind == "dropped":
+                self.model.ingest("监控器警告：串口数据过载，丢弃 {} 行日志".format(message[1]))
+                new_events.append(self.model.events[-1])
+                changed = True
+            elif kind == "error":
+                self._show_error(message[1])
+            elif kind == "disconnected":
+                self.connected = False
+                self.connecting = False
+                self.connection_text.set(message[1])
+                self.connect_button.configure(state="normal")
+                self.disconnect_button.configure(state="disabled")
+                self.reader = None
+                self.stop_event = None
+        if changed:
+            self.append_events(new_events)
+            self.render_status()
+            self.draw_chart()
+        self._schedule_poll()
+
+    def _show_error(self, message):
+        self.connection_text.set("连接错误")
+        self.model.ingest("串口错误: {}".format(message))
+        self.render_events()
+
+    def render_status(self):
+        for item in self.memory_tree.get_children():
+            self.memory_tree.delete(item)
+        for pool_name in POOL_NAMES:
+            pool = self.model.pools.get(pool_name)
+            if not pool:
+                self.memory_tree.insert(
+                    "", "end", values=(pool_name, "暂无数据", "暂无数据", "暂无数据", "暂无数据", "暂无数据", "等待日志")
+                )
+                continue
+            percent = used_percent(pool)
+            percent_text = "暂无数据" if percent is None else "{:.1f}%".format(percent)
+            tag = "warn" if percent is not None and percent >= 75 else "normal"
+            updated_at = self.model.pool_updated_at.get(pool_name)
+            self.memory_tree.insert(
+                "",
+                "end",
+                values=(
+                    pool_name,
+                    percent_text,
+                    format_bytes(pool["free"]),
+                    format_bytes(pool["minimum"]),
+                    format_bytes(pool["largest"]),
+                    format_bytes(pool["total"]),
+                    updated_at.strftime("%H:%M:%S") if updated_at else "暂无数据",
+                ),
+                tags=(tag,),
+            )
+
+        rows = []
+        if self.model.mem_info_stack_free is not None:
+            updated_at = self.model.mem_info_stack_updated_at
+            rows.append(
+                (
+                    "mem_info 栈余量",
+                    format_bytes(self.model.mem_info_stack_free),
+                    updated_at.strftime("%H:%M:%S") if updated_at else "暂无数据",
+                )
+            )
+        for task, free in sorted(self.model.stacks.items()):
+            updated_at = self.model.stack_updated_at.get(task)
+            rows.append(
+                (
+                    task + " 栈余量",
+                    format_bytes(free),
+                    updated_at.strftime("%H:%M:%S") if updated_at else "暂无数据",
+                )
+            )
+        http_updated_at = self.model.map_http_updated_at
+        rows.append(
+            (
+                "地图 HTTP 活动数",
+                "暂无数据" if self.model.map_http_used is None else str(self.model.map_http_used),
+                http_updated_at.strftime("%H:%M:%S") if http_updated_at else "暂无数据",
+            )
+        )
+        cruise = self.model.cruise
+        cruise_updated_at = self.model.cruise_updated_at
+        rows.append(
+            (
+                "瓦片 / 缓存",
+                (
+                    "{} 槽，待写 {}，hold={} blocked={} guard={}".format(
+                        cruise["tiles"], cruise["pending"], cruise["hold"], cruise["blocked"], cruise["guard"]
+                    )
+                    if cruise
+                    else "暂无数据"
+                ),
+                cruise_updated_at.strftime("%H:%M:%S") if cruise_updated_at else "暂无数据",
+            )
+        )
+        rows.append(
+            (
+                "瓦片 PSRAM",
+                (
+                    "空闲 {}，最大连续块 {}".format(
+                        format_bytes(cruise["psram_free"]), format_bytes(cruise["largest"])
+                    )
+                    if cruise
+                    else "暂无数据"
+                ),
+                cruise_updated_at.strftime("%H:%M:%S") if cruise_updated_at else "暂无数据",
+            )
+        )
+        for item in self.runtime_tree.get_children():
+            self.runtime_tree.delete(item)
+        for row in rows:
+            self.runtime_tree.insert("", "end", values=row, tags=("normal",))
+
+    def draw_chart(self):
+        canvas = self.chart
+        canvas.delete("all")
+        width = max(canvas.winfo_width(), 100)
+        height = max(canvas.winfo_height(), 100)
+        left, right, top, bottom = 55, width - 18, 22, height - 33
+        if right <= left or bottom <= top:
+            return
+
+        for percent in (0, 25, 50, 75, 100):
+            y = bottom - (bottom - top) * percent / 100
+            canvas.create_line(left, y, right, y, fill="#233047")
+            canvas.create_text(left - 8, y, text=str(percent), fill="#64748b", anchor="e")
+        canvas.create_text(8, 8, text="空闲 %", fill="#94a3b8", anchor="nw")
+
+        colors = {"INTERNAL": "#38bdf8", "DMA": "#fbbf24", "PSRAM": "#4ade80"}
+        legend_x = left + 10
+        for name in POOL_NAMES:
+            canvas.create_line(legend_x, top - 7, legend_x + 18, top - 7, fill=colors[name], width=2)
+            canvas.create_text(legend_x + 23, top - 7, text=name, fill=colors[name], anchor="w")
+            legend_x += 115
+
+        history = list(self.model.history)
+        if len(history) < 2:
+            canvas.create_text(
+                (left + right) / 2,
+                (top + bottom) / 2,
+                text="等待至少两组周期内存日志",
+                fill="#64748b",
+            )
+            return
+
+        sample_count = len(history)
+        for name in POOL_NAMES:
+            points = []
+            for index, (_received_at, values) in enumerate(history):
+                free = values.get(name)
+                total = self.model.pools.get(name, {}).get("total")
+                if free is None or not total:
+                    continue
+                x = left + (right - left) * index / max(sample_count - 1, 1)
+                y = bottom - (bottom - top) * max(0.0, min(1.0, free / total))
+                points.extend((x, y))
+            if len(points) >= 4:
+                canvas.create_line(*points, fill=colors[name], width=2, smooth=True)
+
+    def render_events(self):
+        self._displayed_filter = self.event_filter.get()
+        events = list(self.model.events)
+        if self.event_filter.get() == "仅警告与错误":
+            events = [event for event in events if event[1] in ("警告", "错误")]
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", "end")
+        for timestamp, severity, line in events:
+            prefix = timestamp.strftime("%H:%M:%S") + " [" + severity + "] "
+            self.log_text.insert("end", prefix + line + "\n", severity)
+        self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+        self.log_count.configure(
+            text="显示 {} 条 / 保留最多 {} 条".format(len(events), self.model.events.maxlen)
+        )
+
+    def append_events(self, events):
+        if self.event_filter.get() != self._displayed_filter:
+            self.render_events()
+            return
+        visible = 0
+        self.log_text.configure(state="normal")
+        for timestamp, severity, line in events:
+            if self.event_filter.get() == "仅警告与错误" and severity not in ("警告", "错误"):
+                continue
+            prefix = timestamp.strftime("%H:%M:%S") + " [" + severity + "] "
+            self.log_text.insert("end", prefix + line + "\n", severity)
+            visible += 1
+        if visible:
+            line_count = self.log_text.get("1.0", "end-1c").count("\n")
+            excess = line_count - self.model.events.maxlen
+            if excess > 0:
+                self.log_text.delete("1.0", "{}.0".format(excess + 1))
+            self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+        self.log_count.configure(
+            text="显示最多 {} 条 / 保留最多 {} 条".format(
+                self.model.events.maxlen, self.model.events.maxlen
+            )
+        )
+
+    def clear_events(self):
+        self.model.events.clear()
+        self.render_events()
+
+    def close(self):
+        if self.stop_event:
+            self.stop_event.set()
+            self.connection_text.set("正在释放 COM 端口...")
+            self._wait_for_reader()
+        else:
+            self.root.destroy()
+
+    def _wait_for_reader(self):
+        if self.reader and self.reader.is_alive():
+            self.root.after(50, self._wait_for_reader)
+        else:
+            self.root.destroy()
+
+
+def main():
+    root = tk.Tk()
+    P4MonitorApp(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
