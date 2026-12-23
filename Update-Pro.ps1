@@ -119,8 +119,8 @@ try {
         $state=git status --porcelain --untracked-files=normal -- .
         if($LASTEXITCODE){throw '无法检查工作区'}
         if($Auto -and $state){throw '固件目录有未提交内容，停止自动更新'}
-        $fingerprint="$head|$((Get-ProFileSha256 sdkconfig))|$key"
-        $reuse=!$state -and (Test-Path $ready) -and (Test-Path build\build.ninja) -and
+        $fingerprint="$((Get-ProFileSha256 sdkconfig))|$key"
+        $reuse=(Test-Path $ready) -and (Test-Path build\build.ninja) -and
                (Test-Path build\CMakeCache.txt) -and ([IO.File]::ReadAllText($ready) -ceq $fingerprint)
         [IO.File]::WriteAllText($ready,'')
         if($reuse){
@@ -135,7 +135,7 @@ try {
         if($LASTEXITCODE -or $currentHead -ne $head){throw '编译期间版本发生变化，已停止'}
         $after=git status --porcelain --untracked-files=normal -- .
         if($LASTEXITCODE -or (!$state -and $after)){throw '编译期间工程发生变化，已停止'}
-        if(!$state -and !$after -and $fingerprint -ceq "$head|$((Get-ProFileSha256 sdkconfig))|$key"){
+        if($fingerprint -ceq "$((Get-ProFileSha256 sdkconfig))|$key"){
             [IO.File]::WriteAllText($ready,$fingerprint)
         }
         if($BuildOnly){
@@ -162,7 +162,11 @@ try {
             Write-Host "[4/4] 首次更新或资源变化，完整刷写  $port" -ForegroundColor Cyan
             [IO.File]::WriteAllText($record,'')
         }
-        & $py $idf -p $port $mode
+        & $py $idf -p $port -b 921600 $mode
+        if($LASTEXITCODE){
+            Write-Host '921600 波特率刷写失败，降回 460800 重试' -ForegroundColor Yellow
+            & $py $idf -p $port -b 460800 $mode
+        }
         if($LASTEXITCODE){throw '刷机失败，请检查串口是否被占用及上方错误'}
         if($mode -eq 'flash'){[IO.File]::WriteAllText($record,$signature)}
         Write-Host "更新成功  $port" -ForegroundColor Green
