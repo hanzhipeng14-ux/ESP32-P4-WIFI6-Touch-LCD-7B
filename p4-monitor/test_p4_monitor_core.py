@@ -186,6 +186,16 @@ class MonitorModelTests(unittest.TestCase):
         self.assertTrue(warn)
         self.assertIn("监控器经验阈值", note)
 
+    def test_parses_other_app_stage_tags(self):
+        model = MonitorModel()
+        model.ingest("[P4-DIAG][stage] tag=video.scan app=VideoPlayer id=5 us=42000")
+        model.ingest("[P4-DIAG][app] name=VideoPlayer action=run id=5 us=52000")
+        summary = model.stage_summary("video.scan")
+        self.assertEqual(summary["count"], 1)
+        self.assertEqual(summary["avg_us"], 42000)
+        self.assertEqual(summary["app"], "VideoPlayer")
+        self.assertEqual(model.app_events[-1]["action"], "run")
+
 
 if __name__ == "__main__":
     unittest.main()
