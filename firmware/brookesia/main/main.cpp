@@ -43,6 +43,10 @@ using namespace esp_brookesia::systems::phone;
 
 constexpr bool EXAMPLE_SHOW_MEM_INFO = true;
 constexpr bool EXAMPLE_SHOW_MEM_INFO_LOG = true;
+// 后期需要音频时改回 true 即可恢复开机音频初始化；当前为节省内部 RAM 跳过。
+constexpr bool ENABLE_BOOT_AUDIO = false;
+// 当前不需要相机，安装应用时跳过 Camera；后期恢复改回 true。
+constexpr bool ENABLE_CAMERA_APP = false;
 
 /*
  * Apps register themselves with ESP_UTILS_REGISTER_PLUGIN_WITH_CONSTRUCTOR and
@@ -59,7 +63,7 @@ struct BootAppGroup {
 static const BootAppGroup BOOT_APP_GROUPS[] = {
     {"Loading application registry...", 65, {"DrawPanel", "Squareline"}},
     {"Loading tools...",                74, {"Calculator", "SpecAnalyzer", "Remote"}},
-    {"Loading media...",                82, {"MusicPlayer", "Camera", "VideoPlayer"}},
+    {"Loading media...",                82, {"MusicPlayer", "VideoPlayer"}},
     {"Loading system applications...",  90, {"RS485", "CAN", "Settings", "AIChats"}},
 };
 
@@ -440,20 +444,28 @@ extern "C" void app_main(void)
     ESP_LOGI(ESP_UTILS_LOG_TAG, "SPIFFS mount successfully");
     if (EXAMPLE_SHOW_MEM_INFO_LOG) log_memory_snapshot("spiffs");
 
-    refresh_boot_loading(boot_loading, "Starting audio...", 28);
-    err = board_codec_init();
-    if (err != ESP_OK) {
-        ESP_LOGE(ESP_UTILS_LOG_TAG, "Codec initialization failed: %s", esp_err_to_name(err));
-        return;
-    }
+    if (ENABLE_BOOT_AUDIO) {
+        refresh_boot_loading(boot_loading, "Starting audio...", 28);
+        err = board_codec_init();
+        if (err != ESP_OK) {
+            ESP_LOGE(ESP_UTILS_LOG_TAG, "Codec initialization failed: %s", esp_err_to_name(err));
+            return;
+        }
 
-    refresh_boot_loading(boot_loading, "Configuring audio...", 45);
-    err = board_codec_volume_set(apps::settings_storage::loadVolume(), NULL);
-    if (err != ESP_OK) {
-        ESP_LOGE(ESP_UTILS_LOG_TAG, "Codec volume setup failed: %s", esp_err_to_name(err));
-        return;
+        refresh_boot_loading(boot_loading, "Configuring audio...", 45);
+        err = board_codec_volume_set(apps::settings_storage::loadVolume(), NULL);
+        if (err != ESP_OK) {
+            ESP_LOGE(ESP_UTILS_LOG_TAG, "Codec volume setup failed: %s", esp_err_to_name(err));
+            return;
+        }
+        if (EXAMPLE_SHOW_MEM_INFO_LOG) log_memory_snapshot("audio_codec");
+    } else {
+        // 音频已关闭，保留进度文案避免开机动画停在此阶段。
+        refresh_boot_loading(boot_loading, "Audio disabled...", 28);
+        ESP_LOGI(ESP_UTILS_LOG_TAG, "Boot audio skipped (ENABLE_BOOT_AUDIO=false)");
+        refresh_boot_loading(boot_loading, "Audio disabled...", 45);
+        if (EXAMPLE_SHOW_MEM_INFO_LOG) log_memory_snapshot("audio_skipped");
     }
-    if (EXAMPLE_SHOW_MEM_INFO_LOG) log_memory_snapshot("audio_codec");
 
     /* Create a phone object */
     // From here on app_main needs the LVGL lock, and holds it long enough to freeze the spinner anyway.
@@ -521,6 +533,10 @@ extern "C" void app_main(void)
 
         if (group_index + 1 == group_count) {
             for (const auto &[name, app] : registry_apps) {
+                if (!ENABLE_CAMERA_APP && name == "Camera") {
+                    ESP_LOGI(ESP_UTILS_LOG_TAG, "Skip app: %s (ENABLE_CAMERA_APP=false)", name.c_str());
+                    continue;
+                }
                 ESP_UTILS_CHECK_FALSE_EXIT(install(name, app.get()), "Install app %s failed", name.c_str());
             }
             registry_apps.clear();

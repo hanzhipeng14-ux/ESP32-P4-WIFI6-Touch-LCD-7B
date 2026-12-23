@@ -19,6 +19,7 @@
 #include <cmath>
 #include <string>
 #include "systems/base/esp_brookesia_diag.hpp"
+#include "freertos/idf_additions.h"
 
 extern "C" void cruise_ble(bool);
 extern "C" bool p4_card_take(void);
@@ -402,8 +403,12 @@ static void closeTileConnection(){
     tileConnection=nullptr;tileResponseAt=0;
 }
 static bool tileMemoryReady(){
+    // sdio_read 需要一次 11776 字节连续 DMA 块；保留瓦片 TLS/TCP 连接前同时检查 DMA 池，
+    // 内存紧张时让 serviceTileConnection() 主动关闭连接归还缓冲，避免触发 SDIO 断言重启。
     return heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)>=48*1024&&
-           heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)>=20*1024;
+           heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)>=20*1024&&
+           heap_caps_get_free_size(MALLOC_CAP_DMA)>=32*1024&&
+           heap_caps_get_largest_free_block(MALLOC_CAP_DMA)>=20*1024;
 }
 static void serviceTileConnection(){
     if(reportPause.load()==1){
@@ -2280,7 +2285,8 @@ static void start(){
 #ifndef _WIN32
     if(reporting&&!uploads){
         uploads=xQueueCreate(1,sizeof(Job));receipts=xQueueCreate(1,sizeof(Job));
-        if(!uploads||!receipts||xTaskCreate(uploadWorker,"cruise_report",14336,nullptr,3,nullptr)!=pdPASS){
+        // 任务栈放 PSRAM，给 SDIO/内部 DMA 留出连续块；上报线程只做网络发送，不写 Flash。
+        if(!uploads||!receipts||xTaskCreatePinnedToCoreWithCaps(uploadWorker,"cruise_report",14336,nullptr,3,nullptr,tskNO_AFFINITY,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)!=pdPASS){
             if(uploads)vQueueDelete(uploads);
             if(receipts)vQueueDelete(receipts);
             uploads=receipts=nullptr;
@@ -2289,7 +2295,8 @@ static void start(){
     diagnostics::tracking=true;diagnostics::start();
     if(!jobs){
         jobs=xQueueCreate(1,sizeof(Job));done=xQueueCreate(1,sizeof(Job));
-        if(!jobs||!done||xTaskCreate(worker,"cruise_io",14336,nullptr,2,nullptr)!=pdPASS){
+        // 任务栈放 PSRAM；worker 只做 HTTP、解码和 SD 卡读写，NVS 写入仍由界面定时器线程完成。
+        if(!jobs||!done||xTaskCreatePinnedToCoreWithCaps(worker,"cruise_io",14336,nullptr,2,nullptr,tskNO_AFFINITY,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)!=pdPASS){
             if(jobs)vQueueDelete(jobs);
             if(done)vQueueDelete(done);
             jobs=done=nullptr;
