@@ -19,6 +19,10 @@ MAX_PENDING_MESSAGES = 2048
 MAX_RECORDS_PER_POLL = 500
 LOG_FLUSH_INTERVAL = 1.0
 BAUD_RATES = ("2000000", "115200", "921600", "460800", "230400")
+AUTO_PORT = "COM6"
+AUTO_BAUD = "2000000"
+AUTO_START_DELAY_MS = 300
+AUTO_RETRY_MS = 2000
 POOL_NAMES = ("INTERNAL", "DMA", "PSRAM")
 EVENT_COLORS = {"信息": "#cbd5e1", "警告": "#fbbf24", "错误": "#fb7185"}
 
@@ -161,6 +165,9 @@ class P4MonitorApp:
         self.connected = False
         self.connecting = False
         self.closing = False
+        self.auto_connect = True
+        self.auto_retry_job = None
+        self._auto_last_error = None
         self.event_filter = tk.StringVar(value="全部日志")
         self._displayed_filter = self.event_filter.get()
         self.port_choice = tk.StringVar(value="COM6")
@@ -172,6 +179,7 @@ class P4MonitorApp:
         self.refresh_ports()
         self._schedule_poll()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.root.after(AUTO_START_DELAY_MS, self._auto_connect_tick)
 
     def _configure_style(self):
         style = ttk.Style(self.root)
@@ -342,6 +350,7 @@ class P4MonitorApp:
     def connect(self):
         if self.connected or self.connecting:
             return
+        self._cancel_auto_retry()
         port = self.port_choice.get().strip()
         if not port:
             messagebox.showerror("串口错误", "请选择或输入 COM 端口。", parent=self.root)
@@ -369,9 +378,50 @@ class P4MonitorApp:
         self.reader.start()
 
     def disconnect(self):
+        self.auto_connect = False
+        self._cancel_auto_retry()
         if self.stop_event:
             self.stop_event.set()
             self.connection_text.set("正在断开...")
+
+    def _cancel_auto_retry(self):
+        if self.auto_retry_job is not None:
+            try:
+                self.root.after_cancel(self.auto_retry_job)
+            except tk.TclError:
+                pass
+            self.auto_retry_job = None
+
+    def _schedule_auto_retry(self):
+        if self.closing or not self.auto_connect or self.auto_retry_job is not None:
+            return
+        self.auto_retry_job = self.root.after(AUTO_RETRY_MS, self._auto_connect_tick)
+
+    def _auto_wait(self, reason, detail=None):
+        self.connection_text.set("自动连接 {}：{}".format(AUTO_PORT, reason))
+        text = detail or reason
+        if text != self._auto_last_error:
+            self._auto_last_error = text
+            self.model.ingest("自动连接: {}".format(text))
+            self.render_events()
+
+    def _auto_connect_tick(self):
+        self.auto_retry_job = None
+        if self.closing or not self.auto_connect or self.connected or self.connecting:
+            return
+        try:
+            ports = available_ports()
+        except RuntimeError as exc:
+            self._auto_wait("串口依赖不可用", str(exc))
+            self._schedule_auto_retry()
+            return
+        if AUTO_PORT not in ports:
+            self._auto_wait("等待 {} 接入".format(AUTO_PORT))
+            self._schedule_auto_retry()
+            return
+        self.port_choice.set(AUTO_PORT)
+        self.baud_choice.set(AUTO_BAUD)
+        self.connect()
 
     def _schedule_poll(self):
         if self.closing:
@@ -390,6 +440,7 @@ class P4MonitorApp:
             if kind == "connected":
                 self.connected = True
                 self.connecting = False
+                self._auto_last_error = None
                 self.model.start_connection()
                 log_status = "；日志 {}".format(message[3]) if message[3] else "；会话日志不可用"
                 self.connection_text.set(
@@ -432,7 +483,11 @@ class P4MonitorApp:
                 self.connected = False
                 self.connecting = False
                 self.model.mark_disconnected()
-                self.connection_text.set(reason)
+                if self.auto_connect:
+                    self._auto_wait("{}，{} 秒后重试".format(reason, AUTO_RETRY_MS // 1000), reason)
+                    self._schedule_auto_retry()
+                else:
+                    self.connection_text.set(reason)
                 self.connect_button.configure(state="normal")
                 self.disconnect_button.configure(state="disabled")
                 changed = True
@@ -448,6 +503,10 @@ class P4MonitorApp:
         self._schedule_poll()
 
     def _show_error(self, message):
+        if self.auto_connect:
+            self._auto_wait("{}，{} 秒后重试".format(message, AUTO_RETRY_MS // 1000), message)
+            self._schedule_auto_retry()
+            return
         self.connection_text.set("连接错误")
         self.model.ingest("串口错误: {}".format(message))
         self.render_events()
@@ -673,6 +732,8 @@ class P4MonitorApp:
 
     def close(self):
         self.closing = True
+        self.auto_connect = False
+        self._cancel_auto_retry()
         if self.stop_event:
             self.stop_event.set()
             self.connection_text.set("正在释放 COM 端口...")
