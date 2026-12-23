@@ -476,12 +476,15 @@ static void scan(){
     ExternalDevice imu28{ext,0x28},imu29{ext,0x29},imu49{ext,0x49},sht{ext,0x44},lux{ext,0x10},ina{ext,0x40};
     const auto imuReady=esp_timer_get_time()+1000000;
     bool identified=false;
-    char imuStatus[100]="等待九轴启动";
+    // Only one sensor_diag task runs at a time; keep the large buffers off the stack.
+    static char imuStatus[100];
+    strcpy(imuStatus,"等待九轴启动");
     bool active=false;
+    static Snapshot snap;
     do{
         bool force=retry.exchange(false);
         if(force){detecting=true;printf("[SENSOR] manual detection start\n");}
-        Snapshot snap{};
+        memset(&snap,0,sizeof snap);
         if(active&&!enableWire){gpio_reset_pin(wire::pin);active=false;}
         if(enableWire&&!active){
             gpio_set_level(wire::pin,1);
@@ -635,6 +638,6 @@ static void scan(){
 static void start(){
     wanted=true;
     if(running.exchange(true))return;
-    if(xTaskCreate([](void*){scan();running=false;vTaskDelete(nullptr);},"sensor_diag",6144,nullptr,3,nullptr)!=pdPASS)running=false;
+    if(xTaskCreate([](void*){scan();running=false;vTaskDelete(nullptr);},"sensor_diag",12288,nullptr,3,nullptr)!=pdPASS)running=false;
 }
 }
