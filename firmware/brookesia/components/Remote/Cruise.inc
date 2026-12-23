@@ -1146,9 +1146,9 @@ static void sample(){
     auto fresh=[](Fix f){return f.stamp&&esp_timer_get_time()-f.stamp<3500000;};
     fromPhone=cfg.on[0]&&options.source!=1&&fresh(mobile);
     Fix selected=fromPhone?mobile:options.source!=2&&fresh(data.fix)?data.fix:Fix{};
-    if(data.stamp&&esp_timer_get_time()-data.stamp<3500000&&!strstr(data.row[0],"待校准")){
+    if(data.stamp&&esp_timer_get_time()-data.stamp<3500000&&strstr(data.row[0],"横滚")&&!strstr(data.row[0],"待校准")){
         double a;
-        if(sscanf(data.row[0],"%lf",&a)==1&&a>=0&&a<360)selected.course=a;
+        if(sscanf(data.row[0],"%lf",&a)==1&&a>=0&&a<360&&std::isfinite(a))selected.course=a;
     }
 #ifdef _WIN32
     fix=selected;

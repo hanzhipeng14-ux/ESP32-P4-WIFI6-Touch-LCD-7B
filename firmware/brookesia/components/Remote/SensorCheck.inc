@@ -504,9 +504,9 @@ static void scan(){
                     size_t statusLength=std::min(sizeof(imuStatus)-1,strlen(snap.row[0]));
                     memcpy(imuStatus,snap.row[0],statusLength);
                     imuStatus[statusLength]=0;
-                }else if(dev->online)snprintf(imuStatus,sizeof imuStatus,"0x%02X 应答，芯片或融合未就绪",unsigned(dev->addr));
+                }else if(dev->online)snprintf(imuStatus,sizeof imuStatus,"九轴 0x%02X 应答，芯片或融合未就绪",unsigned(dev->addr));
                 else if(!imu28.online&&!imu29.online&&!imu49.online)
-                    strcpy(imuStatus,"0x28 / 0x29 / 0x49 无有效数据");
+                    strcpy(imuStatus,"九轴无有效数据 0x28/0x29/0x49");
             }
             identified=found;
         }
