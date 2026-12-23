@@ -8,6 +8,7 @@
 #include "esp_brookesia.hpp"
 
 #include "esp_cache.h"
+#include "systems/base/esp_brookesia_diag.hpp"
 #include "esp_lib_utils.h"
 #include "esp_check.h"
 #include "esp_err.h"
@@ -180,6 +181,7 @@ Camera::~Camera()
 bool Camera::run(void)
 {
     ESP_UTILS_LOGD("Run");
+    diag::StageScope diagRun("camera.run", getName(), getId());
 
     _close_requested.store(false);
     _close_notification_posted.store(false);
@@ -201,12 +203,15 @@ bool Camera::run(void)
     lv_obj_align(_status_label, LV_ALIGN_CENTER, 0, 0);
     board_display_unlock();
 
-    if (!startPreview()) {
-        board_display_lock(-1);
-        if (_status_label) {
-            lv_label_set_text(_status_label, "camera error");
+    {
+        diag::StageScope d("camera.preview_start", getName(), getId());
+        if (!startPreview()) {
+            board_display_lock(-1);
+            if (_status_label) {
+                lv_label_set_text(_status_label, "camera error");
+            }
+            board_display_unlock();
         }
-        board_display_unlock();
     }
 
     return true;
@@ -222,6 +227,7 @@ bool Camera::back(void)
 
 bool Camera::close()
 {
+    diag::StageScope diagClose("camera.close", getName(), getId());
     ESP_UTILS_LOGD("Close");
     if (!requestStopPreview()) {
         return false;

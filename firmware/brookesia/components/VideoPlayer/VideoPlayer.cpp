@@ -8,6 +8,7 @@
 #include "esp_brookesia.hpp"
 
 #include "esp_lib_utils.h"
+#include "systems/base/esp_brookesia_diag.hpp"
 #include "esp_cache.h"
 #include "esp_check.h"
 #include "esp_heap_caps.h"
@@ -168,6 +169,7 @@ namespace esp_brookesia::apps
     bool VideoPlayer::run(void)
     {
         ESP_UTILS_LOGD("Run");
+        diag::StageScope diagRun("video.run", getName(), getId());
         is_paused.store(false);
         close_requested.store(false);
         close_notification_posted.store(false);
@@ -176,6 +178,7 @@ namespace esp_brookesia::apps
             return false;
         }
         if (!sd_mounted) {
+            diag::StageScope d("video.sd_mount", getName(), getId());
             esp_err_t mount_ret = board_sdcard_mount();
             sd_mounted = mount_ret == ESP_OK || mount_ret == ESP_ERR_INVALID_STATE;
             if (!sd_mounted) {
@@ -203,12 +206,15 @@ namespace esp_brookesia::apps
             return true;
         }
 
-        if (getAviFileList(BOARD_SD_MOUNT_POINT "/avi") != ESP_OK || avi_file_count == 0)
         {
-            board_display_lock(-1);
-            lv_label_set_text(status_label, "avi error");
-            board_display_unlock();
-            return true;
+            diag::StageScope d("video.scan", getName(), getId());
+            if (getAviFileList(BOARD_SD_MOUNT_POINT "/avi") != ESP_OK || avi_file_count == 0)
+            {
+                board_display_lock(-1);
+                lv_label_set_text(status_label, "avi error");
+                board_display_unlock();
+                return true;
+            }
         }
 
         board_display_lock(-1);
@@ -229,6 +235,7 @@ namespace esp_brookesia::apps
 
     bool VideoPlayer::close()
     {
+        diag::StageScope diagClose("video.close", getName(), getId());
         ESP_UTILS_LOGD("Close");
         if (!stopPlaybackTask(pdMS_TO_TICKS(2000))) {
             ESP_LOGE(ESP_UTILS_LOG_TAG, "Playback task did not stop before close");

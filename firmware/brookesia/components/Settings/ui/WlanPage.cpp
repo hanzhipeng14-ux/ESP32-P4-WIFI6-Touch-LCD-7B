@@ -5,6 +5,7 @@
 #define ESP_UTILS_LOG_TAG "BS:WlanPage"
 #include "esp_lib_utils.h"
 #include "esp_wifi.h"
+#include "systems/base/esp_brookesia_diag.hpp"
 
 #include <algorithm>
 #include <string.h>
@@ -96,6 +97,7 @@ namespace esp_brookesia::apps
 
     bool WlanPage::run()
     {
+        diag::StageScope diagRun("wlan.run", getName(), getId());
         ESP_UTILS_LOGI("WlanPage Run");
 
         if (!board_wifi_service_is_ready()) {
@@ -129,6 +131,7 @@ namespace esp_brookesia::apps
 
     bool WlanPage::close()
     {
+        diag::StageScope diagClose("wlan.close", getName(), getId());
         ESP_UTILS_LOGI("WlanPage Close");
 
         if (ui_timer != nullptr) {
@@ -622,6 +625,7 @@ namespace esp_brookesia::apps
 
     void WlanPage::requestScan()
     {
+        diag::StageScope diagScan("wlan.scan_request", getName(), getId());
         if (link_is_joining()) {
             if (!scan_deferred) {
                 ESP_UTILS_LOGI("Wi-Fi is connecting, defer scan until the attempt finishes");

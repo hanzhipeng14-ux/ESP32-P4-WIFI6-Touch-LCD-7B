@@ -34,6 +34,7 @@
 #endif
 #define ESP_UTILS_LOG_TAG "BS:XiaozhiApp"
 #include "esp_lib_utils.h"
+#include "systems/base/esp_brookesia_diag.hpp"
 
 LV_IMG_DECLARE(img_app_xiaozhi);
 
@@ -306,8 +307,12 @@ XiaozhiApp::~XiaozhiApp()
 
 bool XiaozhiApp::run()
 {
+    diag::StageScope diagRun("aichat.run", getName(), getId());
     _ready_prompt_played.store(false);
-    createUi();
+    {
+        diag::StageScope d("aichat.ui", getName(), getId());
+        createUi();
+    }
     _visible.store(true);
     updateNetworkState();
     ControlEvent event = {};
@@ -336,6 +341,7 @@ bool XiaozhiApp::back()
 
 bool XiaozhiApp::close()
 {
+    diag::StageScope diagClose("aichat.close", getName(), getId());
     _visible.store(false);
     if (_activation_prompt) {
         _activation_prompt->cancel();

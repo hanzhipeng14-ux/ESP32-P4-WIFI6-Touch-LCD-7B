@@ -10,6 +10,7 @@
 #include "HardwareUI.hpp"
 #include "board_peripherals.h"
 #include "esp_lib_utils.h"
+#include "systems/base/esp_brookesia_diag.hpp"
 
 LV_IMG_DECLARE(img_app_rs485);
 
@@ -46,13 +47,19 @@ bool RS485Terminal::init()
 }
 bool RS485Terminal::run()
 {
-    if (_init_result != ESP_OK)
+    diag::StageScope diagRun("rs485.run", getName(), getId());
+    if (_init_result != ESP_OK) {
+        diag::StageScope d("rs485.driver_init", getName(), getId());
         _init_result = board_rs485_init();
+    }
     createUi();
-    if (_init_result == ESP_OK && !startWorker()) {
-        (void)board_rs485_deinit();
-        _init_result = ESP_ERR_NO_MEM;
-        setLabelIfChanged(_rx_text_label, "RS485 worker task creation failed");
+    {
+        diag::StageScope d("rs485.worker_start", getName(), getId());
+        if (_init_result == ESP_OK && !startWorker()) {
+            (void)board_rs485_deinit();
+            _init_result = ESP_ERR_NO_MEM;
+            setLabelIfChanged(_rx_text_label, "RS485 worker task creation failed");
+        }
     }
     return true;
 }

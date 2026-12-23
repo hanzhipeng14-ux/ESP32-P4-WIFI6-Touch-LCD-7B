@@ -16,6 +16,7 @@
 #include "board.h"
 #include "gui_music/lv_demo_music.h"
 #include "gui_music/lv_demo_music_main.h"
+#include "systems/base/esp_brookesia_diag.hpp"
 
 #define MUSIC_DIR BOARD_SPIFFS_MOUNT_POINT "/music"
 
@@ -72,7 +73,12 @@ namespace esp_brookesia::apps
             (void)close();
         }
 
-        esp_err_t ret = board_player_init();
+        diag::StageScope diagRun("music.run", getName(), getId());
+        esp_err_t ret;
+        {
+            diag::StageScope d("music.player_init", getName(), getId());
+            ret = board_player_init();
+        }
         if (ret != ESP_OK)
         {
             ESP_LOGE(TAG, "Audio player initialization failed: %s", esp_err_to_name(ret));
@@ -80,7 +86,10 @@ namespace esp_brookesia::apps
         }
         _player_active = true;
 
-        ret = board_file_instance_init(MUSIC_DIR, &_file_iterator);
+        {
+            diag::StageScope d("music.scan", getName(), getId());
+            ret = board_file_instance_init(MUSIC_DIR, &_file_iterator);
+        }
         if (ret != ESP_OK || !_file_iterator)
         {
             ESP_LOGE(TAG, "Scan music directory failed: %s", esp_err_to_name(ret));
@@ -96,7 +105,10 @@ namespace esp_brookesia::apps
             static_cast<unsigned>(file_iterator_get_count(_file_iterator)),
             MUSIC_DIR
         );
-        lv_demo_music(lv_scr_act(), _file_iterator);
+        {
+            diag::StageScope d("music.ui", getName(), getId());
+            lv_demo_music(lv_scr_act(), _file_iterator);
+        }
         _ui_active = true;
         return true;
     }
@@ -111,6 +123,7 @@ namespace esp_brookesia::apps
 
     bool MusicPlayer::close(void)
     {
+        diag::StageScope diagClose("music.close", getName(), getId());
         ESP_UTILS_LOGD("Close");
         bool ok = true;
 

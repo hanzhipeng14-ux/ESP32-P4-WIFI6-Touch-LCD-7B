@@ -9,6 +9,7 @@
 #include "HardwareUI.hpp"
 #include "board_peripherals.h"
 #include "esp_lib_utils.h"
+#include "systems/base/esp_brookesia_diag.hpp"
 
 LV_IMG_DECLARE(img_app_can);
 
@@ -63,13 +64,19 @@ bool CANTerminal::init()
 }
 bool CANTerminal::run()
 {
-    if (_init_result != ESP_OK)
+    diag::StageScope diagRun("can.run", getName(), getId());
+    if (_init_result != ESP_OK) {
+        diag::StageScope d("can.driver_init", getName(), getId());
         _init_result = board_twai_init();
+    }
     createUi();
-    if (_init_result == ESP_OK && !startWorker()) {
-        (void)board_twai_deinit();
-        _init_result = ESP_ERR_NO_MEM;
-        setLabelIfChanged(_status_label, "CAN worker task creation failed");
+    {
+        diag::StageScope d("can.worker_start", getName(), getId());
+        if (_init_result == ESP_OK && !startWorker()) {
+            (void)board_twai_deinit();
+            _init_result = ESP_ERR_NO_MEM;
+            setLabelIfChanged(_status_label, "CAN worker task creation failed");
+        }
     }
     return true;
 }
