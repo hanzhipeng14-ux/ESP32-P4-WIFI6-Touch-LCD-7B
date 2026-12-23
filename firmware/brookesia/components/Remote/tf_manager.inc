@@ -78,7 +78,9 @@ static esp_err_t tf_transfer(httpd_req_t *r,const char *src,const char *dst,size
     FILE *infile=NULL;
     int fd=-1;
     char tmp[TF_PATH+16];
-    uint8_t *buf=heap_caps_malloc(TF_BLOCK,MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA);
+    // stdio/VFS owns the SD transfer; this is an HTTP staging buffer, not a DMA descriptor.
+    uint8_t *buf=heap_caps_malloc_prefer(TF_BLOCK,2,
+        MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
     if(!buf)return tf_fail(r,"503 Service Unavailable","可用内存不足");
     bool ok=true;
     if(src){
