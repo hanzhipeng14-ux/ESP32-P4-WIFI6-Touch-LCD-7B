@@ -19,6 +19,7 @@ idf_component_register(
         esp_lvgl_adapter
         esp_netif
         esp_wifi
+        esp_timer
         nvs_flash
         board
 )
