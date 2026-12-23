@@ -1083,8 +1083,8 @@ static void advanceDrive(int dt,bool valid,double speed,bool parkConfirmed=true,
     dt=std::max(0,dt);
     bool moving=valid&&speed>=3&&moveConfirmed;
     if(moving)movedThisBoot=true;
-    if(!movedThisBoot){
-        // Retain an existing driving cycle across reboot without starting a new rest timer.
+    if(!movedThisBoot&&!clockPark){
+        // Retain an existing driving cycle across reboot; a restored parking state keeps counting rest.
         if(clockKnown&&rest<1200)drive=std::min(604800,drive+dt);
         return;
     }
@@ -1119,11 +1119,19 @@ static void restoreDrive(){
        !std::isfinite(saved.distance)||saved.distance<0)return;
     drive=saved.elapsed;rest=saved.parkedSeconds;clockKnown=saved.active;
     clockPark=saved.parked;km=saved.distance;
-    // Powered-off time continues the cycle, but cannot prove uninterrupted rest.
+    // Powered-off time continues the cycle; a saved parking state also keeps its rest progress.
     int64_t utc=time(nullptr);
-    if(clockKnown&&rest<1200&&utc>=saved.utc&&saved.utc>1700000000){
-        drive=std::min<int64_t>(604800,drive+utc-saved.utc);
-        if(utc-saved.utc>30){rest=0;clockPark=false;}
+    if(clockKnown&&utc>=saved.utc&&saved.utc>1700000000){
+        int64_t gap=std::min<int64_t>(utc-saved.utc,604800);
+        if(clockPark){
+            int until=std::max(0,1200-rest);
+            drive=std::min<int64_t>(604800,drive+std::min<int64_t>(gap,until));
+            rest=std::min<int64_t>(1380,rest+gap);
+            if(rest>=1380)finishDrive();
+        }else if(rest<1200){
+            drive=std::min<int64_t>(604800,drive+gap);
+            if(gap>30){rest=0;clockPark=false;}
+        }
     }
 }
 
@@ -1320,9 +1328,9 @@ static void showDrive(){
     if(latest>reminder){
         reminder=latest;
         if(options.alerts&&!parked)
-            reminderUntil=now()+(drive>=13200?15000:drive>=10800?10000:6000);
+            reminderUntil=now()+30000;
     }
-    bool expanded=parked||(options.alerts&&(drive>=14400||now()<reminderUntil));
+    bool expanded=parked||(options.alerts&&(drive>=13200||now()<reminderUntil));
     uint32_t color=complete?0x45e78b:parked?0x4baaff:drive>=14400?0xff6068:drive>=13200?0xff8c4b:drive>=10800?0xffc14e:0x20dce8;
     lv_obj_set_size(driveCard,334,expanded?116:58);
     bool hasAddress=address&&!lv_obj_has_flag(lv_obj_get_parent(address),LV_OBJ_FLAG_HIDDEN);
