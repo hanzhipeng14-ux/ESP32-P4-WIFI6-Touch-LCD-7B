@@ -417,21 +417,42 @@ static std::atomic<bool> followTrack{};
 // 上传得到服务端确认后才从环中释放，全部确认后清空池文件。断网或重启后从 TF 池恢复未确认点继续补传，
 // 服务端按 device+dataset+id 去重，重发安全。网页未追踪时行驶上报放宽到 60 秒，积压点多批（每批最多 10 点）补传，
 // 网页追踪时沿用快报间隔。
-static constexpr unsigned reportRingCap=8192; // 约 288KB PSRAM，按 3 秒采样约可缓存 6.8 小时
+static constexpr unsigned reportRingCap=8192; // 约 320KB PSRAM，按 3 秒采样约可缓存 6.8 小时
 static constexpr unsigned spoolBatch=256;     // 单次落盘上限（Page 缓冲可容纳）
+static constexpr int16_t reportAltitudeUnknown=-32768;
 struct ReportPoint {
     uint32_t check,id;              // check: 整条记录的校验；id: 数据集内递增序号
     int32_t lat,lon;                // 1e-7 度
     uint32_t ts;                    // UTC 秒
     uint32_t tripLo,tripHi;         // 数据集标识（会话起始毫秒时间）
     int16_t accuracy,speed,course;  // 精度×100、速度(km/h)×100、方向×100，负数表示未知
+    int16_t altitude;               // 气压海拔（米，P0 经 GPS 校准），reportAltitudeUnknown 表示未知
     uint16_t flags;                 // bit0: 数据集首点（segment_start）
+    uint16_t reserved;              // 显式保留，保证结构体无隐式填充且正好 40 字节
 };
-static_assert(sizeof(ReportPoint)==36,"ReportPoint layout");
-static uint32_t reportCheck(const ReportPoint &r){
-    auto p=(const uint8_t*)&r;uint32_t h=2166136261u;
-    for(size_t i=4;i<sizeof r;i++)h=(h^p[i])*16777619u;
+static_assert(sizeof(ReportPoint)==40,"ReportPoint layout");
+// v1（36 字节）旧池记录，只用于迁移读取。
+struct LegacyReportPoint {
+    uint32_t check,id;
+    int32_t lat,lon;
+    uint32_t ts,tripLo,tripHi;
+    int16_t accuracy,speed,course;
+    uint16_t flags;
+};
+static_assert(sizeof(LegacyReportPoint)==36,"LegacyReportPoint layout");
+static uint32_t reportCheckBytes(const void *data,size_t size){
+    auto p=(const uint8_t*)data;uint32_t h=2166136261u;
+    for(size_t i=4;i<size;i++)h=(h^p[i])*16777619u;
     return h;
+}
+static uint32_t reportCheck(const ReportPoint &r){return reportCheckBytes(&r,sizeof r);}
+static ReportPoint fromLegacy(const LegacyReportPoint &l){
+    ReportPoint r{};
+    r.id=l.id;r.lat=l.lat;r.lon=l.lon;r.ts=l.ts;r.tripLo=l.tripLo;r.tripHi=l.tripHi;
+    r.accuracy=l.accuracy;r.speed=l.speed;r.course=l.course;r.flags=l.flags;
+    r.altitude=reportAltitudeUnknown;
+    r.check=reportCheck(r);
+    return r;
 }
 static long long reportTrip(const ReportPoint &r){
     return (long long)((uint64_t(r.tripHi)<<32)|uint64_t(r.tripLo));
@@ -497,6 +518,8 @@ static unsigned reportUnpersisted(ReportPoint *out,unsigned cap,long long diskTr
 }
 static long long reportTripBase;
 static uint32_t reportNextId;
+static bool altitudeOk;
+static double altitudeM;
 static void reportSample(const Fix &f,long long ms){
     if(!reporting||f.accuracy<0||f.accuracy>50)return;
     if(!reportAlloc())return;
@@ -506,6 +529,8 @@ static void reportSample(const Fix &f,long long ms){
     r.accuracy=(int16_t)lround(f.accuracy*100);
     r.speed=f.speed>=0&&f.speed<=320?(int16_t)lround(f.speed*100):-1;
     r.course=f.course>=0&&f.course<359.995?(int16_t)lround(f.course*100):-1;
+    r.altitude=altitudeOk&&std::isfinite(altitudeM)&&altitudeM>=-1000&&altitudeM<=9000?
+        int16_t(lround(altitudeM)):reportAltitudeUnknown;
     reportLock();
     if(!reportTripBase)reportTripBase=(long long)time(nullptr)*1000;
     r.id=++reportNextId;
@@ -523,7 +548,9 @@ static void reportReset(){
     reportLock();reportRing.head=reportRing.n=0;reportTripBase=0;reportNextId=0;reportUnlock();
 }
 // TF 持久轨迹池（/sdcard/P4TRACK.BIN）：固定 12 字节头 + 连续 ReportPoint 记录。
+// v2 记录 40 字节（含气压海拔），读取时兼容 v1（36 字节）并在 archive 中迁移。
 // 上传确认游标存 NVS "spoolAck"，文件末尾由 spoolEnd 记录，写入恢复时截掉半截尾记录。
+static constexpr uint16_t spoolVersion=2;
 struct SpoolHeader {uint32_t magic;uint16_t version,recSize;uint32_t reserved;};
 static_assert(sizeof(SpoolHeader)==12,"SpoolHeader layout");
 struct SpoolAck {uint32_t magic;long long trip;uint32_t id;};
@@ -563,15 +590,28 @@ static unsigned spoolReadAfter(ReportPoint *out,unsigned cap){
     if(!fp)return 0;
     unsigned take=0;long long trip=0;long long ackT=spoolAckTrip.load();uint32_t ackI=spoolAckId.load();
     SpoolHeader h{};
-    if(fread(&h,sizeof h,1,fp)==1&&h.magic==spoolMagic&&h.version==1&&h.recSize==sizeof(ReportPoint)){
-        ReportPoint r{};
-        while(fread(&r,sizeof r,1,fp)==1){
-            if(r.check!=reportCheck(r))break;
-            if(!reportAfter(reportTrip(r),r.id,ackT,ackI))continue;
-            if(!take)trip=reportTrip(r);
-            else if(reportTrip(r)!=trip)break;
-            out[take++]=r;
-            if(take==cap)break;
+    if(fread(&h,sizeof h,1,fp)==1&&h.magic==spoolMagic){
+        if(h.version==spoolVersion&&h.recSize==sizeof(ReportPoint)){
+            ReportPoint r{};
+            while(fread(&r,sizeof r,1,fp)==1){
+                if(r.check!=reportCheck(r))break;
+                if(!reportAfter(reportTrip(r),r.id,ackT,ackI))continue;
+                if(!take)trip=reportTrip(r);
+                else if(reportTrip(r)!=trip)break;
+                out[take++]=r;
+                if(take==cap)break;
+            }
+        }else if(h.version==1&&h.recSize==sizeof(LegacyReportPoint)){
+            LegacyReportPoint l{};
+            while(fread(&l,sizeof l,1,fp)==1){
+                if(l.check!=reportCheckBytes(&l,sizeof l))break;
+                ReportPoint r=fromLegacy(l);
+                if(!reportAfter(reportTrip(r),r.id,ackT,ackI))continue;
+                if(!take)trip=reportTrip(r);
+                else if(reportTrip(r)!=trip)break;
+                out[take++]=r;
+                if(take==cap)break;
+            }
         }
     }
     fclose(fp);
@@ -1044,7 +1084,8 @@ static void lookup(Job &j){
     if(ferror(fp))villageErrors++;
     fclose(fp);
 }
-// 持久轨迹池作业（kind=4）：/sdcard/P4TRACK.BIN = 12 字节头 + 连续 36 字节 ReportPoint 记录（含校验）。
+// 持久轨迹池作业（kind=4）：/sdcard/P4TRACK.BIN = 12 字节头 + 连续 40 字节 ReportPoint 记录（含校验与气压海拔）。
+// v1（36 字节无海拔）旧文件在首次写入时迁移为 v2，旧文件备份为 P4TRACK.OLD。
 // j.spoolInit：验证或重建池文件，截掉坏尾/半截尾，返回池尾游标与末尾位置；
 // 否则把 j.page 缓冲中的 j.spoolCount 条记录追加到池尾；如池内已无未确认记录则截回 12 字节头，避免无限增长。
 static void archive(Job &j){
@@ -1059,7 +1100,7 @@ static void archive(Job &j){
     std::string dir="/sdcard";
 #endif
     auto path=dir+"/P4TRACK.BIN",old=dir+"/P4TRACK.OLD";
-    SpoolHeader head{spoolMagic,1,sizeof(ReportPoint),0};
+    SpoolHeader head{spoolMagic,spoolVersion,sizeof(ReportPoint),0};
     auto resetPool=[&]()->bool{
         remove(old.c_str());rename(path.c_str(),old.c_str());
         FILE *n=fopen(path.c_str(),"w+b");
@@ -1075,10 +1116,49 @@ static void archive(Job &j){
     bool ok=true;
     if(fseek(fp,0,SEEK_END))ok=false;
     if(ok){auto s=ftell(fp);ok=s>=0;if(ok)size=uint32_t(s);}
-    bool valid=false;
+    bool valid=false,legacy=false;
     if(ok&&size>=sizeof(SpoolHeader)&&!fseek(fp,0,SEEK_SET)){
         SpoolHeader h{};
-        if(fread(&h,sizeof h,1,fp)==1&&h.magic==spoolMagic&&h.version==1&&h.recSize==sizeof(ReportPoint))valid=true;
+        if(fread(&h,sizeof h,1,fp)==1&&h.magic==spoolMagic){
+            if(h.version==spoolVersion&&h.recSize==sizeof(ReportPoint))valid=true;
+            else if(h.version==1&&h.recSize==sizeof(LegacyReportPoint))legacy=true;
+        }
+    }
+    if(ok&&legacy){
+        // v1（36 字节，无海拔）迁移为 v2（40 字节）：写临时文件，成功后旧文件备份为 P4TRACK.OLD。
+        fclose(fp);fp=nullptr;
+        std::string tmp=dir+"/P4TRACK.TMP";
+        bool mig=false;
+        FILE *in=fopen(path.c_str(),"rb");
+        if(in){
+            FILE *out=fopen(tmp.c_str(),"w+b");
+            if(out){
+                mig=fwrite(&head,sizeof head,1,out)==1;
+                SpoolHeader h{};
+                if(mig)mig=fread(&h,sizeof h,1,in)==1;
+                LegacyReportPoint l{};
+                while(mig&&fread(&l,sizeof l,1,in)==1){
+                    if(l.check!=reportCheckBytes(&l,sizeof l))break;
+                    ReportPoint r=fromLegacy(l);
+                    if(fwrite(&r,sizeof r,1,out)!=1){mig=false;break;}
+                }
+                if(mig)mig=fflush(out)==0;
+                if(fclose(out)!=0)mig=false;
+            }
+            if(fclose(in)!=0)mig=false;
+        }
+        if(mig){
+            remove(old.c_str());
+            if(rename(path.c_str(),old.c_str())==0&&rename(tmp.c_str(),path.c_str())==0)valid=true;
+            else remove(tmp.c_str());
+        }else remove(tmp.c_str());
+        if(valid){
+            fp=fopen(path.c_str(),"r+b");
+            if(fp&&!fseek(fp,0,SEEK_END)){auto s=ftell(fp);if(s>=0)size=uint32_t(s);}
+        }else size=0;
+        if(!fp)fp=fopen(path.c_str(),"r+b");
+        if(!fp)fp=fopen(path.c_str(),"w+b");
+        if(!fp){j.success[0]=false;notice.ok=false;return;}
     }
     if(ok&&!valid){
         // 新文件、旧格式或头部损坏：旧文件备份为 P4TRACK.OLD，重新建立。
@@ -1273,12 +1353,13 @@ static void sendFix(Job &j){
         auto &r=batch[i];
         ids[i]=r.id;
         long long tm=(long long)r.ts*1000;
-        char speed[24]="null",course[24]="null";
+        char speed[24]="null",course[24]="null",altitude[24]="null";
         if(r.speed>=0)snprintf(speed,sizeof speed,"%.2f",r.speed/100.0/3.6);
         if(r.course>=0)snprintf(course,sizeof course,"%.2f",r.course/100.0);
+        if(r.altitude!=reportAltitudeUnknown)snprintf(altitude,sizeof altitude,"%d",int(r.altitude));
         int len=snprintf(body+used,sizeof body-used,
-            "%s{\"id\":%u,\"trip_id\":\"%s\",\"time_ms\":%lld,\"elapsed_ms\":%lld,\"lat\":%.7f,\"lon\":%.7f,\"accuracy_m\":%.2f,\"gps_altitude_m\":null,\"vertical_accuracy_m\":null,\"speed_mps\":%s,\"bearing_deg\":%s,\"satellites\":null,\"segment_start\":%d}",
-            i?",":"",unsigned(r.id),trip,tm,std::max(0LL,tm-tripMs),r.lat/1e7,r.lon/1e7,r.accuracy/100.0,speed,course,int((r.flags&1)||r.id==1));
+            "%s{\"id\":%u,\"trip_id\":\"%s\",\"time_ms\":%lld,\"elapsed_ms\":%lld,\"lat\":%.7f,\"lon\":%.7f,\"accuracy_m\":%.2f,\"gps_altitude_m\":%s,\"vertical_accuracy_m\":null,\"speed_mps\":%s,\"bearing_deg\":%s,\"satellites\":null,\"segment_start\":%d}",
+            i?",":"",unsigned(r.id),trip,tm,std::max(0LL,tm-tripMs),r.lat/1e7,r.lon/1e7,r.accuracy/100.0,altitude,speed,course,int((r.flags&1)||r.id==1));
         if(len<0||size_t(used+len)+3>sizeof body)return;
         used+=len;
     }
@@ -1396,8 +1477,6 @@ struct ParkingPause {
 static ParkingPause parkingPause;
 static char readings[7][100];
 static double km;
-static bool altitudeOk;
-static double altitudeM;
 static const int reminderPoints[]={3600,7200,10800,11400,12000,12600,13200,13500,13800,14100,14400};
 static int reminder=-1;
 static int64_t reminderUntil;
