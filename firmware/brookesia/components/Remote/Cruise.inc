@@ -3028,7 +3028,7 @@ static void openMap(){
 
     button(toolsLayer,924,362,86,"定位",[](lv_event_t*){follow=true;manual=0;});
 #ifndef _WIN32
-    button(toolsLayer,924,424,86,"关闭",[](lv_event_t*){exitRequested=true;});
+    button(root,924,424,86,"关闭",[](lv_event_t*){exitRequested=true;});
 #endif
     style=button(toolsLayer,796,528,106,"矢量",[](lv_event_t*){
         cfg.style=(cfg.style+1)%3;change(level);save();settleUntil=now()+180;render(networkReady);
