@@ -8,6 +8,7 @@
 #include "esp_sntp.h"
 #include "esp_wifi.h"
 #include "esp_heap_caps.h"
+#include "esp_spiffs.h"
 #include "esp_jpeg_dec.h"
 #include "board_storage.h"
 #include <sys/stat.h>
@@ -68,6 +69,14 @@ static void reportCruiseDiag(){
     aggFetch.report();aggHttp.report();aggDecode.report();aggDiskRead.report();
     aggDiskWrite.report();aggIo.report();aggQueue.report();aggUpload.report();
     aggRender.report();aggTick.report();
+#ifndef _WIN32
+    size_t flashTotal=0,flashUsed=0;
+    bool flashOk=esp_spiffs_info("storage",&flashTotal,&flashUsed)==ESP_OK&&flashUsed<=flashTotal;
+    printf("[P4-DIAG][mem] src=cruise dma_free=%u dma_largest=%u flash_free=%u flash_total=%u flash_ok=%d\n",
+        unsigned(heap_caps_get_free_size(MALLOC_CAP_DMA)),
+        unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_DMA)),
+        flashOk?unsigned(flashTotal-flashUsed):0u,flashOk?unsigned(flashTotal):0u,int(flashOk));
+#endif
 }
 #ifndef _WIN32
 static void (*closeRequest)();
@@ -2706,6 +2715,7 @@ static void tick(lv_timer_t*){
         }
     }
     char clock[12]="--:--",signal[16]="--";
+    char dmaText[24]="--",flashText[24]="--";
 #ifdef _WIN32
     struct tm local{};localtime_s(&local,&utc);strftime(clock,sizeof clock,"%H:%M",&local);
     MEMORYSTATUSEX m{};m.dwLength=sizeof m;GlobalMemoryStatusEx(&m);
@@ -2721,15 +2731,26 @@ static void tick(lv_timer_t*){
     char mem[24]="--";int used=usage(MALLOC_CAP_SPIRAM);
     int ramPercent=usage(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
     if(used>=0)snprintf(mem,sizeof mem,"%d%%",used);
+    snprintf(dmaText,sizeof dmaText,"%uK",unsigned(heap_caps_get_free_size(MALLOC_CAP_DMA)/1024));
+    static int64_t flashAt;
+    static unsigned flashFreeKb;
+    static bool flashOk;
+    if(t>=flashAt){
+        flashAt=t+5000;
+        size_t totalBytes=0,usedBytes=0;
+        flashOk=esp_spiffs_info("storage",&totalBytes,&usedBytes)==ESP_OK&&usedBytes<=totalBytes;
+        flashFreeKb=flashOk?unsigned((totalBytes-usedBytes)/1024):0;
+    }
+    if(flashOk)snprintf(flashText,sizeof flashText,"%u.%uM",flashFreeKb/1024,flashFreeKb%1024*10/1024);
 #endif
     const char *gps=fromPhone?"手机 GPS":fix.stamp?"板载 GPS":"GPS --";
 #ifdef _WIN32
     gps=fix.stamp?"模拟 GPS":"GPS --";
 #endif
-    lv_label_set_text_fmt(hud,"%s   %s   %s    RAM %d%%    PSRAM %s    Wi-Fi %s    %s",
+    lv_label_set_text_fmt(hud,"%s  %s  %s  RAM %d%%  PSRAM %s  DMA %s  Flash %s  Wi-Fi %s  %s",
         clock,gps,
         cfg.on[2]?(!history||writeFault?"记录失败":!fix.stamp||fix.speed<0?"记录 --":sampling.stopped?"已停车":"记录中"):"记录关",
-        ramPercent,mem,signal,reporting?(net?report:"上报 --"):"");
+        ramPercent,mem,dmaText,flashText,signal,reporting?(net?report:"上报 --"):"");
     if(quotaOpen&&panel)refreshQuota();
     // 拖动地图后，车辆一旦开始移动即恢复跟随当前位置；手势后 2 秒内不拉回，避免拖动被立即弹回。
     if(!follow&&movingConfirmed&&fix.stamp&&t-lastMapGesture>=2000){
