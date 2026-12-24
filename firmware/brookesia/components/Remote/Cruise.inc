@@ -1226,7 +1226,7 @@ static void sendFix(Job &j){
         if(r.course>=0)snprintf(course,sizeof course,"%.2f",r.course/100.0);
         int len=snprintf(body+used,sizeof body-used,
             "%s{\"id\":%u,\"trip_id\":\"%s\",\"time_ms\":%lld,\"elapsed_ms\":%lld,\"lat\":%.7f,\"lon\":%.7f,\"accuracy_m\":%.2f,\"gps_altitude_m\":null,\"vertical_accuracy_m\":null,\"speed_mps\":%s,\"bearing_deg\":%s,\"satellites\":null,\"segment_start\":%d}",
-            i?",":"",r.id,trip,tm,std::max(0LL,tm-tripMs),r.lat/1e7,r.lon/1e7,r.accuracy/100.0,speed,course,int((r.flags&1)||r.id==1));
+            i?",":"",unsigned(r.id),trip,tm,std::max(0LL,tm-tripMs),r.lat/1e7,r.lon/1e7,r.accuracy/100.0,speed,course,int((r.flags&1)||r.id==1));
         if(len<0||size_t(used+len)+3>sizeof body)return;
         used+=len;
     }
@@ -1260,7 +1260,7 @@ static void sendFix(Job &j){
         if(logAt-lastLogAt>=10000||!ok){
             lastLogAt=logAt;
             printf("[P4-DIAG][report] batch=%u ring=%u dropped=%u pool=%u follow=%d ok=%d replay=%d\n",
-                take,reportCount(),reportDropped.load(),spoolEnd.load(),int(follow),int(ok),int(replay));
+                take,reportCount(),reportDropped.load(),unsigned(spoolEnd.load()),int(follow),int(ok),int(replay));
         }
     }
     cJSON_Delete(root);
