@@ -397,6 +397,7 @@ struct Gps {
     char lastReply[72]{};
     int64_t lastValidAt=0,lastSwitchAt=0,pendingBaudAt=0;
     int pendingBaud=0;
+    unsigned long rawCount=0;
     Gps(){
         if(uart_is_driver_installed(port))return;
         uart_config_t c{};
@@ -523,6 +524,7 @@ struct Gps {
         }
         if(strcmp(f[0]+3,"RMC"))return;
         last=esp_timer_get_time();
+        lastValidAt=last;
         fix={};
         if(last-qualityAt<3500000)fix.accuracy=estimate;
         strcpy(result,"已通信 · 未定位");
@@ -558,6 +560,7 @@ struct Gps {
         for(int i=0;i<16;i++){
             int n=uart_read_bytes(port,data,sizeof data,0);
             if(n<=0)break;
+            rawCount+=(unsigned long)n;
             received=esp_timer_get_time();
             for(int j=0;j<n;j++){
                 char c=data[j];
@@ -572,13 +575,18 @@ struct Gps {
             setBaud(pendingBaud);
             printf("[SENSOR] gps baud=%d\n",baudRate);
             pendingBaud=0;
+            rawCount=0;
         }
-        if(owned&&now-lastValidAt>5000000&&now-lastSwitchAt>2000000){
-            // Alternate 9600/115200 until the module answers; covers old 9600 modules and LC76G at 115200.
-            int next=baudRate==9600?115200:9600;
+        if(owned&&now-lastValidAt>5000000&&now-lastSwitchAt>3000000){
+            // Try the common module speeds in turn; raw= shows whether bytes arrive at all on the current speed.
+            static constexpr int bauds[]={9600,115200,38400,4800};
+            size_t index=0;
+            for(size_t i=0;i<sizeof(bauds)/sizeof(bauds[0]);i++)if(bauds[i]==baudRate){index=i;break;}
+            int next=bauds[(index+1)%(sizeof(bauds)/sizeof(bauds[0]))];
+            printf("[SENSOR] gps baud=%d raw=%lu\n",baudRate,rawCount);
+            rawCount=0;
             setBaud(next);
             lastSwitchAt=now;
-            printf("[SENSOR] gps baud=%d\n",baudRate);
         }
         strcpy(s,last&&now-last<3500000?result:received&&now-received<3500000?"无有效 RMC":"未收到数据");
     }
