@@ -413,8 +413,8 @@ struct Gps {
     static int systemIndex(const char *talker){
         if(!strncmp(talker,"GP",2))return 0;
         if(!strncmp(talker,"GL",2))return 1;
-        if(!strncmp(talker,"GA",2))return 2;
-        if(!strncmp(talker,"BD",2)||!strncmp(talker,"GB",2)||!strncmp(talker,"BM",2))return 3;
+        if(!strncmp(talker,"GA",2))return 3;
+        if(!strncmp(talker,"BD",2)||!strncmp(talker,"GB",2)||!strncmp(talker,"BM",2))return 2;
         if(!strncmp(talker,"GQ",2)||!strncmp(talker,"QZ",2))return 4;
         return -1;
     }
