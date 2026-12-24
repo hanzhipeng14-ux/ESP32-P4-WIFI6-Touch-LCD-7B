@@ -26,7 +26,14 @@ extern "C" void cruise_ble(bool);
 extern "C" bool p4_card_take(void);
 extern "C" void p4_card_release(void);
 struct CardAccess {
-    bool held=p4_card_take();
+    bool held;
+    // 双通道下另一线程可能正在读写 SD 卡：短暂等待释放，避免直接当缓存未命中。
+    explicit CardAccess(unsigned waitMs=0){
+        held=p4_card_take();
+        for(unsigned waited=0;!held&&waited<waitMs;waited+=10){
+            vTaskDelay(pdMS_TO_TICKS(10));held=p4_card_take();
+        }
+    }
     ~CardAccess(){if(held)p4_card_release();}
 };
 #endif
@@ -363,6 +370,7 @@ static void resetRange(){
 }
 struct Job {
     int kind;
+    unsigned char lane{};
     Page *page;
     unsigned first,last;
     Tile tile;
@@ -385,11 +393,13 @@ struct Job {
     Fix fix;
     char result[100];
 };
+static constexpr unsigned kTileLanes=2;
 #ifdef _WIN32
 static std::future<Job> pending;
 static bool jobs=true;
 #else
-static QueueHandle_t jobs,done;
+static QueueHandle_t jobs[kTileLanes],done;
+static unsigned mapLanes; // 实际启动成功的瓦片通道数
 
 #endif
 static std::atomic<bool> reporting{},villages{};
@@ -564,49 +574,70 @@ static unsigned spoolReadAfter(ReportPoint *out,unsigned cap){
 #ifdef _WIN32
 static void *ram(size_t bytes){return malloc(bytes);}
 using desktop::decode;
-static int request(const char *url,uint8_t *buf,int cap){return desktop::download(url,buf,cap);}
+static int request(const char *url,uint8_t *buf,int cap,const char *body=nullptr,const char *token=nullptr,unsigned lane=0){
+    (void)body;(void)token;(void)lane;
+    return desktop::download(url,buf,cap);
+}
 #else
-// Used only by the map IO worker, never by position uploads or history requests.
-// 0 normal, 1 uploader requests yield, 2 map worker closed its retained connection.
+// 双通道瓦片下载：每个通道各保留一条 HTTPS 连接，空闲 3 秒、内存不足或上报让路时
+// 由该通道自己的 worker 关闭并清理，归还 TLS/TCP 缓冲。
+// 0 normal, 1 uploader requests yield, 2 every map channel closed its retained connection.
 static std::atomic<int> reportPause{};
-static esp_http_client_handle_t tileConnection;
-static int64_t tileResponseAt;
-static void closeTileConnection(){
-    if(tileConnection){esp_http_client_close(tileConnection);esp_http_client_cleanup(tileConnection);}
-    tileConnection=nullptr;tileResponseAt=0;
+static std::atomic<int> laneAckGoal{1};
+// 工程未开启 MBEDTLS_THREADING_C：首条瓦片 HTTPS 握手初始化证书包时串行执行，
+// 避免两条通道同时首次 attach 造成全局静态状态竞态；之后各通道用各自独立 TLS 上下文。
+static std::atomic<bool> crtReady{},crtBusy{};
+static std::atomic<bool> tileLaneClosed[kTileLanes];
+static esp_http_client_handle_t tileConnection[kTileLanes];
+static int64_t tileResponseAt[kTileLanes];
+static void closeTileConnection(unsigned lane){
+    if(lane>=kTileLanes)return;
+    if(tileConnection[lane]){esp_http_client_close(tileConnection[lane]);esp_http_client_cleanup(tileConnection[lane]);}
+    tileConnection[lane]=nullptr;tileResponseAt[lane]=0;
 }
 static bool tileMemoryReady(){
-    // sdio_read 需要一次 11776 字节连续 DMA 块；保留瓦片 TLS/TCP 连接前同时检查 DMA 池，
-    // 内存紧张时让 serviceTileConnection() 主动关闭连接归还缓冲，避免触发 SDIO 断言重启。
-    return heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)>=48*1024&&
-           heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)>=20*1024&&
-           heap_caps_get_free_size(MALLOC_CAP_DMA)>=32*1024&&
-           heap_caps_get_largest_free_block(MALLOC_CAP_DMA)>=20*1024;
+    // sdio_read 需要一次 11776 字节连续 DMA 块；两条通道并行时保留更多余量，
+    // 内存紧张时 serviceTileConnection() 主动关闭连接归还缓冲，避免触发 SDIO 断言重启。
+    return heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)>=64*1024&&
+           heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)>=32*1024&&
+           heap_caps_get_free_size(MALLOC_CAP_DMA)>=48*1024&&
+           heap_caps_get_largest_free_block(MALLOC_CAP_DMA)>=32*1024;
 }
-static void serviceTileConnection(){
+static void serviceTileConnection(unsigned lane){
+    if(lane>=kTileLanes)return;
     if(reportPause.load()==1){
-        closeTileConnection();reportPause=2;
-    }else if(tileConnection&&(now()-tileResponseAt>=3000||!tileMemoryReady()))closeTileConnection();
+        if(!tileLaneClosed[lane].exchange(true)){
+            closeTileConnection(lane);
+            int closed=0;
+            for(unsigned i=0;i<kTileLanes;i++)if(tileLaneClosed[i].load())closed++;
+            if(closed>=laneAckGoal.load())reportPause=2;
+        }
+    }else if(tileConnection[lane]&&(now()-tileResponseAt[lane]>=3000||!tileMemoryReady())){
+        closeTileConnection(lane);
+    }
 }
 struct ReportTurn {
     bool ready=false;
     ReportTurn(){
+        for(auto &f:tileLaneClosed)f=false;
+        laneAckGoal=int(mapLanes?mapLanes:1);
         reportPause=1;auto deadline=now()+8000;
         while(reportPause.load()!=2&&now()<deadline)vTaskDelay(pdMS_TO_TICKS(25));
         ready=reportPause.load()==2;
     }
-    ~ReportTurn(){reportPause=0;}
+    ~ReportTurn(){reportPause=0;for(auto &f:tileLaneClosed)f=false;}
 };
-static int request(const char *url,uint8_t *buf,int cap,const char *body=nullptr,const char *token=nullptr){
+static int request(const char *url,uint8_t *buf,int cap,const char *body=nullptr,const char *token=nullptr,unsigned lane=0){
+    if(lane>=kTileLanes)lane=0;
     if(!body)while(reportPause.load()!=0){
-        serviceTileConnection();vTaskDelay(pdMS_TO_TICKS(25));
+        serviceTileConnection(lane);vTaskDelay(pdMS_TO_TICKS(25));
     }
     bool tile=!body&&!strncmp(url,"https://t0.tianditu.gov.cn/",strlen("https://t0.tianditu.gov.cn/"));
-    if(tile)serviceTileConnection();
+    if(tile)serviceTileConnection(lane);
     esp_http_client_config_t opt{};
     opt.url=url;opt.timeout_ms=4500;opt.crt_bundle_attach=esp_crt_bundle_attach;
     opt.disable_auto_redirect=true;
-    auto h=tile&&tileConnection?tileConnection:esp_http_client_init(&opt);
+    auto h=tile&&tileConnection[lane]?tileConnection[lane]:esp_http_client_init(&opt);
     if(!h){
         if(body)printf("[P4-REPORT] stage=client_init internal=%u largest=%u DMA=%u\n",
             unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)),
@@ -614,7 +645,7 @@ static int request(const char *url,uint8_t *buf,int cap,const char *body=nullptr
             unsigned(heap_caps_get_free_size(MALLOC_CAP_DMA)));
         return 0;
     }
-    if(tile&&h==tileConnection&&esp_http_client_set_url(h,url)!=ESP_OK){closeTileConnection();return 0;}
+    if(tile&&h==tileConnection[lane]&&esp_http_client_set_url(h,url)!=ESP_OK){closeTileConnection(lane);return 0;}
     int size=0;
     if(body){
         esp_http_client_set_method(h,HTTP_METHOD_POST);
@@ -624,11 +655,20 @@ static int request(const char *url,uint8_t *buf,int cap,const char *body=nullptr
     }
     int len=body?strlen(body):0;
     const char *stage="connect";
-    bool reused=tile&&h==tileConnection;
+    bool reused=tile&&h==tileConnection[lane];
     int64_t started=now();
     esp_err_t openRc=ESP_FAIL;
     int writeRc=-1;
     int64_t headersRc=-1;
+    // 首次瓦片握手串行化：仅一条通道先进入握手完成证书包初始化，其余通道等待其结束。
+    bool tileInitOwner=false;
+    if(tile&&!crtReady.load()){
+        if(!crtBusy.exchange(true))tileInitOwner=true;
+        else{
+            auto deadline=now()+6000;
+            while(!crtReady.load()&&now()<deadline)vTaskDelay(pdMS_TO_TICKS(10));
+        }
+    }
     if((openRc=esp_http_client_open(h,len))==ESP_OK){
         stage="send";
         if(!len||(writeRc=esp_http_client_write(h,body,len))==len){
@@ -639,13 +679,14 @@ static int request(const char *url,uint8_t *buf,int cap,const char *body=nullptr
             }
         }
     }
+    if(tileInitOwner){crtBusy=false;crtReady=true;}
     int status=esp_http_client_get_status_code(h);
     if(tile&&(size<=0||status!=200)){
         // 瓦片失败时才输出：失败阶段、耗时、各阶段返回值和 TLS 错误，用于区分卡在 TCP 还是握手。
         int tlsErr=0,tlsFlags=0;
         esp_http_client_get_and_clear_last_tls_error(h,&tlsErr,&tlsFlags);
-        printf("[P4-MAP] tile failed stage=%s ms=%lld open=%d write=%d headers=%lld http=%d errno=%d tls=%d tls_flags=%d reused=%d mem_ok=%d\n",
-            stage,static_cast<long long>(now()-started),static_cast<int>(openRc),writeRc,
+        printf("[P4-MAP] tile failed stage=%s lane=%u ms=%lld open=%d write=%d headers=%lld http=%d errno=%d tls=%d tls_flags=%d reused=%d mem_ok=%d\n",
+            stage,lane,static_cast<long long>(now()-started),static_cast<int>(openRc),writeRc,
             static_cast<long long>(headersRc),status,
             esp_http_client_get_errno(h),tlsErr,tlsFlags,reused?1:0,tileMemoryReady()?1:0);
     }
@@ -655,9 +696,9 @@ static int request(const char *url,uint8_t *buf,int cap,const char *body=nullptr
         unsigned(heap_caps_get_free_size(MALLOC_CAP_DMA)),unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_DMA)));
     if(!body&&status>0&&status!=200)size=-status;
     if(tile&&size>0&&status==200&&tileMemoryReady()&&reportPause.load()==0){
-        tileConnection=h;tileResponseAt=now();
+        tileConnection[lane]=h;tileResponseAt[lane]=now();
     }else{
-        if(tile&&tileConnection==h){tileConnection=nullptr;tileResponseAt=0;}
+        if(tile&&tileConnection[lane]==h){tileConnection[lane]=nullptr;tileResponseAt[lane]=0;}
         esp_http_client_close(h);esp_http_client_cleanup(h);
     }
     return size;
@@ -716,7 +757,7 @@ static bool diskTile(Tile t,uint16_t *pixels,bool write,uint32_t *stamp=nullptr,
     auto folder=desktop::folder();
     if(folder.empty()){errors++;return false;}
 #else
-    CardAccess access;
+    CardAccess access(200);
     if(!access.held)return false;
     if(board_sdcard_mount()!=ESP_OK){errors++;return false;}
     std::string folder="/sdcard";
@@ -856,7 +897,7 @@ static void fetch(Job &j){
         if(i&&j.skipNames)break;
         j.attempt[i]=true;
         int bytes=0;
-        {CruiseTimed timer(aggHttp);bytes=request(url,src,262144);}
+        {CruiseTimed timer(aggHttp);bytes=request(url,src,262144,nullptr,nullptr,j.lane%kTileLanes);}
         if(bytes>0){CruiseTimed timer(aggDecode);j.success[i]=decode(src,bytes,dst,i);}
         else j.success[i]=false;
         if(!j.success[i]){
@@ -952,7 +993,7 @@ static void lookup(Job &j){
 #ifdef _WIN32
     FILE *fp=fopen((desktop::folder()+"/villages.p4v").c_str(),"rb");
 #else
-    CardAccess access;
+    CardAccess access(120);
     if(!access.held){strcpy(j.result,"TF 忙");return;}
     const char *path="/sdcard/p4jk/admin/villages.p4v";
     FILE *fp=fopen(path,"rb");
@@ -1004,7 +1045,7 @@ static void archive(Job &j){
     auto dir=desktop::folder();
     if(dir.empty())return;
 #else
-    CardAccess lock;
+    CardAccess lock(200);
     if(!lock.held||board_sdcard_mount()!=ESP_OK)return;
     std::string dir="/sdcard";
 #endif
@@ -1282,14 +1323,17 @@ static void uploadWorker(void*){
             unsigned(uxTaskGetStackHighWaterMark(nullptr)));
     }
 }
-static void worker(void*){
+static void worker(void* arg){
+    unsigned lane=unsigned((intptr_t)arg);
+    if(lane>=kTileLanes||!jobs[lane])vTaskDelete(nullptr);
     Job job{};
     for(;;){
-        if(!xQueueReceive(jobs,&job,pdMS_TO_TICKS(100))){
-            serviceTileConnection();continue;
+        if(!xQueueReceive(jobs[lane],&job,pdMS_TO_TICKS(100))){
+            serviceTileConnection(lane);continue;
         }
+        job.lane=static_cast<unsigned char>(lane);
         if(job.queuedAt)aggQueue.add(esp_timer_get_time()-job.queuedAt);
-        while(reportPause.load()!=0){serviceTileConnection();vTaskDelay(pdMS_TO_TICKS(25));}
+        while(reportPause.load()!=0){serviceTileConnection(lane);vTaskDelay(pdMS_TO_TICKS(25));}
         {CruiseTimed t(aggIo);
         if(job.kind==3)readRange(job);
         else if(job.kind==4)archive(job);
@@ -1297,7 +1341,9 @@ static void worker(void*){
         else if(job.kind==2)lookup(job);
         else fetch(job);}
         xQueueSend(done,&job,portMAX_DELAY);
-        printf("[P4-MEM][stack] cruise_io_free=%u bytes map_http_used=%u\n",
+        if(lane)printf("[P4-MEM][stack] cruise_io1_free=%u bytes map_http_used=%u\n",
+            unsigned(uxTaskGetStackHighWaterMark(nullptr)),10000u-updateBudget());
+        else printf("[P4-MEM][stack] cruise_io_free=%u bytes map_http_used=%u\n",
             unsigned(uxTaskGetStackHighWaterMark(nullptr)),10000u-updateBudget());
     }
 }
@@ -1466,6 +1512,41 @@ static void restoreDrive(){
 static int64_t lastSample,reportAt,villageAt;
 static bool movingConfirmed;
 static bool busy;
+static unsigned laneMask; // 非 WIN32：位掩码记录在途通道；WIN32 仅用 busy
+// 各通道当前在途的瓦片任务（仅瓦片类 Job 占用通道；写盘/归档/上报等独占任务要求全空闲）
+static bool laneTileActive[kTileLanes];
+static Tile laneTile[kTileLanes];
+static bool lanesFull(){
+#ifdef _WIN32
+    return busy;
+#else
+    unsigned lanes=mapLanes?mapLanes:1;
+    unsigned mask=lanes>=32?~0u:(1u<<lanes)-1u;
+    return (laneMask&mask)==mask;
+#endif
+}
+static bool lanesIdle(){
+#ifdef _WIN32
+    return !busy;
+#else
+    return laneMask==0;
+#endif
+}
+static int laneFree(){
+#ifdef _WIN32
+    return busy?-1:0;
+#else
+    unsigned lanes=mapLanes?mapLanes:1;
+    for(unsigned i=0;i<lanes&&i<kTileLanes;i++)if(!(laneMask&(1u<<i)))return int(i);
+    return -1;
+#endif
+}
+static bool tileInflight(int x,int y,int z,int style){
+    for(unsigned i=0;i<kTileLanes;i++)
+        if(laneTileActive[i]&&laneTile[i].x==x&&laneTile[i].y==y&&
+           laneTile[i].z==z&&laneTile[i].style==style)return true;
+    return false;
+}
 static void sample(){
     auto t=now();
     diagnostics::Snapshot data{};
@@ -1984,15 +2065,32 @@ static void drawTrail(lv_event_t *e){
     }
 }
 static bool submit(Job &j){
+#ifdef _WIN32
     if(!jobs||busy)return false;
     j.settings=cfg;j.opts=options;j.fix=fix;j.queuedAt=esp_timer_get_time();
-#ifdef _WIN32
     pending=std::async(std::launch::async,simulate,j);
     busy=true;
+    return true;
 #else
-    busy=xQueueSend(jobs,&j,0)==pdTRUE;
+    if(!jobs[0])return false;
+    // 瓦片类任务（kind 0）可分到任一空闲通道并行；其余任务（写盘/归档/历史/村名）独占执行。
+    bool tile=(j.kind==0);
+    int lane;
+    if(tile){
+        lane=laneFree();
+        if(lane<0)return false;
+    }else{
+        if(!lanesIdle())return false;
+        lane=0;
+    }
+    j.settings=cfg;j.opts=options;j.fix=fix;j.queuedAt=esp_timer_get_time();
+    j.lane=static_cast<unsigned char>(lane);
+    if(xQueueSend(jobs[lane],&j,0)!=pdTRUE)return false;
+    laneMask|=1u<<lane;
+    busy=true;
+    if(tile){laneTileActive[lane]=true;laneTile[lane]=j.tile;}
+    return true;
 #endif
-    return busy;
 }
 struct PendingTileWrite {Tile tile{};bool complete{};};
 static PendingTileWrite tileWrites[64];
@@ -2083,15 +2181,7 @@ static void reportTileMemory(){
         heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
 #endif
 }
-static void result(){
-    Job j{};
-#ifdef _WIN32
-    if(!busy||pending.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
-    j=pending.get();
-#else
-    if(!done||!xQueueReceive(done,&j,0))return;
-#endif
-    busy=false;
+static void handleJob(Job &j){
     if(j.kind==5){
         cacheWriteInFlight=false;
         cachePressure.written(j.success[0]);
@@ -2180,6 +2270,25 @@ static void result(){
     if(j.online&&j.attempt[1]&&!j.success[1])mapState=std::string("注记 ")+j.result;
     else mapState.clear();
 }
+static void result(){
+#ifdef _WIN32
+    Job j{};
+    if(!busy||pending.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
+    j=pending.get();
+    busy=false;
+    handleJob(j);
+#else
+    if(!done)return;
+    Job j{};
+    while(xQueueReceive(done,&j,0)){
+        unsigned lane=j.lane<kTileLanes?j.lane:0;
+        if(j.kind==0)laneTileActive[lane]=false;
+        laneMask&=~(1u<<lane);
+        handleJob(j);
+    }
+    busy=laneMask!=0;
+#endif
+}
 
 struct AutoZoom {
     double average{};
@@ -2263,7 +2372,7 @@ static void render(bool net){
     if(!caching)cachePressure={};
     else cachePressure.observe(tileWriteCount,cacheReserveLow());
     if(wasHolding&&!cachePressure.holding)cacheBatch=false;
-    if(!busy&&tileWriteCount){
+    if(lanesIdle()&&tileWriteCount){
         if(!caching){while(tileWriteCount)drainTileWrite();cacheBatch=false;cacheProgress.active=false;}
         else if(cachePressure.holding&&!cachePressure.blocked){
             cacheBatch=true;
@@ -2275,8 +2384,9 @@ static void render(bool net){
                  (tileWriteCount>=64||cacheReserveLow()||
                   (t-lastMapGesture<1000&&tileWriteCount>=7)))drainTileWrite(tileWriteCount>=64?"暂存已满":cacheReserveLow()?"内存保护":"拖图保护");
     }
-    if(positioned&&(caching||allowed)&&!busy&&!cachePressure.paused()&&t>=settleUntil&&t>=retry){
+    if(positioned&&(caching||allowed)&&!lanesFull()&&!cachePressure.paused()&&t>=settleUntil&&t>=retry){
         j.online=allowed;j.day=quota.day;j.skipNames=false;j.baseOnly=true;
+        int style=cfg.style+3*int(options.names);
         auto find=[&](int x,int y)->Slot*{
             for(auto &slot:slots)if(slot.tile.pixels&&slot.tile.x==x&&slot.tile.y==y&&
                 slot.tile.z==level&&slot.tile.style==cfg.style+3*int(options.names))return &slot;
@@ -2295,6 +2405,7 @@ static void render(bool net){
                 continue;
             }
             visibleMissing=true;
+            if(tileInflight(x,y,level,style))continue;
             int d=abs(x*256-left-384)+abs(y*256-top-220);
             if(!failed(x,y,allowed)&&d<best){j.tile={x,y,level,cfg.style+3*int(options.names),nullptr};best=d;}
         }
@@ -2315,7 +2426,8 @@ static void render(bool net){
                     for(int cross=-2;cross<=2;cross++){
                         int x=dx?(dx>0?maxX+depth:minX-depth):(minX+maxX)/2+cross;
                         int y=dy?(dy>0?maxY+depth:minY-depth):(minY+maxY)/2+cross;
-                        if(x<0||y<0||x>=(1<<level)||y>=(1<<level)||find(x,y)||failed(x,y,pass==1))continue;
+                        if(x<0||y<0||x>=(1<<level)||y>=(1<<level)||find(x,y)||failed(x,y,pass==1)||
+                           tileInflight(x,y,level,style))continue;
                         int distance=abs(x*256-left-384)+abs(y*256-top-220);
                         if(distance<best){j.tile={x,y,level,cfg.style+3*int(options.names),nullptr};
                             j.diskOnly=pass==0;j.online=pass==1;best=distance;}
@@ -2326,7 +2438,8 @@ static void render(bool net){
                 for(auto &slot:slots){
                     auto &tile=slot.tile;
                     bool shown=slot.view&&!lv_obj_has_flag(slot.view,LV_OBJ_FLAG_HIDDEN);
-                    if(!shown||slot.labelled||t<slot.labelsAt)continue;
+                    if(!shown||slot.labelled||t<slot.labelsAt||
+                       tileInflight(tile.x,tile.y,tile.z,tile.style))continue;
                     auto copy=(uint16_t*)ram(131072);
                     if(!copy)break;
                     memcpy(copy,tile.pixels,131072);j.tile=tile;j.tile.pixels=copy;
@@ -2340,6 +2453,7 @@ static void render(bool net){
             for(auto &slot:slots){
                 bool shown=slot.view&&!lv_obj_has_flag(slot.view,LV_OBJ_FLAG_HIDDEN);
                 if(!shown||!slot.labelled||t<slot.labelsAt||utc<1700000000||
+                   tileInflight(slot.tile.x,slot.tile.y,slot.tile.z,slot.tile.style)||
                    (slot.checked&&utc>=slot.checked&&utc-slot.checked<7*86400))continue;
                 j.tile=slot.tile;j.tile.pixels=nullptr;j.refresh=true;j.baseOnly=false;
                 j.labelsOnly=false;j.diskOnly=false;j.online=true;best=0;lastUpdateCheck=t;break;
@@ -2639,14 +2753,31 @@ static void start(){
         }
     }
     diagnostics::tracking=true;diagnostics::start();
-    if(!jobs){
-        jobs=xQueueCreate(1,sizeof(Job));done=xQueueCreate(1,sizeof(Job));
+    if(!jobs[0]){
+        jobs[0]=xQueueCreate(2,sizeof(Job));done=xQueueCreate(kTileLanes*2,sizeof(Job));
         // 任务栈放 PSRAM；worker 只做 HTTP、解码和 SD 卡读写，NVS 写入仍由界面定时器线程完成。
-        if(!jobs||!done||xTaskCreatePinnedToCoreWithCaps(worker,"cruise_io",14336,nullptr,2,nullptr,tskNO_AFFINITY,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)!=pdPASS){
-            if(jobs)vQueueDelete(jobs);
-            if(done)vQueueDelete(done);
-            jobs=done=nullptr;
+        // 双通道：两个 worker 各自一条 job 队列与一条 HTTPS 连接，下载完成后各自关闭连接归还缓冲。
+        bool ok=jobs[0]&&done;
+        mapLanes=0;
+        if(ok){
+            for(unsigned lane=0;lane<kTileLanes;lane++){
+                if(lane>0)jobs[lane]=xQueueCreate(2,sizeof(Job));
+                const char *name=lane?"cruise_io1":"cruise_io";
+                if(!jobs[lane]||xTaskCreatePinnedToCoreWithCaps(worker,name,14336,(void*)(intptr_t)lane,2,nullptr,
+                        tskNO_AFFINITY,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)!=pdPASS)break;
+                mapLanes=lane+1;
+            }
+            ok=mapLanes>0;
+            for(unsigned lane=mapLanes;lane<kTileLanes;lane++)
+                if(jobs[lane]){vQueueDelete(jobs[lane]);jobs[lane]=nullptr;}
         }
+        if(!ok){
+            for(unsigned lane=0;lane<kTileLanes;lane++)if(jobs[lane]){vQueueDelete(jobs[lane]);jobs[lane]=nullptr;}
+            if(done)vQueueDelete(done);
+            done=nullptr;
+            mapLanes=0;
+        }
+        printf("[P4-DIAG][map] action=lanes lanes=%u\n",mapLanes);
     }
 #endif
     if(!timer)timer=lv_timer_create(tick,100,nullptr);
