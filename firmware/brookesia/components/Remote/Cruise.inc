@@ -377,6 +377,7 @@ struct Job {
     long long fixTimeMs{};
     uint32_t day;
     bool attempt[2],success[2],skipNames;
+    bool follow{},followKnown{};
     Fix fix;
     char result[100];
 };
@@ -388,6 +389,46 @@ static QueueHandle_t jobs,done;
 
 #endif
 static std::atomic<bool> reporting{},villages{};
+// 网页未开启追踪时行驶上报放宽到 60 秒：期间按 3 秒节奏把位置点暂存在 PSRAM 环形缓冲，
+// 由上报线程分批（每批最多 10 点）补传；本地轨迹记录仍走原来的 history/NVS，不受影响。
+static constexpr unsigned backlogSize=128;
+static constexpr int64_t backlogPushMs=3000;
+struct BacklogPoint { Fix f; long long ms; };
+static BacklogPoint *backlog;
+static unsigned backlogHead,backlogN,backlogDropped;
+static int64_t backlogAt;
+static std::atomic<bool> followTrack{};
+#ifdef _WIN32
+static void backlogLock(){}
+static void backlogUnlock(){}
+#else
+static portMUX_TYPE backlogMux=portMUX_INITIALIZER_UNLOCKED;
+static void backlogLock(){portENTER_CRITICAL(&backlogMux);}
+static void backlogUnlock(){portEXIT_CRITICAL(&backlogMux);}
+#endif
+static bool backlogAlloc(){
+    if(backlog)return true;
+#ifdef _WIN32
+    backlog=(BacklogPoint*)malloc(backlogSize*sizeof(BacklogPoint));
+#else
+    backlog=(BacklogPoint*)heap_caps_aligned_alloc(16,backlogSize*sizeof(BacklogPoint),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+#endif
+    return backlog!=nullptr;
+}
+static unsigned backlogPending(){
+    backlogLock();unsigned count=backlogN;backlogUnlock();
+    return count;
+}
+static void backlogClear(){
+    backlogLock();backlogHead=backlogN=0;backlogUnlock();
+}
+static void backlogPush(const Fix &f,long long ms){
+    if(!backlogAlloc())return;
+    backlogLock();
+    if(backlogN==backlogSize){backlogHead=(backlogHead+1)%backlogSize;backlogN--;backlogDropped++;}
+    backlog[(backlogHead+backlogN++)%backlogSize]={f,ms};
+    backlogUnlock();
+}
 #ifdef _WIN32
 static void *ram(size_t bytes){return malloc(bytes);}
 using desktop::decode;
@@ -942,15 +983,40 @@ static void sendFix(Job &j){
     static Config owner{};
     static unsigned queuedParking=0;
     auto &s=j.settings;auto f=j.fix;
+    j.follow=false;j.followKnown=false;
     strcpy(j.result,"上报未确认");
     if(!pendingFix){strcpy(j.result,"上报内存不足");return;}
-    if(!reporting||!configured(s)||(!j.parkingEpoch&&esp_timer_get_time()-f.stamp>3500000))return;
+    // 非停车上报：当前点过旧时，如果环形缓冲里还有积压采样点，仍允许补传。
+    bool stale=!j.parkingEpoch&&esp_timer_get_time()-f.stamp>3500000;
+    if(stale&&!(backlogPending()>0&&!followTrack.load()))return;
+    if(!reporting||!configured(s))return;
     if(strcmp(owner.url,s.url)||strcmp(owner.device,s.device)||strcmp(owner.token,s.token)){
         owner=s;head=n=id=0;start=0;queuedParking=0;
+        backlogClear();backlogAt=0;
     }
     long long ms=j.fixTimeMs?j.fixTimeMs:(long long)time(nullptr)*1000;
     if(!start)start=ms;
-    if(f.accuracy>=0&&f.accuracy<=50&&(!j.parkingEpoch||queuedParking!=j.parkingEpoch)){
+    if(!j.parkingEpoch&&!followTrack.load()){
+        // 网页未追踪：轨迹采样已按 3 秒节奏进入环形缓冲，这里整体搬入待上报队列，按每批 10 点补传。
+        unsigned drained=0;
+        long long nowMs=(long long)time(nullptr)*1000;
+        if(backlog){
+            backlogLock();
+            while(backlogN){
+                auto &p=backlog[backlogHead];backlogHead=(backlogHead+1)%backlogSize;backlogN--;
+                if(p.f.accuracy<0||p.f.accuracy>50)continue;
+                if(nowMs-p.ms>120000)continue;
+                if(n==capacity){head=(head+1)%capacity;n--;}
+                pendingFix[(head+n++)%capacity]={p.f,p.ms,++id};
+                drained++;
+            }
+            backlogUnlock();
+        }
+        if(!drained&&f.accuracy>=0&&f.accuracy<=50){
+            if(n==capacity){head=(head+1)%capacity;n--;}
+            pendingFix[(head+n++)%capacity]={f,ms,++id};
+        }
+    }else if(f.accuracy>=0&&f.accuracy<=50&&(!j.parkingEpoch||queuedParking!=j.parkingEpoch)){
         if(j.parkingEpoch)queuedParking=j.parkingEpoch;
         if(n==capacity){head=(head+1)%capacity;n--;}
         pendingFix[(head+n++)%capacity]={f,ms,++id};
@@ -1001,7 +1067,18 @@ static void sendFix(Job &j){
     if(!ok)printf("[P4-REPORT] stage=acknowledgement expected=%u received=%d\n",take,cJSON_GetArraySize(ack));
     notice.ok=ok;
     j.success[0]=ok;
-    j.skipNames=n>0||(!j.parkingEpoch&&cJSON_GetNumberValue(cJSON_GetObjectItem(root,"follow_ms"))>0);
+    bool follow=!j.parkingEpoch&&cJSON_GetNumberValue(cJSON_GetObjectItem(root,"follow_ms"))>0;
+    j.skipNames=n>0||follow;
+    j.followKnown=!j.parkingEpoch;j.follow=follow;
+    if(!j.parkingEpoch){
+        static int64_t lastLogAt;
+        auto logAt=now();
+        if(logAt-lastLogAt>=10000||!ok){
+            lastLogAt=logAt;
+            printf("[P4-DIAG][report] batch=%u backlog=%u dropped=%u follow=%d ok=%d\n",
+                take,backlogPending()+n,backlogDropped,int(follow),int(ok));
+        }
+    }
     cJSON_Delete(root);
 }
 static QueueHandle_t uploads,receipts;
@@ -1257,7 +1334,16 @@ static void sample(){
         if(!dirty)dirtySince=t;
         count++;dirty=true;
         if(!(count%16)||sampling.stopped)flushTrack();
-
+        // 上报开关打开且未处于网页追踪时，把同一个采样点放入上报缓冲，60 秒批量补传。
+        if(!finalPoint&&reporting&&!followTrack.load()&&fix.accuracy>=0&&fix.accuracy<=50){
+            backlogPush(fix,(long long)p.ts*1000);
+            backlogAt=t;
+        }
+    }else if((!history||!cfg.on[2])&&reporting&&!followTrack.load()&&!parkingPause.parked&&fix.speed>=3&&
+             fix.accuracy>=0&&fix.accuracy<=50&&t-backlogAt>=backlogPushMs){
+        // 关闭本地轨迹记录时，上报仍按 3 秒节奏采样进缓冲，保持服务端轨迹密度。
+        backlogPush(fix,(long long)time(nullptr)*1000);
+        backlogAt=t;
     }
 }
 
@@ -2217,7 +2303,11 @@ static void tick(lv_timer_t*){
     {
         parkingPause.acknowledge(update.parkingEpoch,update.success[0],update.skipNames);
         strcpy(report,update.result);
-        if(update.online&&(!update.success[0]||update.skipNames))reportAt=std::min<int64_t>(reportAt,t+(update.success[0]?1500:3000));
+        if(update.followKnown&&followTrack.load()!=update.follow){
+            followTrack=update.follow;reportAt=0;
+        }
+        if(update.online&&update.success[0]&&update.skipNames)reportAt=std::min<int64_t>(reportAt,t+1500);
+        else if(update.online&&!update.success[0])reportAt=std::min<int64_t>(reportAt,t+3000);
     }
 #endif
     static bool lastNet=false,parked=false,located=false;
@@ -2232,12 +2322,13 @@ static void tick(lv_timer_t*){
 #ifdef _WIN32
         strcpy(report,"模拟不上传");
 #else
-        update.success[0]=false;update.skipNames=false;update.kind=0;update.page=nullptr;update.settings=cfg;update.fix=stop?parkingPause.finalFix:fix;update.online=net;
+        update.success[0]=false;update.skipNames=false;update.follow=false;update.followKnown=false;update.kind=0;update.page=nullptr;update.settings=cfg;update.fix=stop?parkingPause.finalFix:fix;update.online=net;
         update.parkingEpoch=stop?parkingPause.epoch:0;update.fixTimeMs=stop?parkingPause.timeMs:0;
         if(!uploads)strcpy(report,"上报启动失败");
         else xQueueOverwrite(uploads,&update);
 #endif
-        reportAt=t+1000*(stop?options.stopped:options.interval);
+        // 网页追踪时沿用原间隔（回执会把 reportAt 压到 1.5 秒快报）；未追踪时行驶上报放宽到 60 秒。
+        reportAt=t+1000*(stop?options.stopped:(followTrack.load()?options.interval:60));
     }
     if(rangeStart!=firstDay()||rangeEnd!=lastDay())resetRange();
     if(!busy&&history&&count>backed&&(count-backed>=256||sampling.stopped)&&t>=backupAt){
