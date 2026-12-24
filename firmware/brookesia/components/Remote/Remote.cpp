@@ -165,12 +165,86 @@ extern "C" void remote_start() {
 namespace esp_brookesia::apps {
 class Remote final: public systems::phone::App {
     lv_obj_t *overlay=nullptr,*values[7]{},*hint=nullptr,*p0Back=nullptr,*p0Emphasis=nullptr;
+    lv_obj_t *gpsOverlay=nullptr,*gpsCoord=nullptr,*gpsState=nullptr,*gpsSys[5]{},*gpsReply=nullptr;
     void stopDetection(){
         if(!diagnostics::tracking)diagnostics::wanted=false;
         diagnostics::enableWire=false;
         diagnostics::calibrating=false;
         if(overlay&&lv_obj_is_valid(overlay))lv_obj_delete(overlay);
-        overlay=p0Back=p0Emphasis=nullptr;
+        overlay=p0Back=p0Emphasis=gpsOverlay=gpsCoord=gpsState=gpsReply=nullptr;
+        for(auto &s:gpsSys)s=nullptr;
+    }
+    void closeGps(){
+        if(gpsOverlay&&lv_obj_is_valid(gpsOverlay))lv_obj_delete(gpsOverlay);
+        gpsOverlay=gpsCoord=gpsState=gpsReply=nullptr;
+        for(auto &s:gpsSys)s=nullptr;
+    }
+    void refreshGps(const diagnostics::Snapshot &data,bool fresh){
+        const auto &g=data.gps;
+        char buf[256];
+        if(!fresh){
+            lv_label_set_text(gpsCoord,"等待传感器数据…");
+            lv_label_set_text(gpsState,"传感器快照超时，等待重新采样");
+            for(auto s:gpsSys)if(s)lv_label_set_text(s,"--");
+            lv_label_set_text(gpsReply,g.lastReply[0]?g.lastReply:"暂无应答");
+            return;
+        }
+        const bool located=g.ggaUsed>0&&(data.fix.lat!=0||data.fix.lon!=0);
+        char course[24],hdop[16];
+        if(data.fix.course>=0&&data.fix.speed>3)snprintf(course,sizeof course,"%.0f°",data.fix.course);
+        else snprintf(course,sizeof course,"--");
+        snprintf(buf,sizeof buf,"%s   航向 %s",data.row[1],course);
+        lv_label_set_text(gpsCoord,buf);
+        if(g.hdop>=0)snprintf(hdop,sizeof hdop,"%.1f",g.hdop);
+        else snprintf(hdop,sizeof hdop,"--");
+        snprintf(buf,sizeof buf,"%s  ·  使用星 %d  ·  HDOP %s  ·  定位质量 %d  ·  波特 %d  ·  %s",
+            located?"已定位":"未定位",int(g.ggaUsed),hdop,int(g.ggaQuality),g.baud,
+            g.gsvSeen?"GSV 正常":"未收到 GSV");
+        lv_label_set_text(gpsState,buf);
+        for(int i=0;i<5;i++){
+            if(!gpsSys[i])continue;
+            if(!g.gsvSeen)lv_label_set_text(gpsSys[i],"未收到 GSV");
+            else{snprintf(buf,sizeof buf,"可见 %02d     参与 %02d",int(g.visible[i]),int(g.used[i]));lv_label_set_text(gpsSys[i],buf);}
+        }
+        lv_label_set_text(gpsReply,g.lastReply[0]?g.lastReply:"暂无应答");
+    }
+    void openGps(){
+        if(gpsOverlay||!overlay)return;
+        auto previous=page;
+        gpsOverlay=page=lv_obj_create(overlay);
+        lv_obj_remove_style_all(gpsOverlay);
+        lv_obj_set_size(gpsOverlay,lv_pct(100),lv_pct(100));
+        lv_obj_set_style_bg_opa(gpsOverlay,255,0);
+        lv_obj_set_style_bg_color(gpsOverlay,lv_color_hex(0x081421),0);
+        label(26,14,"GPS 详情   LC76G");
+        button(846,10,148,"返回检测",[](lv_event_t *e){static_cast<Remote*>(lv_event_get_user_data(e))->closeGps();});
+        gpsCoord=label(26,68,"--");
+        lv_obj_set_width(gpsCoord,976);
+        gpsState=label(26,100,"--");
+        lv_obj_set_width(gpsState,976);
+        label(26,140,"分系统卫星（来自 GSV）");
+        const char* names[]={"GPS","GLONASS","BeiDou","Galileo","QZSS"};
+        for(int i=0;i<5;i++){
+            label(48,172+i*34,names[i]);
+            gpsSys[i]=label(240,172+i*34,"--");
+            lv_obj_set_width(gpsSys[i],500);
+        }
+        label(26,352,"模块设置（TX=GPIO30，经 RX 线发送 $PAIR 指令）");
+        button(24,388,158,"波特9600",[](lv_event_t *){diagnostics::gpsCommand("PAIR864,0,0,9600");});
+        button(186,388,158,"波特115200",[](lv_event_t *){diagnostics::gpsCommand("PAIR864,0,0,115200");});
+        button(348,388,158,"1Hz",[](lv_event_t *){diagnostics::gpsCommand("PAIR050,1000");});
+        button(510,388,158,"5Hz",[](lv_event_t *){diagnostics::gpsCommand("PAIR050,200");});
+        button(672,388,158,"10Hz",[](lv_event_t *){diagnostics::gpsCommand("PAIR050,100");});
+        button(834,388,158,"查版本",[](lv_event_t *){diagnostics::gpsCommand("PQTMVERNO");});
+        button(24,448,158,"星系全开",[](lv_event_t *){diagnostics::gpsCommand("PAIR066,1,1,1,1,1,0");});
+        button(186,448,158,"常用四系统",[](lv_event_t *){diagnostics::gpsCommand("PAIR066,1,1,1,1,0,0");});
+        button(348,448,158,"热启",[](lv_event_t *){diagnostics::gpsCommand("PAIR004");});
+        button(510,448,158,"温启",[](lv_event_t *){diagnostics::gpsCommand("PAIR005");});
+        button(672,448,158,"冷启",[](lv_event_t *){diagnostics::gpsCommand("PAIR006");});
+        gpsReply=label(26,516,"暂无应答");
+        lv_obj_set_width(gpsReply,976);
+        page=previous;
+        refresh();
     }
     void detect(){
         if(overlay)return;
@@ -204,6 +278,10 @@ class Remote final: public systems::phone::App {
             lv_obj_remove_flag(card,LV_OBJ_FLAG_SCROLLABLE);
             auto name=label(x+18,y+12,titles[i]);
             lv_obj_set_width(name,cardWidth-36);
+            if(i==1){
+                lv_obj_set_width(name,320);
+                button(x+cardWidth-122,y+18,104,"详情",[](lv_event_t *e){static_cast<Remote*>(lv_event_get_user_data(e))->openGps();});
+            }
             if(i==2){
                 lv_obj_set_width(name,150);
                 p0Back=label(x+185,y+10,"P0 1013.25 hPa · 待GNSS");
@@ -216,7 +294,7 @@ class Remote final: public systems::phone::App {
             }
             int valueY=y+(i==2?40:i==5?44:i>=3?42:52);
             values[i]=label(x+18,valueY,"检测中");
-            lv_obj_set_width(values[i],cardWidth-36);
+            lv_obj_set_width(values[i],cardWidth-(i==1?140:36));
             if(i==5)lv_obj_set_height(values[i],104);
             if(i==2){
                 lv_obj_set_height(values[i],54);
@@ -267,6 +345,11 @@ class Remote final: public systems::phone::App {
             data=diagnostics::latest;
             portEXIT_CRITICAL(&diagnostics::guard);
             const bool fresh=data.stamp&&esp_timer_get_time()-data.stamp<3500000;
+            if(gpsOverlay){
+                if(diagnostics::detecting)lv_label_set_text(gpsState,"正在重新检测…");
+                else refreshGps(data,fresh);
+                return;
+            }
             for(int i=0;i<7;i++){
                 const char *text=fresh?data.row[i]:"--";
                 if(i==2&&fresh){

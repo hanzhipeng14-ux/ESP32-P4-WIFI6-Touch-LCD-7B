@@ -15,7 +15,15 @@ struct BarometerSample {
     int64_t uptimeMs{},utcEpoch{};
     bool hasGrade{},referenceCalibrated{},hasGnssAltitude{};
 };
-struct Snapshot { char row[7][192]; char detail[100]; Fix fix; int64_t stamp{}; };
+struct GpsSat {
+    unsigned char visible[5]{},used[5]{};
+    unsigned char ggaUsed{},ggaQuality{};
+    double hdop{-1};
+    int baud{};
+    char lastReply[72]{};
+    bool gsvSeen{};
+};
+struct Snapshot { char row[7][192]; char detail[100]; Fix fix; int64_t stamp{}; GpsSat gps{}; };
 static std::atomic<bool> tracking{};
 static Snapshot latest{};
 static portMUX_TYPE guard=portMUX_INITIALIZER_UNLOCKED;
@@ -360,56 +368,148 @@ static void finish(char *s){
     else snprintf(s,100,"%.1f °C",t);
 }
 }
+static portMUX_TYPE gpsCmdGuard=portMUX_INITIALIZER_UNLOCKED;
+static char gpsCmdBuf[96]{};
+static std::atomic<bool> gpsCmdReady{};
+static void gpsCommand(const char *body){
+    if(!body||!*body)return;
+    portENTER_CRITICAL(&gpsCmdGuard);
+    snprintf(gpsCmdBuf,sizeof gpsCmdBuf,"%s",body);
+    portEXIT_CRITICAL(&gpsCmdGuard);
+    gpsCmdReady=true;
+}
 struct Gps {
     Fix fix;
     static constexpr auto port=UART_NUM_2;
+    static constexpr int txPin=30,rxPin=28;
     bool owned=false;
-    char line[120]{},result[96]{};
+    char line[160]{},result[96]{};
     size_t used=0;
     int64_t last=0,received=0,qualityAt=0,gnssAltitudeAt=0,gnssGoodSince=0;
     double estimate=-1,gnssAltitude{};
     bool gnssAltitudeGood=false;
+    int baudRate=9600;
+    unsigned char ggaUsed{},ggaQuality{};
+    double hdop{-1};
+    unsigned char sysVisible[5]{},sysUsed[5]{},pendingVisible[5]{},pendingUsed[5]{},pendingPages[5]{};
+    int64_t sysAt[5]{};
+    bool gsvSeen=false;
+    char lastReply[72]{};
+    int64_t lastValidAt=0,lastSwitchAt=0,pendingBaudAt=0;
+    int pendingBaud=0;
     Gps(){
         if(uart_is_driver_installed(port))return;
         uart_config_t c{};
         c.baud_rate=9600;c.data_bits=UART_DATA_8_BITS;c.stop_bits=UART_STOP_BITS_1;
         c.parity=UART_PARITY_DISABLE;c.source_clk=UART_SCLK_DEFAULT;
-        if(uart_driver_install(port,4096,0,0,nullptr,0)!=ESP_OK)return;
-        if(uart_param_config(port,&c)!=ESP_OK||uart_set_pin(port,UART_PIN_NO_CHANGE,28,UART_PIN_NO_CHANGE,UART_PIN_NO_CHANGE)!=ESP_OK){
+        if(uart_driver_install(port,4096,512,0,nullptr,0)!=ESP_OK)return;
+        if(uart_param_config(port,&c)!=ESP_OK||uart_set_pin(port,txPin,rxPin,UART_PIN_NO_CHANGE,UART_PIN_NO_CHANGE)!=ESP_OK){
             uart_driver_delete(port);return;
         }
         owned=true;
     }
     ~Gps(){if(owned)uart_driver_delete(port);}
+    static int systemIndex(const char *talker){
+        if(!strncmp(talker,"GP",2))return 0;
+        if(!strncmp(talker,"GL",2))return 1;
+        if(!strncmp(talker,"GA",2))return 2;
+        if(!strncmp(talker,"BD",2)||!strncmp(talker,"GB",2)||!strncmp(talker,"BM",2))return 3;
+        if(!strncmp(talker,"GQ",2)||!strncmp(talker,"QZ",2))return 4;
+        return -1;
+    }
+    void setBaud(int b){
+        if(!owned)return;
+        if(uart_set_baudrate(port,b)==ESP_OK){baudRate=b;uart_flush_input(port);}
+    }
+    void send(const char *body){
+        if(!owned||!body||!*body)return;
+        char buf[96];size_t n=0;
+        buf[n++]='$';
+        for(const char *q=body;*q&&n<sizeof(buf)-6;q++)buf[n++]=*q;
+        unsigned sum=0;
+        for(size_t i=1;i<n;i++)sum^=uint8_t(buf[i]);
+        n+=size_t(snprintf(buf+n,sizeof(buf)-n,"*%02X",sum));
+        int written=uart_write_bytes(port,buf,n);
+        printf("[SENSOR] gps cmd=%s bytes=%d\n",buf,written);
+        if(!strncmp(body,"PAIR864,",8)){
+            const char *comma=strrchr(body,',');
+            if(comma){
+                char *e=nullptr;
+                long nb=strtol(comma+1,&e,10);
+                if(!*e&&nb>=2400&&nb<=921600){
+                    pendingBaud=int(nb);
+                    pendingBaudAt=esp_timer_get_time()+400000;
+                }
+            }
+        }
+    }
     void parse(){
+        if(!strncmp(line,"$PAIR",5)||!strncmp(line,"$PQ",4)){
+            size_t n=strlen(line);
+            if(n>=sizeof lastReply)n=sizeof lastReply-1;
+            memcpy(lastReply,line,n);lastReply[n]=0;
+            lastValidAt=esp_timer_get_time();
+            return;
+        }
         char *end=strchr(line,'*');
-        if(!end||end-line<7||(strncmp(line+3,"RMC,",4)&&strncmp(line+3,"GGA,",4))||strlen(end+1)!=2)return;
+        if(!end||end-line<7||line[0]!='$'||strlen(end+1)!=2)return;
         unsigned sum=0;
         for(auto p=line+1;p<end;p++)sum^=uint8_t(*p);
         char *tail=nullptr;
         if(strtoul(end+1,&tail,16)!=sum||*tail)return;
         *end=0;
         char *p=line;
-        char *f[15]{};
+        char *f[24]{};
         size_t fields=0;
         while(fields<sizeof(f)/sizeof(f[0])&&(f[fields]=strsep(&p,","))!=nullptr)++fields;
+        if(fields<4)return;
+        if(!strcmp(f[0]+3,"GSV")){
+            lastValidAt=esp_timer_get_time();
+            int idx=systemIndex(f[0]+1);
+            if(idx<0)return;
+            char *e=nullptr;
+            long total=strtol(f[1],&e,10);if(*e||total<1||total>8)return;
+            long page=strtol(f[2],&e,10);if(*e||page<1||page>total)return;
+            long view=strtol(f[3],&e,10);if(*e||view<0||view>255)return;
+            if(page==1){pendingUsed[idx]=0;pendingVisible[idx]=0;}
+            pendingPages[idx]=unsigned char(page);
+            pendingVisible[idx]=unsigned char(view);
+            for(size_t k=4;k+3<fields;k+=4){
+                if(!*f[k+3])continue;
+                char *se=nullptr;
+                long snr=strtol(f[k+3],&se,10);
+                if(!*se&&snr>0)++pendingUsed[idx];
+            }
+            if(page>=total){
+                sysVisible[idx]=pendingVisible[idx];
+                sysUsed[idx]=pendingUsed[idx];
+                sysAt[idx]=lastValidAt;
+                pendingPages[idx]=0;
+                gsvSeen=true;
+            }
+            return;
+        }
         if(fields<9)return;
         if(!strcmp(f[0]+3,"GGA")){
             const auto now=esp_timer_get_time();
+            lastValidAt=now;
             char *qualityEnd=nullptr,*satellitesEnd=nullptr,*hdopEnd=nullptr;
             long quality=strtol(f[6],&qualityEnd,10);
             long satellites=strtol(f[7],&satellitesEnd,10);
-            double hdop=strtod(f[8],&hdopEnd);
+            double dop=strtod(f[8],&hdopEnd);
             bool qualityValid=*f[6]&&!*qualityEnd&&quality>0;
-            bool hdopValid=*f[8]&&!*hdopEnd&&std::isfinite(hdop)&&hdop>0;
-            estimate=qualityValid&&hdopValid&&hdop<=10?hdop*5:-1;
+            bool hdopValid=*f[8]&&!*hdopEnd&&std::isfinite(dop)&&dop>0;
+            ggaQuality=qualityValid?unsigned char(quality):0;
+            ggaUsed=satellitesEnd&&!*satellitesEnd&&satellites>=0&&satellites<256?unsigned char(satellites):0;
+            hdop=hdopValid?dop:-1;
+            estimate=qualityValid&&hdopValid&&dop<=10?dop*5:-1;
             qualityAt=now;
             char *altitudeEnd=nullptr;
             double altitude=fields>10&&*f[9]?strtod(f[9],&altitudeEnd):0;
             bool altitudeValid=fields>10&&*f[9]&&!*altitudeEnd&&!strcmp(f[10],"M")&&
                 std::isfinite(altitude)&&altitude>=-500&&altitude<=9000;
             bool calibrationQuality=qualityValid&&satellitesEnd&&!*satellitesEnd&&satellites>=6&&
-                hdopValid&&hdop<=1.5&&altitudeValid;
+                hdopValid&&dop<=1.5&&altitudeValid;
             if(calibrationQuality){
                 if(!gnssAltitudeGood||now-gnssAltitudeAt>3500000)gnssGoodSince=now;
                 gnssAltitude=altitude;
@@ -421,6 +521,7 @@ struct Gps {
             }
             return;
         }
+        if(strcmp(f[0]+3,"RMC"))return;
         last=esp_timer_get_time();
         fix={};
         if(last-qualityAt<3500000)fix.accuracy=estimate;
@@ -446,6 +547,13 @@ struct Gps {
     }
     void sample(char *s){
         if(!owned){strcpy(s,"串口不可用");return;}
+        if(gpsCmdReady.exchange(false)){
+            char cmd[96];
+            portENTER_CRITICAL(&gpsCmdGuard);
+            snprintf(cmd,sizeof cmd,"%s",gpsCmdBuf);
+            portEXIT_CRITICAL(&gpsCmdGuard);
+            send(cmd);
+        }
         uint8_t data[256];
         for(int i=0;i<16;i++){
             int n=uart_read_bytes(port,data,sizeof data,0);
@@ -460,6 +568,18 @@ struct Gps {
             }
         }
         auto now=esp_timer_get_time();
+        if(pendingBaud&&now>=pendingBaudAt){
+            setBaud(pendingBaud);
+            printf("[SENSOR] gps baud=%d\n",baudRate);
+            pendingBaud=0;
+        }
+        if(owned&&now-lastValidAt>5000000&&now-lastSwitchAt>2000000){
+            // Alternate 9600/115200 until the module answers; covers old 9600 modules and LC76G at 115200.
+            int next=baudRate==9600?115200:9600;
+            setBaud(next);
+            lastSwitchAt=now;
+            printf("[SENSOR] gps baud=%d\n",baudRate);
+        }
         strcpy(s,last&&now-last<3500000?result:received&&now-received<3500000?"无有效 RMC":"未收到数据");
     }
 };
@@ -523,6 +643,17 @@ static void scan(){
         gps.sample(snap.row[1]);
         snap.fix=cruise::selectFix(gps.fix);
         snap.stamp=esp_timer_get_time();
+        snap.gps.gsvSeen=gps.gsvSeen;
+        snap.gps.ggaUsed=gps.ggaUsed;
+        snap.gps.ggaQuality=gps.ggaQuality;
+        snap.gps.hdop=gps.hdop;
+        snap.gps.baud=gps.baudRate;
+        snprintf(snap.gps.lastReply,sizeof snap.gps.lastReply,"%s",gps.lastReply);
+        for(int i=0;i<5;i++){
+            const bool fresh=gps.sysAt[i]&&snap.stamp-gps.sysAt[i]<5000000;
+            snap.gps.visible[i]=fresh?gps.sysVisible[i]:0;
+            snap.gps.used[i]=fresh?gps.sysUsed[i]:0;
+        }
         double previousPressure=0;
         Fix previousFix{};
         int64_t previousStamp=0;
