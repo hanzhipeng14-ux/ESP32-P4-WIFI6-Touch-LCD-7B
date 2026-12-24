@@ -1,5 +1,6 @@
 #include <cerrno>
 #ifdef _WIN32
+#include <io.h>
 #include "desktop.inc"
 #else
 #include "esp_http_client.h"
@@ -356,7 +357,6 @@ static Point *cloud=nullptr;
 static unsigned cloudCount,cloudLimit,rangeStart,rangeEnd;
 static long long cursor,snapshot;
 static int64_t syncAt;
-static unsigned backed;
 static int64_t backupAt;
 static void resetRange(){
     rangeStart=firstDay();rangeEnd=lastDay();cloudCount=0;cursor=snapshot=syncAt=0;
@@ -378,6 +378,10 @@ struct Job {
     uint32_t day;
     bool attempt[2],success[2],skipNames;
     bool follow{},followKnown{};
+    bool ringAck{},spoolInit{},spoolCompact{};
+    long long ackTrip{},diskTrip{};
+    uint32_t ackId{},diskId{},spoolCount{},spoolWritten{};
+    unsigned spoolLoaded{};
     Fix fix;
     char result[100];
 };
@@ -389,45 +393,171 @@ static QueueHandle_t jobs,done;
 
 #endif
 static std::atomic<bool> reporting{},villages{};
-// 网页未开启追踪时行驶上报放宽到 60 秒：期间按 3 秒节奏把位置点暂存在 PSRAM 环形缓冲，
-// 由上报线程分批（每批最多 10 点）补传；本地轨迹记录仍走原来的 history/NVS，不受影响。
-static constexpr unsigned backlogSize=128;
-static constexpr int64_t backlogPushMs=3000;
-struct BacklogPoint { Fix f; long long ms; };
-static BacklogPoint *backlog;
-static unsigned backlogHead,backlogN,backlogDropped;
-static int64_t backlogAt;
 static std::atomic<bool> followTrack{};
-#ifdef _WIN32
-static void backlogLock(){}
-static void backlogUnlock(){}
-#else
-static portMUX_TYPE backlogMux=portMUX_INITIALIZER_UNLOCKED;
-static void backlogLock(){portENTER_CRITICAL(&backlogMux);}
-static void backlogUnlock(){portEXIT_CRITICAL(&backlogMux);}
-#endif
-static bool backlogAlloc(){
-    if(backlog)return true;
-#ifdef _WIN32
-    backlog=(BacklogPoint*)malloc(backlogSize*sizeof(BacklogPoint));
-#else
-    backlog=(BacklogPoint*)heap_caps_aligned_alloc(16,backlogSize*sizeof(BacklogPoint),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
-#endif
-    return backlog!=nullptr;
+// 轨迹点不丢失：采样点先进入 PSRAM 待传环（按时间顺序），再成段落盘到 TF 的持久轨迹池；
+// 上传得到服务端确认后才从环中释放，全部确认后清空池文件。断网或重启后从 TF 池恢复未确认点继续补传，
+// 服务端按 device+dataset+id 去重，重发安全。网页未追踪时行驶上报放宽到 60 秒，积压点多批（每批最多 10 点）补传，
+// 网页追踪时沿用快报间隔。
+static constexpr unsigned reportRingCap=8192; // 约 288KB PSRAM，按 3 秒采样约可缓存 6.8 小时
+static constexpr unsigned spoolBatch=256;     // 单次落盘上限（Page 缓冲可容纳）
+struct ReportPoint {
+    uint32_t check,id;              // check: 整条记录的校验；id: 数据集内递增序号
+    int32_t lat,lon;                // 1e-7 度
+    uint32_t ts;                    // UTC 秒
+    uint32_t tripLo,tripHi;         // 数据集标识（会话起始毫秒时间）
+    int16_t accuracy,speed,course;  // 精度×100、速度(km/h)×100、方向×100，负数表示未知
+    uint16_t flags;                 // bit0: 数据集首点（segment_start）
+};
+static_assert(sizeof(ReportPoint)==36,"ReportPoint layout");
+static uint32_t reportCheck(const ReportPoint &r){
+    auto p=(const uint8_t*)&r;uint32_t h=2166136261u;
+    for(size_t i=4;i<sizeof r;i++)h=(h^p[i])*16777619u;
+    return h;
 }
-static unsigned backlogPending(){
-    backlogLock();unsigned count=backlogN;backlogUnlock();
+static long long reportTrip(const ReportPoint &r){
+    return (long long)((uint64_t(r.tripHi)<<32)|uint64_t(r.tripLo));
+}
+static bool reportAfter(long long trip,uint32_t id,long long atrip,uint32_t aid){
+    return trip>atrip||(trip==atrip&&id>aid);
+}
+struct ReportRingData {ReportPoint *items{};unsigned head{},n{};};
+static ReportRingData reportRing;
+static std::atomic<unsigned> reportDropped{};
+static std::atomic<int64_t> reportLastAt{};
+#ifdef _WIN32
+static void reportLock(){}
+static void reportUnlock(){}
+#else
+static portMUX_TYPE reportMux=portMUX_INITIALIZER_UNLOCKED;
+static void reportLock(){portENTER_CRITICAL(&reportMux);}
+static void reportUnlock(){portEXIT_CRITICAL(&reportMux);}
+#endif
+static bool reportAlloc(){
+    if(reportRing.items)return true;
+#ifdef _WIN32
+    reportRing.items=(ReportPoint*)malloc(reportRingCap*sizeof(ReportPoint));
+#else
+    reportRing.items=(ReportPoint*)heap_caps_aligned_alloc(16,reportRingCap*sizeof(ReportPoint),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+#endif
+    return reportRing.items!=nullptr;
+}
+static unsigned reportCount(){
+    reportLock();unsigned count=reportRing.n;reportUnlock();
     return count;
 }
-static void backlogClear(){
-    backlogLock();backlogHead=backlogN=0;backlogUnlock();
+static unsigned reportFront(ReportPoint *out,unsigned cap){
+    reportLock();
+    unsigned take=0;
+    if(reportRing.n){
+        long long trip=reportTrip(reportRing.items[reportRing.head]);
+        while(take<cap&&take<reportRing.n){
+            auto &r=reportRing.items[(reportRing.head+take)%reportRingCap];
+            if(reportTrip(r)!=trip)break;
+            out[take++]=r;
+        }
+    }
+    reportUnlock();
+    return take;
 }
-static void backlogPush(const Fix &f,long long ms){
-    if(!backlogAlloc())return;
-    backlogLock();
-    if(backlogN==backlogSize){backlogHead=(backlogHead+1)%backlogSize;backlogN--;backlogDropped++;}
-    backlog[(backlogHead+backlogN++)%backlogSize]={f,ms};
-    backlogUnlock();
+// 取环尾部尚未落盘且尚未确认的记录（out 为空时只返回数量）。
+static unsigned reportUnpersisted(ReportPoint *out,unsigned cap,long long diskTrip,uint32_t diskId,long long ackTrip,uint32_t ackId){
+    reportLock();
+    long long cursorTrip=diskTrip;uint32_t cursorId=diskId;
+    if(reportAfter(ackTrip,ackId,cursorTrip,cursorId)){cursorTrip=ackTrip;cursorId=ackId;}
+    unsigned start=0;
+    for(;start<reportRing.n;start++){
+        auto &r=reportRing.items[(reportRing.head+start)%reportRingCap];
+        if(reportAfter(reportTrip(r),r.id,cursorTrip,cursorId))break;
+    }
+    unsigned avail=reportRing.n-start,take=out?std::min(avail,cap):avail;
+    if(out)for(unsigned i=0;i<take;i++)out[i]=reportRing.items[(reportRing.head+start+i)%reportRingCap];
+    reportUnlock();
+    return take;
+}
+static long long reportTripBase;
+static uint32_t reportNextId;
+static void reportSample(const Fix &f,long long ms){
+    if(!reporting||f.accuracy<0||f.accuracy>50)return;
+    if(!reportAlloc())return;
+    ReportPoint r{};
+    r.lat=(int32_t)lround(f.lat*1e7);r.lon=(int32_t)lround(f.lon*1e7);
+    r.ts=(uint32_t)(ms/1000);
+    r.accuracy=(int16_t)lround(f.accuracy*100);
+    r.speed=f.speed>=0&&f.speed<=320?(int16_t)lround(f.speed*100):-1;
+    r.course=f.course>=0&&f.course<359.995?(int16_t)lround(f.course*100):-1;
+    reportLock();
+    if(!reportTripBase)reportTripBase=(long long)time(nullptr)*1000;
+    r.id=++reportNextId;
+    uint64_t trip=uint64_t(reportTripBase);
+    r.tripLo=uint32_t(trip);r.tripHi=uint32_t(trip>>32);
+    r.flags=r.id==1?1:0;
+    r.check=reportCheck(r);
+    if(reportRing.n==reportRingCap){reportRing.head=(reportRing.head+1)%reportRingCap;reportRing.n--;reportDropped++;}
+    reportRing.items[(reportRing.head+reportRing.n++)%reportRingCap]=r;
+    reportUnlock();
+    reportLastAt.store(now());
+}
+// 切换上报服务/设备/令牌时清空待传环并重新开始一个数据集。
+static void reportReset(){
+    reportLock();reportRing.head=reportRing.n=0;reportTripBase=0;reportNextId=0;reportUnlock();
+}
+// TF 持久轨迹池（/sdcard/P4TRACK.BIN）：固定 12 字节头 + 连续 ReportPoint 记录。
+// 上传确认游标存 NVS "spoolAck"，文件末尾由 spoolEnd 记录，写入恢复时截掉半截尾记录。
+struct SpoolHeader {uint32_t magic;uint16_t version,recSize;uint32_t reserved;};
+static_assert(sizeof(SpoolHeader)==12,"SpoolHeader layout");
+struct SpoolAck {uint32_t magic;long long trip;uint32_t id;};
+static constexpr uint32_t spoolMagic=0x50345331u,spoolAckMagic=0x504b4131u;
+static std::atomic<uint32_t> spoolEnd{};   // 当前池文件有效末尾字节位置（含头部）
+static std::atomic<bool> spoolReset{};
+static std::atomic<long long> diskTrip;
+static std::atomic<uint32_t> diskId;
+static int64_t spoolAt;
+static std::atomic<long long> spoolAckTrip;
+static std::atomic<uint32_t> spoolAckId;
+static std::atomic<bool> spoolInitDone;
+static bool spoolTruncate(FILE *fp,uint32_t size){
+#ifdef _WIN32
+    return _chsize_s(_fileno(fp),(long)size)==0;
+#else
+    return ftruncate(fileno(fp),(off_t)size)==0;
+#endif
+}
+
+// 服务端已确认到 (trip,id)：把环里不晚于它的记录弹掉。
+static void reportAckPop(long long trip,uint32_t id){
+    reportLock();
+    while(reportRing.n){
+        auto &r=reportRing.items[reportRing.head];
+        if(reportAfter(trip,id,reportTrip(r),r.id)){reportRing.head=(reportRing.head+1)%reportRingCap;reportRing.n--;}
+        else break;
+    }
+    reportUnlock();
+}
+// 只读回放：TF 池里确认游标之后的记录，按同一个数据集取一批（最多 cap 条）。
+static unsigned spoolReadAfter(ReportPoint *out,unsigned cap){
+#ifndef _WIN32
+    CardAccess lock;
+    if(!lock.held||board_sdcard_mount()!=ESP_OK)return 0;
+    FILE *fp=fopen("/sdcard/P4TRACK.BIN","rb");
+    if(!fp)return 0;
+    unsigned take=0;long long trip=0;long long ackT=spoolAckTrip.load();uint32_t ackI=spoolAckId.load();
+    SpoolHeader h{};
+    if(fread(&h,sizeof h,1,fp)==1&&h.magic==spoolMagic&&h.version==1&&h.recSize==sizeof(ReportPoint)){
+        ReportPoint r{};
+        while(fread(&r,sizeof r,1,fp)==1){
+            if(r.check!=reportCheck(r))break;
+            if(!reportAfter(reportTrip(r),r.id,ackT,ackI))continue;
+            if(!take)trip=reportTrip(r);
+            else if(reportTrip(r)!=trip)break;
+            out[take++]=r;
+            if(take==cap)break;
+        }
+    }
+    fclose(fp);
+    return take;
+#else
+    (void)out;(void)cap;return 0;
+#endif
 }
 #ifdef _WIN32
 static void *ram(size_t bytes){return malloc(bytes);}
@@ -862,6 +992,9 @@ static void lookup(Job &j){
     if(ferror(fp))villageErrors++;
     fclose(fp);
 }
+// 持久轨迹池作业（kind=4）：/sdcard/P4TRACK.BIN = 12 字节头 + 连续 36 字节 ReportPoint 记录（含校验）。
+// j.spoolInit：验证或重建池文件，截掉坏尾/半截尾，返回池尾游标与末尾位置；
+// 否则把 j.page 缓冲中的 j.spoolCount 条记录追加到池尾；如池内已无未确认记录则截回 12 字节头，避免无限增长。
 static void archive(Job &j){
     ActivityScope notice(Backup);
     auto p=j.page;
@@ -873,10 +1006,76 @@ static void archive(Job &j){
     if(!lock.held||board_sdcard_mount()!=ESP_OK)return;
     std::string dir="/sdcard";
 #endif
-    FILE *fp=fopen((dir+"/P4TRACK.BIN").c_str(),"ab");
-    if(!fp)return;
-    bool ok=fwrite(p->points,sizeof(Point),p->size,fp)==p->size;
-    j.success[0]=fclose(fp)==0&&ok;
+    auto path=dir+"/P4TRACK.BIN",old=dir+"/P4TRACK.OLD";
+    SpoolHeader head{spoolMagic,1,sizeof(ReportPoint),0};
+    auto resetPool=[&]()->bool{
+        remove(old.c_str());rename(path.c_str(),old.c_str());
+        FILE *n=fopen(path.c_str(),"w+b");
+        if(!n)return false;
+        bool ok=fwrite(&head,sizeof head,1,n)==1&&fflush(n)==0;
+        ok=fclose(n)==0&&ok;
+        return ok;
+    };
+    if(j.spoolCompact)resetPool();
+    FILE *fp=fopen(path.c_str(),"r+b");
+    if(!fp){fp=fopen(path.c_str(),"w+b");if(!fp)return;}
+    uint32_t size=0,slots=0;long long tailTrip=0;uint32_t tailId=0;
+    bool ok=true;
+    if(fseek(fp,0,SEEK_END))ok=false;
+    if(ok){auto s=ftell(fp);ok=s>=0;if(ok)size=uint32_t(s);}
+    bool valid=false;
+    if(ok&&size>=sizeof(SpoolHeader)&&!fseek(fp,0,SEEK_SET)){
+        SpoolHeader h{};
+        if(fread(&h,sizeof h,1,fp)==1&&h.magic==spoolMagic&&h.version==1&&h.recSize==sizeof(ReportPoint))valid=true;
+    }
+    if(ok&&!valid){
+        // 新文件、旧格式或头部损坏：旧文件备份为 P4TRACK.OLD，重新建立。
+        fclose(fp);fp=nullptr;
+        if(size>0||!valid){
+            ok=resetPool();
+            if(!ok){j.success[0]=false;notice.ok=false;return;}
+            fp=fopen(path.c_str(),"r+b");
+            if(!fp){j.success[0]=false;notice.ok=false;return;}
+        }
+    }
+    if(ok&&valid){
+        // 逐条校验，遇到坏记录或半截尾就截到上一条末尾。
+        uint32_t pos=sizeof(SpoolHeader);
+        ReportPoint r{};
+        while(ok&&fseek(fp,(long)pos,SEEK_SET)==0&&fread(&r,sizeof r,1,fp)==1){
+            if(r.check!=reportCheck(r))break;
+            tailTrip=reportTrip(r);tailId=r.id;slots++;pos+=sizeof r;
+        }
+        if(ok&&pos!=size){if(!spoolTruncate(fp,pos))ok=false;size=pos;}
+    }
+    uint32_t end=uint32_t(sizeof(SpoolHeader)+size_t(slots)*sizeof(ReportPoint));
+    if(ok&&!valid){
+        // 走重建分支后 slots=0，end=头部。
+        end=sizeof(SpoolHeader);size=end;
+    }
+    if(ok&&j.spoolInit){
+        j.spoolWritten=end;j.diskTrip=tailTrip;j.diskId=tailId;j.spoolLoaded=slots;
+        j.success[0]=fclose(fp)==0;fp=nullptr;
+        notice.ok=j.success[0];return;
+    }
+    if(ok&&j.spoolCount&&p){
+        auto records=(const ReportPoint*)p->points;
+        if(fseek(fp,0,SEEK_END))ok=false;
+        for(unsigned i=0;ok&&i<j.spoolCount;i++){
+            ReportPoint r=records[i];r.check=reportCheck(r);
+            if(fwrite(&r,sizeof r,1,fp)!=1){ok=false;break;}
+            tailTrip=reportTrip(r);tailId=r.id;slots++;end+=sizeof r;
+        }
+        if(ok)ok=fflush(fp)==0;
+    }
+    long long ackTrip=j.ackTrip;uint32_t ackId=j.ackId;
+    uint32_t keep=end;
+    if(ok&&(slots==0||!reportAfter(tailTrip,tailId,ackTrip,ackId))){
+        // 池里所有记录都已被服务端确认：回收文件，仅保留头部。
+        if(spoolTruncate(fp,sizeof(SpoolHeader))){keep=sizeof(SpoolHeader);tailTrip=0;tailId=0;slots=0;}
+    }
+    j.spoolWritten=keep;j.diskTrip=tailTrip;j.diskId=tailId;j.spoolLoaded=slots;
+    j.success[0]=ok&&fclose(fp)==0;
     notice.ok=j.success[0];
 }
 // The range endpoint returns a flat array of numeric point records.
@@ -975,54 +1174,34 @@ static Job simulate(Job j){
 }
 #else
 // Only the upload worker owns this volatile queue. Latest fix goes first.
+// 采样点已由 sample() 进入 PSRAM 待传环并陆续落盘到 TF 池；这里按 (数据集,序号) 顺序取最旧的 10 条上传，
+// 收到服务端确认后才从环中弹出并推进持久游标。重启后环为空时从 TF 池回放未确认记录补传。
 static void sendFix(Job &j){
-    struct Item { Fix f;long long ms;unsigned id; };
-    static Item *pendingFix=(Item*)ram(capacity*sizeof(Item));
-    static unsigned head=0,n=0,id=0;
-    static long long start=0;
-    static Config owner{};
-    static unsigned queuedParking=0;
     auto &s=j.settings;auto f=j.fix;
-    j.follow=false;j.followKnown=false;
+    j.follow=false;j.followKnown=false;j.ringAck=false;j.ackTrip=0;j.ackId=0;
     strcpy(j.result,"上报未确认");
-    if(!pendingFix){strcpy(j.result,"上报内存不足");return;}
-    // 非停车上报：当前点过旧时，如果环形缓冲里还有积压采样点，仍允许补传。
-    bool stale=!j.parkingEpoch&&esp_timer_get_time()-f.stamp>3500000;
-    if(stale&&!(backlogPending()>0&&!followTrack.load()))return;
     if(!reporting||!configured(s))return;
-    if(strcmp(owner.url,s.url)||strcmp(owner.device,s.device)||strcmp(owner.token,s.token)){
-        owner=s;head=n=id=0;start=0;queuedParking=0;
-        backlogClear();backlogAt=0;
-    }
     long long ms=j.fixTimeMs?j.fixTimeMs:(long long)time(nullptr)*1000;
-    if(!start)start=ms;
-    if(!j.parkingEpoch&&!followTrack.load()){
-        // 网页未追踪：轨迹采样已按 3 秒节奏进入环形缓冲，这里整体搬入待上报队列，按每批 10 点补传。
-        unsigned drained=0;
-        long long nowMs=(long long)time(nullptr)*1000;
-        if(backlog){
-            backlogLock();
-            while(backlogN){
-                auto &p=backlog[backlogHead];backlogHead=(backlogHead+1)%backlogSize;backlogN--;
-                if(p.f.accuracy<0||p.f.accuracy>50)continue;
-                if(nowMs-p.ms>120000)continue;
-                if(n==capacity){head=(head+1)%capacity;n--;}
-                pendingFix[(head+n++)%capacity]={p.f,p.ms,++id};
-                drained++;
-            }
-            backlogUnlock();
-        }
-        if(!drained&&f.accuracy>=0&&f.accuracy<=50){
-            if(n==capacity){head=(head+1)%capacity;n--;}
-            pendingFix[(head+n++)%capacity]={f,ms,++id};
-        }
-    }else if(f.accuracy>=0&&f.accuracy<=50&&(!j.parkingEpoch||queuedParking!=j.parkingEpoch)){
-        if(j.parkingEpoch)queuedParking=j.parkingEpoch;
-        if(n==capacity){head=(head+1)%capacity;n--;}
-        pendingFix[(head+n++)%capacity]={f,ms,++id};
+    bool stale=!j.parkingEpoch&&f.stamp&&esp_timer_get_time()-f.stamp>3500000;
+    ReportPoint batch[10]{};
+    bool replay=false;
+    unsigned take=0;
+    if(spoolEnd.load()>sizeof(SpoolHeader)&&reportAfter(diskTrip.load(),diskId.load(),spoolAckTrip.load(),spoolAckId.load())){
+        replay=true;take=spoolReadAfter(batch,10);   // 先补传 TF 池里更早的未确认记录
     }
-    if(!j.online)return;
-    if(!n){strcpy(j.result,"等待有效定位精度");return;}
+    if(!take){replay=false;take=reportFront(batch,10);}
+    if(stale&&!take&&!followTrack.load())return;
+    // 停车末点每个停车周期只补造一次，避免停车期间反复生成重复点。
+    static unsigned parkedSynthesized{};
+    bool parkedDone=j.parkingEpoch&&parkedSynthesized==j.parkingEpoch;
+    if(!take&&j.online&&f.accuracy>=0&&f.accuracy<=50&&now()-reportLastAt.load()>=1000&&!parkedDone&&
+       (!stale||followTrack.load()||j.parkingEpoch)){
+        if(j.parkingEpoch)parkedSynthesized=j.parkingEpoch;
+        reportSample(f,ms);
+        replay=false;take=reportFront(batch,10);
+    }
+    if(!j.online){strcpy(j.result,"等待网络");return;}
+    if(!take){strcpy(j.result,"等待有效定位精度");return;}
     struct Buffers {char body[4096],reply[1536];};
     static auto buffers=(Buffers*)ram(sizeof(Buffers));
     if(!buffers)return;
@@ -1030,22 +1209,24 @@ static void sendFix(Job &j){
     auto &reply=buffers->reply;
     memset(reply,0,sizeof reply);
     char trip[48],url[220];
-    snprintf(trip,sizeof trip,"p4-%lld",start);
+    long long tripMs=reportTrip(batch[0]);
+    snprintf(trip,sizeof trip,"p4-%lld",tripMs);
     snprintf(url,sizeof url,"%s/api/batch",s.url);
     int used=snprintf(body,sizeof body,
         "{\"device_id\":\"%s\",\"dataset_id\":\"%s\",\"trips\":[{\"id\":\"%s\",\"started_ms\":%lld,\"ended_ms\":null,\"end_reason\":null,\"revision\":1}],"
         "\"live\":{\"lat\":%.7f,\"lon\":%.7f,\"time_ms\":%lld},\"points\":[",
-        s.device,trip,trip,start,f.lat,f.lon,ms);
-    unsigned take=std::min(n,10u),ids[10]{};
+        s.device,trip,trip,tripMs,f.lat,f.lon,ms);
+    unsigned ids[10]{};
     for(unsigned i=0;i<take;i++){
-        auto &a=pendingFix[(head+(i?i-1:n-1))%capacity];
-        ids[i]=a.id;
+        auto &r=batch[i];
+        ids[i]=r.id;
+        long long tm=(long long)r.ts*1000;
         char speed[24]="null",course[24]="null";
-        if(a.f.speed>=0&&a.f.speed<=360)snprintf(speed,sizeof speed,"%.2f",a.f.speed/3.6);
-        if(a.f.course>=0&&a.f.course<359.995)snprintf(course,sizeof course,"%.2f",a.f.course);
+        if(r.speed>=0)snprintf(speed,sizeof speed,"%.2f",r.speed/100.0/3.6);
+        if(r.course>=0)snprintf(course,sizeof course,"%.2f",r.course/100.0);
         int len=snprintf(body+used,sizeof body-used,
             "%s{\"id\":%u,\"trip_id\":\"%s\",\"time_ms\":%lld,\"elapsed_ms\":%lld,\"lat\":%.7f,\"lon\":%.7f,\"accuracy_m\":%.2f,\"gps_altitude_m\":null,\"vertical_accuracy_m\":null,\"speed_mps\":%s,\"bearing_deg\":%s,\"satellites\":null,\"segment_start\":%d}",
-            i?",":"",a.id,trip,a.ms,std::max(0LL,a.ms-start),a.f.lat,a.f.lon,a.f.accuracy,speed,course,a.id==1);
+            i?",":"",r.id,trip,tm,std::max(0LL,tm-tripMs),r.lat/1e7,r.lon/1e7,r.accuracy/100.0,speed,course,int((r.flags&1)||r.id==1));
         if(len<0||size_t(used+len)+3>sizeof body)return;
         used+=len;
     }
@@ -1061,22 +1242,25 @@ static void sendFix(Job &j){
     bool ok=cJSON_IsTrue(cJSON_GetObjectItem(root,"ok"))&&same("device_id",s.device)&&same("dataset_id",trip)&&cJSON_GetArraySize(ack)==int(take);
     for(unsigned i=0;ok&&i<take;i++)ok=cJSON_GetNumberValue(cJSON_GetArrayItem(ack,i))==ids[i];
     if(ok&&take){
-        head=(head+take-1)%capacity;n-=take;
+        long long atrip=reportTrip(batch[take-1]);uint32_t aid=batch[take-1].id;
+        reportAckPop(atrip,aid);
+        spoolAckTrip.store(atrip);spoolAckId.store(aid);
+        j.ringAck=true;j.ackTrip=atrip;j.ackId=aid;
         strcpy(j.result,"上报成功");
     }
     if(!ok)printf("[P4-REPORT] stage=acknowledgement expected=%u received=%d\n",take,cJSON_GetArraySize(ack));
     notice.ok=ok;
     j.success[0]=ok;
     bool follow=!j.parkingEpoch&&cJSON_GetNumberValue(cJSON_GetObjectItem(root,"follow_ms"))>0;
-    j.skipNames=n>0||follow;
+    j.skipNames=reportCount()>0||follow;
     j.followKnown=!j.parkingEpoch;j.follow=follow;
     if(!j.parkingEpoch){
         static int64_t lastLogAt;
         auto logAt=now();
         if(logAt-lastLogAt>=10000||!ok){
             lastLogAt=logAt;
-            printf("[P4-DIAG][report] batch=%u backlog=%u dropped=%u follow=%d ok=%d\n",
-                take,backlogPending()+n,backlogDropped,int(follow),int(ok));
+            printf("[P4-DIAG][report] batch=%u ring=%u dropped=%u pool=%u follow=%d ok=%d replay=%d\n",
+                take,reportCount(),reportDropped.load(),spoolEnd.load(),int(follow),int(ok),int(replay));
         }
     }
     cJSON_Delete(root);
@@ -1139,13 +1323,13 @@ static char village[100]="--",report[100]="--";
 static int drive,rest;
 static bool clockKnown,clockPark,movedThisBoot,parkedForMenu;
 struct ParkingPause {
-    bool parked{},recorded{},acknowledged{};
+    bool parked{},recorded{},acknowledged{},reported{};
     unsigned epoch{};
     Fix finalFix{};
     long long timeMs{};
     void observe(bool stopped,const Fix &f,long long ms){
         if(stopped==parked)return;
-        parked=stopped;recorded=acknowledged=false;++epoch;
+        parked=stopped;recorded=acknowledged=reported=false;++epoch;
         if(stopped){finalFix=f;timeMs=ms;}
     }
     void acknowledge(unsigned ticket,bool success,bool pending){
@@ -1325,6 +1509,7 @@ static void sample(){
     if(dirty&&t-dirtySince>=30000){flushTrack();if(dirty)dirtySince=t;}
     if(!fix.stamp){sampling.havePrevious=false;sampling.slowSince=-1;strcpy(village,"--");strcpy(report,"--");villageAt=0;return;}
     bool finalPoint=parkingPause.parked&&!parkingPause.recorded;
+    bool recorded=false;
     if(history&&cfg.on[2]&&(finalPoint||(!parkingPause.parked&&fix.speed>=3&&sampling.due(lastSample,fix.speed,fix.course)))){
         if(finalPoint){parkingPause.recorded=true;sampling.stopped=true;}
         if(count%16==0)flushTrack();
@@ -1334,16 +1519,17 @@ static void sample(){
         if(!dirty)dirtySince=t;
         count++;dirty=true;
         if(!(count%16)||sampling.stopped)flushTrack();
-        // 上报开关打开且未处于网页追踪时，把同一个采样点放入上报缓冲，60 秒批量补传。
-        if(!finalPoint&&reporting&&!followTrack.load()&&fix.accuracy>=0&&fix.accuracy<=50){
-            backlogPush(fix,(long long)p.ts*1000);
-            backlogAt=t;
+        recorded=true;
+    }
+    // 上报采样：与本地轨迹同一时刻进入待传环；追踪时维持约 1.5 秒快报节奏，未追踪/本地关闭时按 3 秒节奏。
+    if(reporting&&fix.accuracy>=0&&fix.accuracy<=50){
+        if(finalPoint&&!parkingPause.reported){
+            parkingPause.reported=true;
+            reportSample(parkingPause.finalFix,parkingPause.timeMs);
+        }else if(!parkingPause.parked&&fix.speed>=3&&
+                 (recorded||t-reportLastAt.load()>=(followTrack.load()?1500:3000))){
+            reportSample(fix,(long long)time(nullptr)*1000);
         }
-    }else if((!history||!cfg.on[2])&&reporting&&!followTrack.load()&&!parkingPause.parked&&fix.speed>=3&&
-             fix.accuracy>=0&&fix.accuracy<=50&&t-backlogAt>=backlogPushMs){
-        // 关闭本地轨迹记录时，上报仍按 3 秒节奏采样进缓冲，保持服务端轨迹密度。
-        backlogPush(fix,(long long)time(nullptr)*1000);
-        backlogAt=t;
     }
 }
 
@@ -1921,7 +2107,12 @@ static void result(){
         return;
     }
     if(j.kind==4){
-        if(j.success[0]){backed=j.last;put("trailBackup",&backed,sizeof backed);}
+        if(j.success[0]){
+            spoolEnd.store(j.spoolWritten);
+            diskTrip.store(j.diskTrip);diskId.store(j.diskId);
+            if(j.spoolInit)spoolInitDone=true;
+            if(j.spoolCount)spoolAt=now();
+        }else if(j.spoolInit){spoolInitDone=false;}
         backupAt=now()+(j.success[0]?2000:60000);
         free(j.page);return;
     }
@@ -2308,17 +2499,31 @@ static void tick(lv_timer_t*){
         }
         if(update.online&&update.success[0]&&update.skipNames)reportAt=std::min<int64_t>(reportAt,t+1500);
         else if(update.online&&!update.success[0])reportAt=std::min<int64_t>(reportAt,t+3000);
+        // 已确认游标写入 NVS：重启后从 TF 池继续补传未确认点。
+        static long long savedTrip=-1;static uint32_t savedId;
+        if(savedTrip<0){savedTrip=spoolAckTrip.load();savedId=spoolAckId.load();}
+        if(update.ringAck&&(update.ackTrip!=savedTrip||update.ackId!=savedId)){
+            SpoolAck a{spoolAckMagic,update.ackTrip,update.ackId};
+            if(put("spoolAck",&a,sizeof a)){savedTrip=update.ackTrip;savedId=update.ackId;}
+        }
     }
 #endif
     static bool lastNet=false,parked=false,located=false;
     bool stop=parkingPause.parked;
     if(net!=lastNet||stop!=parked||located!=bool(fix.stamp))reportAt=0;
     lastNet=net;parked=stop;located=bool(fix.stamp);
-    static Config reportOwner{};
+    static Config reportOwner{};static bool reportOwnerReady=false;
     if(strcmp(reportOwner.url,cfg.url)||strcmp(reportOwner.token,cfg.token)||strcmp(reportOwner.device,cfg.device)){
         reportOwner=cfg;parkingPause.acknowledged=false;++parkingPause.epoch;reportAt=0;
+        if(reportOwnerReady){
+            reportReset();
+            spoolAckTrip.store(0);spoolAckId.store(0);
+            diskTrip.store(0);diskId.store(0);spoolEnd.store(0);spoolInitDone=false;spoolReset=true;
+            SpoolAck zero{spoolAckMagic,0,0};put("spoolAck",&zero,sizeof zero);
+        }
+        reportOwnerReady=true;
     }
-    if(reporting&&(fix.stamp||stop)&&!parkingPause.acknowledged&&synced&&t>=reportAt){
+    if(reporting&&(fix.stamp||stop||reportCount()>0)&&(!parkingPause.acknowledged||reportCount()>0)&&synced&&t>=reportAt){
 #ifdef _WIN32
         strcpy(report,"模拟不上传");
 #else
@@ -2331,14 +2536,32 @@ static void tick(lv_timer_t*){
         reportAt=t+1000*(stop?options.stopped:(followTrack.load()?options.interval:60));
     }
     if(rangeStart!=firstDay()||rangeEnd!=lastDay())resetRange();
-    if(!busy&&history&&count>backed&&(count-backed>=256||sampling.stopped)&&t>=backupAt){
-        auto &a=update;a.success[0]=false;a.kind=4;a.page=(Page*)ram(sizeof(Page));
-        if(a.page){
-            unsigned begin=std::max(backed,count>capacity?count-capacity:0u);
-            a.last=std::min(count,begin+512);a.page->size=a.last-begin;
-            for(unsigned k=begin;k<a.last;k++)a.page->points[k-begin]=history[k/16%blocks].p[k%16];
-            backupReason=sampling.stopped?"停车收尾":"新增256点";
-            if(!submit(a))free(a.page);
+    if(!busy&&reporting&&t>=backupAt){
+        auto &a=update;a.success[0]=false;a.kind=4;a.page=nullptr;a.spoolInit=false;a.spoolCompact=false;a.spoolCount=0;
+        long long dTrip=diskTrip.load();uint32_t dId=diskId.load();
+        a.ackTrip=spoolAckTrip.load();a.ackId=spoolAckId.load();a.diskTrip=dTrip;a.diskId=dId;
+        if(!spoolInitDone){
+            a.spoolInit=true;a.spoolCompact=spoolReset;spoolReset=false;
+            backupReason="轨迹池初始化";
+            if(!submit(a)){a.spoolInit=false;spoolReset=true;}
+        }else{
+            unsigned pending=reportUnpersisted(nullptr,0,dTrip,dId,a.ackTrip,a.ackId);
+            bool allAcked=!reportAfter(dTrip,dId,a.ackTrip,a.ackId);
+            if((pending&&(pending>=spoolBatch||sampling.stopped||t-spoolAt>=30000))||
+               (pending==0&&allAcked&&spoolEnd.load()>sizeof(SpoolHeader))){
+                if(pending){
+                    a.page=(Page*)ram(sizeof(Page));
+                    if(a.page){
+                        a.spoolCount=reportUnpersisted((ReportPoint*)a.page->points,std::min(pending,spoolBatch),dTrip,dId,a.ackTrip,a.ackId);
+                        a.page->size=0;
+                    }
+                }
+                if(pending&&!a.page){backupAt=t+60000;}
+                else{
+                    backupReason=pending?(sampling.stopped?"停车收尾":"轨迹点落盘"):"轨迹池回收";
+                    if(!submit(a)&&a.page)free(a.page);
+                }
+            }
         }
     }
     if(!busy&&fix.stamp&&villages&&t>=villageAt){
@@ -2390,8 +2613,8 @@ static void start(){
         Period saved;
         if(get("trailRange",&saved,sizeof saved)&&(saved.days==3||saved.days==7||saved.days==30||
             (!saved.days&&saved.first>=18000&&saved.last>=saved.first&&saved.last<48000)))period=saved;
-        get("trailBackup",&backed,sizeof backed);
-        if(backed>count)backed=0;
+        SpoolAck ack{};
+        if(get("spoolAck",&ack,sizeof ack)&&ack.magic==spoolAckMagic){spoolAckTrip.store(ack.trip);spoolAckId.store(ack.id);}
         resetRange();
     }
     villages=cfg.on[4];reporting=cfg.on[5]&&configured(cfg);
