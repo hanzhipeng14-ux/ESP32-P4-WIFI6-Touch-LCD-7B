@@ -472,8 +472,8 @@ struct Gps {
             long page=strtol(f[2],&e,10);if(*e||page<1||page>total)return;
             long view=strtol(f[3],&e,10);if(*e||view<0||view>255)return;
             if(page==1){pendingUsed[idx]=0;pendingVisible[idx]=0;}
-            pendingPages[idx]=unsigned char(page);
-            pendingVisible[idx]=unsigned char(view);
+            pendingPages[idx]=static_cast<unsigned char>(page);
+            pendingVisible[idx]=static_cast<unsigned char>(view);
             for(size_t k=4;k+3<fields;k+=4){
                 if(!*f[k+3])continue;
                 char *se=nullptr;
@@ -499,8 +499,8 @@ struct Gps {
             double dop=strtod(f[8],&hdopEnd);
             bool qualityValid=*f[6]&&!*qualityEnd&&quality>0;
             bool hdopValid=*f[8]&&!*hdopEnd&&std::isfinite(dop)&&dop>0;
-            ggaQuality=qualityValid?unsigned char(quality):0;
-            ggaUsed=satellitesEnd&&!*satellitesEnd&&satellites>=0&&satellites<256?unsigned char(satellites):0;
+            ggaQuality=qualityValid?static_cast<unsigned char>(quality):0;
+            ggaUsed=satellitesEnd&&!*satellitesEnd&&satellites>=0&&satellites<256?static_cast<unsigned char>(satellites):0;
             hdop=hdopValid?dop:-1;
             estimate=qualityValid&&hdopValid&&dop<=10?dop*5:-1;
             qualityAt=now;
