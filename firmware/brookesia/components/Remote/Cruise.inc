@@ -441,6 +441,8 @@ static bool reportAlloc(){
 #endif
     return reportRing.items!=nullptr;
 }
+// 未开启网页追踪时，只有待传点积压到这个数量才连续快报；否则按 60 秒节奏批量上报。
+static constexpr unsigned reportFastBacklog=20;
 static unsigned reportCount(){
     reportLock();unsigned count=reportRing.n;reportUnlock();
     return count;
@@ -1252,7 +1254,7 @@ static void sendFix(Job &j){
     notice.ok=ok;
     j.success[0]=ok;
     bool follow=!j.parkingEpoch&&cJSON_GetNumberValue(cJSON_GetObjectItem(root,"follow_ms"))>0;
-    j.skipNames=reportCount()>0||follow;
+    j.skipNames=follow||reportCount()>=reportFastBacklog;
     j.followKnown=!j.parkingEpoch;j.follow=follow;
     if(!j.parkingEpoch){
         static int64_t lastLogAt;
@@ -2499,7 +2501,7 @@ static void tick(lv_timer_t*){
         if(update.followKnown&&followTrack.load()!=update.follow){
             followTrack=update.follow;reportAt=0;
         }
-        if(update.online&&update.success[0]&&update.skipNames)reportAt=std::min<int64_t>(reportAt,t+1500);
+        if(update.online&&update.success[0]&&(update.skipNames||(parkingPause.parked&&!parkingPause.acknowledged)))reportAt=std::min<int64_t>(reportAt,t+1500);
         else if(update.online&&!update.success[0])reportAt=std::min<int64_t>(reportAt,t+3000);
         // 已确认游标写入 NVS：重启后从 TF 池继续补传未确认点。
         static long long savedTrip=-1;static uint32_t savedId;
