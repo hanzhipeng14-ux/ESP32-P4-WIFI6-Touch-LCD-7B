@@ -1462,6 +1462,7 @@ static void restoreDrive(){
 }
 
 static int64_t lastSample,reportAt,villageAt;
+static bool movingConfirmed;
 static bool busy;
 static void sample(){
     auto t=now();
@@ -1500,6 +1501,7 @@ static void sample(){
     int priorRest=rest;
     bool confirmedStop=stopEvidence.observe(t,fix);
     bool confirmedMove=moveEvidence.observe(t,fix);
+    movingConfirmed=confirmedMove;
     if(confirmedStop)parkedForMenu=true;
     else if(confirmedMove)parkedForMenu=false;
     parkingPause.observe(parkedForMenu,fix,(long long)time(nullptr)*1000);
@@ -2603,6 +2605,11 @@ static void tick(lv_timer_t*){
         cfg.on[2]?(!history||writeFault?"记录失败":!fix.stamp||fix.speed<0?"记录 --":sampling.stopped?"已停车":"记录中"):"记录关",
         ramPercent,mem,signal,reporting?(net?report:"上报 --"):"");
     if(quotaOpen&&panel)refreshQuota();
+    // 拖动地图后，车辆一旦开始移动即恢复跟随当前位置；手势后 2 秒内不拉回，避免拖动被立即弹回。
+    if(!follow&&movingConfirmed&&fix.stamp&&t-lastMapGesture>=2000){
+        follow=true;manual=0;
+        printf("[P4-DIAG][map] action=follow_auto speed=%.1f\n",fix.speed);
+    }
     render(net);
 }
 static void start(){
