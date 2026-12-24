@@ -1,28 +1,7 @@
-# CONFIGURE_DEPENDS re-checks the glob on every build, so newly added sources
-# are compiled without a manual reconfigure. It is not allowed during the
-# early requirement expansion, which runs this file in CMake script mode.
-if(NOT CMAKE_BUILD_EARLY_EXPANSION)
-    set(GLOB_OPTIONS CONFIGURE_DEPENDS)
-endif()
-file(GLOB_RECURSE SRCS_C ${GLOB_OPTIONS} "${CMAKE_CURRENT_LIST_DIR}/*.c")
-file(GLOB_RECURSE SRCS_CPP ${GLOB_OPTIONS} "${CMAKE_CURRENT_LIST_DIR}/*.cpp")
-
-# WHOLE_ARCHIVE keeps the static app registrar that main installs from the registry.
+# Camera is disabled at compile time for now to save internal RAM: no sources are
+# built, and esp_driver_ppa/esp_driver_jpeg/esp_video are no longer linked from
+# this component. To re-enable, restore the previous registration below from git
+# history and set P4_ENABLE_XIAOZHI_CAMERA to 1 in XiaozhiApp/CMakeLists.txt.
 idf_component_register(
-    SRCS ${SRCS_C} ${SRCS_CPP}
     INCLUDE_DIRS "."
-    REQUIRES
-        brookesia_core
-        board
-        driver
-        esp_driver_ppa
-        esp_driver_jpeg
-        esp_hw_support
-        esp_lcd
-        esp_lcd_touch
-        esp_lvgl_adapter
-        esp_video
-    WHOLE_ARCHIVE
 )
-
-set_source_files_properties(${SRCS_CPP} PROPERTIES COMPILE_FLAGS "-Wno-missing-field-initializers")

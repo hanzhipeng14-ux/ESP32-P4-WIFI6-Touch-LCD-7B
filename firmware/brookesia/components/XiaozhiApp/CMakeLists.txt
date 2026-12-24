@@ -41,7 +41,6 @@ idf_component_register(
         esp_websocket_client
         esp_wifi
         esp_wifi_remote
-        Camera
         Settings
         mbedtls
         mcp-c-sdk
@@ -50,6 +49,9 @@ idf_component_register(
 )
 
 set_source_files_properties(${SRCS_CPP} PROPERTIES COMPILE_FLAGS "-Wno-missing-field-initializers")
+
+# 相机当前关闭（节省内部 RAM）；恢复相机时把值改为 1，并重新启用 Camera 组件依赖。
+target_compile_definitions(${COMPONENT_LIB} PRIVATE P4_ENABLE_XIAOZHI_CAMERA=0)
 
 # mcp-c-sdk 2.0.1 (latest 2.0.1~1 included) bounds its strncpy() calls to
 # sizeof(dst) - 1 on purpose, which GCC still reports as -Wstringop-truncation.

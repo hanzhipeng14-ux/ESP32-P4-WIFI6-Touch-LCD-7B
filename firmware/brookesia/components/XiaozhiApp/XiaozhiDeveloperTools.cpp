@@ -6,7 +6,14 @@
 #include <cstdlib>
 #include <mutex>
 
+#ifndef P4_ENABLE_XIAOZHI_CAMERA
+#define P4_ENABLE_XIAOZHI_CAMERA 0
+#endif
+
+#if P4_ENABLE_XIAOZHI_CAMERA
 #include "Camera.hpp"
+#include "esp_xiaozhi_camera.h"
+#endif
 #include "SettingsStorage.hpp"
 #include "board.h"
 #include "cJSON.h"
@@ -19,7 +26,6 @@
 #include "esp_netif.h"
 #include "esp_system.h"
 #include "esp_timer.h"
-#include "esp_xiaozhi_camera.h"
 #include "sdkconfig.h"
 
 namespace esp_brookesia::apps {
@@ -27,11 +33,14 @@ namespace {
 // Leave time for the tool reply and the spoken confirmation before the restart.
 constexpr uint64_t REBOOT_DELAY_US = 3 * 1000 * 1000;
 
+#if P4_ENABLE_XIAOZHI_CAMERA
 std::mutex camera_mutex;
 esp_xiaozhi_chat_handle_t camera_chat = 0;
+#endif
 std::mutex reboot_mutex;
 esp_timer_handle_t reboot_timer = nullptr;
 
+#if P4_ENABLE_XIAOZHI_CAMERA
 esp_mcp_value_t explainImage(const esp_mcp_property_list_t *properties)
 {
     std::lock_guard<std::mutex> lock(camera_mutex);
@@ -69,6 +78,7 @@ esp_mcp_value_t explainImage(const esp_mcp_property_list_t *properties)
     free(response);
     return result;
 }
+#endif
 
 esp_mcp_value_t jsonValue(cJSON *root)
 {
@@ -262,8 +272,12 @@ esp_err_t addTool(esp_mcp_t *mcp, const char *name, const char *description,
 
 void setXiaozhiDeveloperToolsChat(esp_xiaozhi_chat_handle_t chat)
 {
+#if P4_ENABLE_XIAOZHI_CAMERA
     std::lock_guard<std::mutex> lock(camera_mutex);
     camera_chat = chat;
+#else
+    (void)chat;
+#endif
 }
 
 esp_err_t registerXiaozhiDeveloperTools(esp_mcp_t *mcp)
@@ -292,6 +306,7 @@ esp_err_t registerXiaozhiDeveloperTools(esp_mcp_t *mcp)
     if (ret != ESP_OK) return ret;
     ret = addTool(mcp, "device.system.reboot","Restart the device after a few seconds. Only call this when the user explicitly asks to restart.",reboot);
     if (ret != ESP_OK) return ret;
+#if P4_ENABLE_XIAOZHI_CAMERA
     esp_mcp_tool_t *tool = esp_mcp_tool_create("self.camera.explain_image", "Take a photo and answer a question about it.", explainImage);
     if (!tool) return ESP_ERR_NO_MEM;
     ret = esp_mcp_tool_set_task_support(tool, "forbidden");
@@ -313,6 +328,9 @@ esp_err_t registerXiaozhiDeveloperTools(esp_mcp_t *mcp)
     ret = esp_mcp_add_tool(mcp, tool);
     if (ret != ESP_OK) esp_mcp_tool_destroy(tool);
     return ret;
+#else
+    return ESP_OK;
+#endif
 }
 
 } // namespace esp_brookesia::apps

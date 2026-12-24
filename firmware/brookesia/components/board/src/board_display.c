@@ -160,6 +160,9 @@ static lv_display_t *board_display_lvgl_init(void)
     // board_devices.yaml allocates three DPI frame buffers, which both the triple-buffered partial
     // mode and the adapter's rotation require.
     disp_cfg.tear_avoid_mode = ESP_LV_ADAPTER_TEAR_AVOID_MODE_TRIPLE_PARTIAL;
+    // 绘制缓冲默认 50 行（1024×50×2 ≈ 100KB，分配在内部 RAM）；减为 25 行可省约 51KB。
+    // 刷新被拆成更多小块，若出现撕裂或卡顿就调回 50。
+    disp_cfg.profile.buffer_height = 25;
     lv_display_t *disp = esp_lv_adapter_register_display(&disp_cfg);
     if (!disp) {
         ESP_LOGE(TAG, "Register LVGL display failed");

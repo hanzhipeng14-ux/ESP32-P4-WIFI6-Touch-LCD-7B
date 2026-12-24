@@ -366,6 +366,50 @@ static void log_system_diag(const char *stage)
         reset_reason_name(esp_reset_reason()));
 }
 
+/*
+ * 内存碎片低水位告警（[P4-DIAG][mem] frag_warn），供电脑端监控器解析。
+ * 只在 INTERNAL 或 DMA 的最大连续块低于阈值时输出：首次越限立即打印，
+ * 持续越限时最多每 60 秒打印一次，恢复正常再越限时重新立即打印。
+ */
+static void log_memory_frag_diag(const char *stage)
+{
+    constexpr size_t INT_LARGEST_WARN = 24 * 1024;
+    constexpr size_t DMA_LARGEST_WARN = 16 * 1024;
+    constexpr uint64_t WARN_INTERVAL_US = 60 * 1000 * 1000;
+
+    static bool s_warned = false;
+    static uint64_t s_last_warn_us = 0;
+
+    const size_t int_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    const size_t int_largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    const size_t dma_free = heap_caps_get_free_size(MALLOC_CAP_DMA);
+    const size_t dma_largest = heap_caps_get_largest_free_block(MALLOC_CAP_DMA);
+    const bool low = (int_largest < INT_LARGEST_WARN) || (dma_largest < DMA_LARGEST_WARN);
+    if (!low) {
+        s_warned = false;
+        return;
+    }
+
+    const uint64_t now_us = esp_timer_get_time();
+    if (s_warned && (now_us - s_last_warn_us) < WARN_INTERVAL_US) {
+        return;
+    }
+    s_warned = true;
+    s_last_warn_us = now_us;
+
+    std::printf(
+        "[P4-DIAG][mem] frag_warn stage=%s int_free=%u int_largest=%u "
+        "dma_free=%u dma_largest=%u psram_free=%u psram_largest=%u uptime_ms=%llu\r\n",
+        stage,
+        static_cast<unsigned>(int_free),
+        static_cast<unsigned>(int_largest),
+        static_cast<unsigned>(dma_free),
+        static_cast<unsigned>(dma_largest),
+        static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+        static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)),
+        static_cast<unsigned long long>(now_us / 1000));
+}
+
 extern "C" void app_main(void)
 {
     esp_log_level_set("rpc_rsp", ESP_LOG_ERROR);
@@ -630,6 +674,7 @@ extern "C" void app_main(void)
                 if (EXAMPLE_SHOW_MEM_INFO_LOG) {
                     log_memory_snapshot("periodic");
                     log_system_diag("periodic");
+                    log_memory_frag_diag("periodic");
                     log_cpu_diag("periodic");
                     ESP_UTILS_LOGI(
                         "[MEM][periodic] mem_info_stack_free=%u bytes",
