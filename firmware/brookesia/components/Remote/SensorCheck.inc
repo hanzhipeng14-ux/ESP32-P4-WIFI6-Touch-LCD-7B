@@ -23,7 +23,7 @@ struct GpsSat {
     char lastReply[72]{};
     bool gsvSeen{};
 };
-struct Snapshot { char row[7][192]; char detail[100]; Fix fix; int64_t stamp{}; GpsSat gps{}; };
+struct Snapshot { char row[7][192]; char detail[100]; Fix fix; int64_t stamp{}; GpsSat gps{}; bool hasAltitude{}; double altitude{}; };
 static std::atomic<bool> tracking{};
 static Snapshot latest{};
 static portMUX_TYPE guard=portMUX_INITIALIZER_UNLOCKED;
@@ -765,6 +765,7 @@ static void scan(){
             snprintf(snap.detail,sizeof snap.detail,
                 "海拔%.0fm Δh%+.0fm 垂速%+.0fm/min 坡度%s TF%s\nP0修天气压；Δh判升降",
                 barometer.altitude,barometer.relativeAltitude,barometer.verticalSpeed,grade,logText);
+            snap.hasAltitude=true;snap.altitude=barometer.altitude;
         }else snprintf(snap.detail,sizeof snap.detail,
             "BMP无数据 TF暂停\nP0待校；Δh判升降");
         portENTER_CRITICAL(&guard);latest=snap;portEXIT_CRITICAL(&guard);

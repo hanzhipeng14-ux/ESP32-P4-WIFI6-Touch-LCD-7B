@@ -1387,6 +1387,8 @@ struct ParkingPause {
 static ParkingPause parkingPause;
 static char readings[7][100];
 static double km;
+static bool altitudeOk;
+static double altitudeM;
 static const int reminderPoints[]={3600,7200,10800,11400,12000,12600,13200,13500,13800,14100,14400};
 static int reminder=-1;
 static int64_t reminderUntil;
@@ -1576,6 +1578,12 @@ static void sample(){
     portEXIT_CRITICAL(&diagnostics::guard);
 #endif
     for(int i=0;i<7;i++)snprintf(readings[i],100,"%s",data.stamp&&esp_timer_get_time()-data.stamp<3500000&&*data.row[i]?data.row[i]:"--");
+#ifndef _WIN32
+    altitudeOk=data.stamp&&esp_timer_get_time()-data.stamp<3500000&&data.hasAltitude&&std::isfinite(data.altitude);
+    altitudeM=altitudeOk?data.altitude:0;
+#else
+    altitudeOk=false;altitudeM=0;
+#endif
     if(t-lastSample<1000)return;
     int dt=lastSample?int((t-lastSample)/1000):0;
     lastSample=dt?lastSample+dt*1000:t;
@@ -1633,7 +1641,7 @@ static unsigned failedCursor;
 static Miss missing[32];
 static int cursorMiss;
 static lv_obj_t *driveCard,*driveCaption,*driveDistance,*driveMessage,*driveIcon,*driveDivider;
-static lv_obj_t *gauge,*root,*base,*trail,*mark,*hud,*speed,*bearing,*driveBox,*progress,*address,*style,*zoom,*panel,*keyboard,*hint;
+static lv_obj_t *gauge,*root,*base,*trail,*mark,*hud,*speed,*bearing,*altitudeLabel,*driveBox,*progress,*address,*style,*zoom,*panel,*keyboard,*hint;
 static lv_obj_t *fields[4];
 static lv_timer_t *timer;
 static int level=15;
@@ -2479,6 +2487,8 @@ static void render(bool net){
     lv_obj_center(bearing);
     lv_label_set_text(compassText,lv_label_get_text(bearing));
     lv_obj_invalidate(dial);
+    if(altitudeOk)lv_label_set_text_fmt(altitudeLabel,"海拔 %.0f m",altitudeM);
+    else lv_label_set_text(altitudeLabel,"海拔 --");
     char dist[64];snprintf(dist,sizeof dist,"%.1f km     海拔 --",km);lv_label_set_text(tripText,dist);
     updateDetails();
     // Keep this badge for address text only, with no coordinates or task status.
@@ -2861,6 +2871,7 @@ static void openMap(){
     speed=label(card,0,0,"--");lv_obj_set_style_text_font(speed,&lv_font_montserrat_44,0);
     lv_obj_align(label(card,0,0,"km/h",0x25ceff),LV_ALIGN_BOTTOM_MID,0,-22);
     bearing=label(box(root,18,196,136,40),0,0,"--",0x45ebca);
+    altitudeLabel=label(box(root,18,240,136,36),0,0,"海拔 --",0x7fd8ff);
     driveCard=box(root,18,474,334,42,0x0b1c2c,14);
     lv_obj_set_style_border_width(driveCard,1,0);
     lv_obj_set_style_border_color(driveCard,lv_color_hex(0x6083a2),0);
