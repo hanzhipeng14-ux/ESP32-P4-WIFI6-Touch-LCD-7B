@@ -381,7 +381,7 @@ static void gpsCommand(const char *body){
 struct Gps {
     Fix fix;
     static constexpr auto port=UART_NUM_2;
-    static constexpr int txPin=30,rxPin=28;
+    static constexpr int txPin=30,rxPin=4;
     bool owned=false;
     char line[160]{},result[96]{};
     size_t used=0;
