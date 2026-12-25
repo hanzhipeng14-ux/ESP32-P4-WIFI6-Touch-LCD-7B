@@ -2929,7 +2929,7 @@ static void openMap(){
     speed=label(card,0,0,"--");lv_obj_set_style_text_font(speed,&lv_font_montserrat_44,0);
     lv_obj_align(label(card,0,0,"km/h",0x25ceff),LV_ALIGN_BOTTOM_MID,0,-22);
     bearing=label(box(root,18,196,136,40),0,0,"--",0x45ebca);
-    altitudeLabel=label(box(root,18,244,136,40),0,0,"海拔 --",0x7fd8ff);
+    altitudeLabel=label(box(root,18,244,136,40),0,0,"海拔 --",0x45ebca);
     driveCard=box(root,18,474,334,42,0x0b1c2c,14);
     lv_obj_set_style_border_width(driveCard,1,0);
     lv_obj_set_style_border_color(driveCard,lv_color_hex(0x6083a2),0);
