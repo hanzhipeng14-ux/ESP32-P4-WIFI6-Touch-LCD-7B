@@ -51,14 +51,9 @@ static void adv(const uint8_t *p,int size,bool *hid,char *name)
     }
 }
 
-#include "phone_gps.inc"
 static void gap(esp_gap_ble_cb_event_t e, esp_ble_gap_cb_param_t *p)
 {
     switch(e) {
-    case ESP_GAP_BLE_ADV_DATA_RAW_SET_COMPLETE_EVT:
-        gps_ready=!p->adv_data_raw_cmpl.status;
-        advertise();
-        break;
     case ESP_GAP_BLE_SCAN_PARAM_SET_COMPLETE_EVT:
         if (p->scan_param_cmpl.status || esp_ble_gap_start_scanning(6)!=ESP_OK) finish("无法扫描");
         break;
@@ -150,7 +145,6 @@ static bool init(void)
     esp_ble_gap_set_security_param(ESP_BLE_SM_IOCAP_MODE,&cap,sizeof(cap));
     esp_hidh_config_t cfg={.callback=hid,.event_stack_size=4096};
     if(esp_hidh_init(&cfg)!=ESP_OK)return false;
-    if(esp_ble_gatts_register_callback(gps_event)==ESP_OK)esp_ble_gatts_app_register(0x42);
     return true;
 }
 
@@ -158,7 +152,6 @@ static void worker(void *arg)
 {
     if (!initialized && !failed) {initialized=init(); failed=!initialized;}
     if (!initialized) finish("蓝牙不可用，请检查 C6");
-    else if(arg==&gps_enabled)finish("蓝牙已就绪");
     else if (arg) {
         if (arg!=&chosen) vTaskDelay(pdMS_TO_TICKS(1500));
         if (!esp_hidh_dev_open(chosen.addr,ESP_HID_TRANSPORT_BLE,chosen.type)) finish("连接失败");
@@ -166,13 +159,6 @@ static void worker(void *arg)
     vTaskDelete(NULL);
 }
 
-void cruise_ble(bool on){
-    if(!on){gps_enabled=false;if(gps_ready)esp_ble_gap_stop_advertising();return;}
-    bool was_enabled=atomic_exchange(&gps_enabled,true);
-    if(gps_ready){if(!was_enabled)advertise();return;}
-    if(atomic_exchange(&busy,true))return;
-    if(xTaskCreate(worker,"phone_gps",6144,&gps_enabled,3,NULL)!=pdPASS)finish("内存不足");
-}
 void ble_scan(void)
 {
     if (connected>=2 || atomic_exchange(&busy,true)) return;

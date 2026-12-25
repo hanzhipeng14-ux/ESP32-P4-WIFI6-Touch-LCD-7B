@@ -2,6 +2,7 @@
 #include "driver/uart.h"
 #include "driver/gpio.h"
 #include "esp_rom_sys.h"
+#include "nvs.h"
 #include <cmath>
 #include <cstdlib>
 #include <ctime>
@@ -371,8 +372,43 @@ static void finish(char *s){
 static portMUX_TYPE gpsCmdGuard=portMUX_INITIALIZER_UNLOCKED;
 static char gpsCmdBuf[96]{};
 static std::atomic<bool> gpsCmdReady{};
+// 详情页设置的 GPS 频率与波特率，掉电保存到 NVS，地图按该频率刷新。
+static std::atomic<int> gpsRateMs{100};
+static std::atomic<int> gpsBaud{115200};
+static void gpsSettingsSave(){
+    nvs_handle_t h{};
+    if(nvs_open("cruise",NVS_READWRITE,&h)!=ESP_OK)return;
+    nvs_set_i32(h,"gpsRate",gpsRateMs.load());
+    nvs_set_i32(h,"gpsBaud",gpsBaud.load());
+    nvs_commit(h);
+    nvs_close(h);
+}
+static void gpsSettingsLoad(){
+    nvs_handle_t h{};
+    if(nvs_open("cruise",NVS_READWRITE,&h)!=ESP_OK)return;
+    int32_t r=0,b=0;
+    if(nvs_get_i32(h,"gpsRate",&r)==ESP_OK&&(r==100||r==200||r==1000))gpsRateMs.store(r);
+    if(nvs_get_i32(h,"gpsBaud",&b)==ESP_OK&&(b==4800||b==9600||b==38400||b==115200))gpsBaud.store(b);
+    nvs_close(h);
+}
+// 定位数据有效窗口随 GPS 频率自适应：10Hz 约 1.5 秒，1Hz 3.5 秒。
+static int64_t gpsFreshUs(){
+    int64_t w=int64_t(gpsRateMs.load())*10000;
+    return w<1500000?1500000:w>3500000?3500000:w;
+}
+namespace diagnostics {
+static int64_t gpsFreshUs(){return ::gpsFreshUs();}
+}
 static void gpsCommand(const char *body){
     if(!body||!*body)return;
+    if(!strncmp(body,"PAIR864,",8)){
+        const char *c=strrchr(body,',');
+        long b=c?strtol(c+1,nullptr,10):0;
+        if(b==4800||b==9600||b==38400||b==115200){gpsBaud.store(int(b));gpsSettingsSave();}
+    }else if(!strncmp(body,"PAIR050,",8)){
+        long ms=strtol(body+8,nullptr,10);
+        if(ms==100||ms==200||ms==1000){gpsRateMs.store(int(ms));gpsSettingsSave();}
+    }
     portENTER_CRITICAL(&gpsCmdGuard);
     snprintf(gpsCmdBuf,sizeof gpsCmdBuf,"%s",body);
     portEXIT_CRITICAL(&gpsCmdGuard);
@@ -388,7 +424,7 @@ struct Gps {
     int64_t last=0,received=0,qualityAt=0,gnssAltitudeAt=0,gnssGoodSince=0;
     double estimate=-1,gnssAltitude{};
     bool gnssAltitudeGood=false;
-    int baudRate=9600;
+    int baudRate=115200;
     unsigned char ggaUsed{},ggaQuality{};
     double hdop{-1};
     unsigned char sysVisible[5]{},sysUsed[5]{},pendingVisible[5]{},pendingUsed[5]{},pendingPages[5]{};
@@ -398,15 +434,18 @@ struct Gps {
     int64_t lastValidAt=0,lastSwitchAt=0,pendingBaudAt=0;
     int pendingBaud=0;
     unsigned long rawCount=0;
+    bool baudFound=false;
+    int rateSent=0;
     Gps(){
         if(uart_is_driver_installed(port))return;
         uart_config_t c{};
-        c.baud_rate=9600;c.data_bits=UART_DATA_8_BITS;c.stop_bits=UART_STOP_BITS_1;
+        c.baud_rate=gpsBaud.load();c.data_bits=UART_DATA_8_BITS;c.stop_bits=UART_STOP_BITS_1;
         c.parity=UART_PARITY_DISABLE;c.source_clk=UART_SCLK_DEFAULT;
-        if(uart_driver_install(port,4096,512,0,nullptr,0)!=ESP_OK)return;
+        if(uart_driver_install(port,8192,512,0,nullptr,0)!=ESP_OK)return;
         if(uart_param_config(port,&c)!=ESP_OK||uart_set_pin(port,txPin,rxPin,UART_PIN_NO_CHANGE,UART_PIN_NO_CHANGE)!=ESP_OK){
             uart_driver_delete(port);return;
         }
+        baudRate=c.baud_rate;
         owned=true;
     }
     ~Gps(){if(owned)uart_driver_delete(port);}
@@ -440,6 +479,8 @@ struct Gps {
                 if(!*e&&nb>=2400&&nb<=921600){
                     pendingBaud=int(nb);
                     pendingBaudAt=esp_timer_get_time()+400000;
+                    baudFound=false;
+                    rateSent=0;
                 }
             }
         }
@@ -512,7 +553,7 @@ struct Gps {
             bool calibrationQuality=qualityValid&&satellitesEnd&&!*satellitesEnd&&satellites>=6&&
                 hdopValid&&dop<=1.5&&altitudeValid;
             if(calibrationQuality){
-                if(!gnssAltitudeGood||now-gnssAltitudeAt>3500000)gnssGoodSince=now;
+                if(!gnssAltitudeGood||now-gnssAltitudeAt>gpsFreshUs())gnssGoodSince=now;
                 gnssAltitude=altitude;
                 gnssAltitudeAt=now;
                 gnssAltitudeGood=true;
@@ -526,7 +567,7 @@ struct Gps {
         last=esp_timer_get_time();
         lastValidAt=last;
         fix={};
-        if(last-qualityAt<3500000)fix.accuracy=estimate;
+        if(last-qualityAt<gpsFreshUs())fix.accuracy=estimate;
         strcpy(result,"已通信 · 未定位");
         if(strcmp(f[2],"A")||!*f[3]||!*f[5])return;
         auto lat=strtod(f[3],&tail);
@@ -577,9 +618,22 @@ struct Gps {
             pendingBaud=0;
             rawCount=0;
         }
-        if(owned&&now-lastValidAt>5000000&&now-lastSwitchAt>3000000){
-            // Try the common module speeds in turn; raw= shows whether bytes arrive at all on the current speed.
-            static constexpr int bauds[]={9600,115200,38400,4800};
+        // 模块已能通信：记录实际波特率并下发保存的频率；之后不再自动轮换波特率。
+        if(lastValidAt&&now-lastValidAt<2000000){
+            if(!baudFound){
+                baudFound=true;
+                if(baudRate!=gpsBaud.load()){gpsBaud.store(baudRate);gpsSettingsSave();}
+            }
+            int wantRate=gpsRateMs.load();
+            if(rateSent!=wantRate){
+                char cmd[32];
+                snprintf(cmd,sizeof cmd,"PAIR050,%d",wantRate);
+                send(cmd);
+                rateSent=wantRate;
+            }
+        }
+        if(owned&&!baudFound&&now-lastValidAt>5000000&&now-lastSwitchAt>3000000){
+            static constexpr int bauds[]={115200,9600,38400,4800};
             size_t index=0;
             for(size_t i=0;i<sizeof(bauds)/sizeof(bauds[0]);i++)if(bauds[i]==baudRate){index=i;break;}
             int next=bauds[(index+1)%(sizeof(bauds)/sizeof(bauds[0]))];
@@ -588,7 +642,7 @@ struct Gps {
             setBaud(next);
             lastSwitchAt=now;
         }
-        strcpy(s,last&&now-last<3500000?result:received&&now-received<3500000?"无有效 RMC":"未收到数据");
+        strcpy(s,last&&lastValidAt&&now-lastValidAt<gpsFreshUs()?result:received&&now-received<gpsFreshUs()?"无有效 RMC":"未收到数据");
     }
 };
 static void scan(){
@@ -598,6 +652,7 @@ static void scan(){
     int64_t lastP0GgaAt=0,lastP0Update=0;
     bool basePressureSet=false,p0Calibrated=false;
     int logState=0;
+    int64_t lastBarLog=0;
     i2c_master_bus_handle_t board=nullptr;
     i2c_master_get_bus_handle(I2C_NUM_0,&board);
     ExternalBus ext;
@@ -609,45 +664,57 @@ static void scan(){
     strcpy(imuStatus,"等待九轴启动");
     bool active=false;
     static Snapshot snap;
+    // 慢速传感器上一轮读数，GPS 高频轮询时沿用，避免界面刷新成 --。
+    static char slowHold[7][100];
+    static bool convPending=false;
+    static int64_t convAt=0;
     do{
         bool force=retry.exchange(false);
         if(force){detecting=true;printf("[SENSOR] manual detection start\n");}
+        auto begin=esp_timer_get_time();
+        static int64_t lastSlow=0;
+        bool slow=force||!lastSlow||begin-lastSlow>=1000000;
         snap=Snapshot{};
-        if(active&&!enableWire){gpio_reset_pin(wire::pin);active=false;}
+        for(int i:{0,2,3,4,5,6})snprintf(snap.row[i],100,"%s",slowHold[i]);
+        if(active&&!enableWire){gpio_reset_pin(wire::pin);active=false;convPending=false;}
         if(enableWire&&!active){
             gpio_set_level(wire::pin,1);
             active=gpio_set_direction(wire::pin,GPIO_MODE_INPUT_OUTPUT_OD)==ESP_OK;
         }
-        bool converting=active&&wire::start();
-        auto begin=esp_timer_get_time();
-        if(begin>=imuReady){
-            bool found=false;
-            for(auto dev:{&imu28,&imu29,&imu49}){
-                if(!dev->due(force))continue;
-                if(heading(*dev,snap.row[0],force||!identified)){
-                    snprintf(imuStatus,sizeof imuStatus,"九轴已识别 0x%02X",unsigned(dev->addr));
-                    found=true;break;
+        static BarometerSample barometer{};
+        if(slow&&active&&!convPending){convPending=wire::start();if(convPending)convAt=esp_timer_get_time();}
+        if(slow){
+            if(begin>=imuReady){
+                bool found=false;
+                for(auto dev:{&imu28,&imu29,&imu49}){
+                    if(!dev->due(force))continue;
+                    if(heading(*dev,snap.row[0],force||!identified)){
+                        snprintf(imuStatus,sizeof imuStatus,"九轴已识别 0x%02X",unsigned(dev->addr));
+                        found=true;break;
+                    }
+                    if(snap.row[0][0]){
+                        size_t statusLength=std::min(sizeof(imuStatus)-1,strlen(snap.row[0]));
+                        memcpy(imuStatus,snap.row[0],statusLength);
+                        imuStatus[statusLength]=0;
+                    }else if(dev->online)snprintf(imuStatus,sizeof imuStatus,"九轴 0x%02X 应答，芯片或融合未就绪",unsigned(dev->addr));
+                    else if(!imu28.online&&!imu29.online&&!imu49.online)
+                        strcpy(imuStatus,"九轴无有效数据 0x28/0x29/0x49");
                 }
-                if(snap.row[0][0]){
-                    size_t statusLength=std::min(sizeof(imuStatus)-1,strlen(snap.row[0]));
-                    memcpy(imuStatus,snap.row[0],statusLength);
-                    imuStatus[statusLength]=0;
-                }else if(dev->online)snprintf(imuStatus,sizeof imuStatus,"九轴 0x%02X 应答，芯片或融合未就绪",unsigned(dev->addr));
-                else if(!imu28.online&&!imu29.online&&!imu49.online)
-                    strcpy(imuStatus,"九轴无有效数据 0x28/0x29/0x49");
+                identified=found;
             }
-            identified=found;
+            barometer=BarometerSample{};
+            {Device d(board,0x76);if(!d.h){Device alt(board,0x77);pressure(alt,snap.row[2],barometer);}else pressure(d,snap.row[2],barometer);}
+            if(sht.due(force))cabin(sht,snap.row[3]);
+            if(lux.due(force))light(lux,snap.row[5]);
+            else if(!lux.online)strcpy(snap.row[5],"VEML7700 未响应，等待重试");
+            if(ina.due(force))power(ina,snap.row[6]);
+            for(int i:{0,2,3,5,6})snprintf(slowHold[i],100,"%s",snap.row[i]);
         }
-        BarometerSample barometer{};
-        {Device d(board,0x76);if(!d.h){Device alt(board,0x77);pressure(alt,snap.row[2],barometer);}else pressure(d,snap.row[2],barometer);}
-        if(sht.due(force))cabin(sht,snap.row[3]);
-        if(lux.due(force))light(lux,snap.row[5]);
-        else if(!lux.online)strcpy(snap.row[5],"VEML7700 未响应，等待重试");
-        if(ina.due(force))power(ina,snap.row[6]);
-        while(wanted&&converting&&esp_timer_get_time()-begin<760000)waitMs(25);
-        if(!wanted)break;
-        if(converting)wire::finish(snap.row[4]);
-        else strcpy(snap.row[4],active?"未响应":"未启用 · GPIO29");
+        if(convPending&&esp_timer_get_time()-convAt>=750000){
+            wire::finish(snap.row[4]);
+            snprintf(slowHold[4],100,"%s",snap.row[4]);
+            convPending=false;
+        }else if(!*snap.row[4])strcpy(snap.row[4],active?"未响应":"未启用 · GPIO29");
         gps.sample(snap.row[1]);
         snap.fix=cruise::selectFix(gps.fix);
         snap.stamp=esp_timer_get_time();
@@ -677,8 +744,8 @@ static void scan(){
             previousStamp=latest.stamp;
         }
         portEXIT_CRITICAL(&guard);
-        if(barometer.pressure>0){
-            bool goodGnss=gps.gnssAltitudeGood&&snap.stamp-gps.gnssAltitudeAt<3500000&&
+        if(slow&&barometer.pressure>0){
+            bool goodGnss=gps.gnssAltitudeGood&&snap.stamp-gps.gnssAltitudeAt<gpsFreshUs()&&
                 snap.stamp-gps.gnssGoodSince>=10000000;
             if(goodGnss&&gps.gnssAltitudeAt!=lastP0GgaAt){
                 lastP0GgaAt=gps.gnssAltitudeAt;
@@ -696,7 +763,7 @@ static void scan(){
             }
             barometer.referencePressure=p0;
             barometer.referenceCalibrated=p0Calibrated;
-            barometer.hasGnssAltitude=gps.gnssAltitudeGood&&snap.stamp-gps.gnssAltitudeAt<3500000;
+            barometer.hasGnssAltitude=gps.gnssAltitudeGood&&snap.stamp-gps.gnssAltitudeAt<gpsFreshUs();
             if(barometer.hasGnssAltitude)barometer.gnssAltitude=gps.gnssAltitude;
             auto altitudeAtPressure=[](double pressure,double reference){
                 return 44330.0*(1.0-std::pow(pressure/reference,0.190294957));
@@ -709,7 +776,7 @@ static void scan(){
             if(rateElapsed>0&&rateElapsed<=120000000)
                 barometer.verticalSpeed=(barometer.relativeAltitude-rateBaseAltitude)*60000000.0/rateElapsed;
             if(previousPressure>0&&previousStamp&&snap.fix.stamp&&previousFix.stamp&&
-               snap.stamp-previousStamp<=3500000&&snap.fix.accuracy>0&&snap.fix.accuracy<=25&&
+               snap.stamp-previousStamp<=gpsFreshUs()&&snap.fix.accuracy>0&&snap.fix.accuracy<=25&&
                previousFix.accuracy>0&&previousFix.accuracy<=25){
                 constexpr double radians=3.14159265358979323846/180.0;
                 double meanLat=(snap.fix.lat+previousFix.lat)*0.5*radians;
@@ -727,8 +794,8 @@ static void scan(){
                 }
             }
             bool moving=snap.fix.stamp&&snap.fix.speed>=3;
-            unsigned interval=moving?5:60;
-            bool logDue=(rounds.load()+1)%interval==0;
+            int64_t interval=(moving?5:60)*1000000LL;
+            bool logDue=!lastBarLog||snap.stamp-lastBarLog>=interval;
             if(logDue){
                 auto utc=std::time(nullptr);
                 barometer.uptimeMs=snap.stamp/1000;
@@ -736,6 +803,7 @@ static void scan(){
                 logState=cruise::appendBarometer(barometer,snap.fix);
                 rateBaseAltitude=barometer.relativeAltitude;
                 rateBaseStamp=snap.stamp;
+                lastBarLog=snap.stamp;
             }
         }
         if(!snap.row[0][0])snprintf(snap.row[0],sizeof snap.row[0],"%s",imuStatus);
@@ -743,7 +811,7 @@ static void scan(){
             auto &r=snap.row[i];
             if(!*r||(i!=5&&i!=0&&i!=1&&!strchr("0123456789-NS",r[0])&&strncmp(r,"约 ",4)&&strncmp(r,"系统",6)))strcpy(r,"--");
         }
-        bool gnssFresh=gps.gnssAltitudeGood&&snap.stamp-gps.gnssAltitudeAt<3500000&&
+        bool gnssFresh=gps.gnssAltitudeGood&&snap.stamp-gps.gnssAltitudeAt<gpsFreshUs()&&
             snap.stamp-gps.gnssGoodSince>=10000000;
         const char *p0Status=!p0Calibrated?"待GNSS":!gnssFresh?"保持":
             std::fabs(lastP0Candidate-p0)<0.2?"已校准":"校准中";
@@ -771,11 +839,16 @@ static void scan(){
         portENTER_CRITICAL(&guard);latest=snap;portEXIT_CRITICAL(&guard);
         ++rounds;detecting=false;
         if(force)printf("[SENSOR] manual detection complete round=%u\n",rounds.load());
-        while(wanted&&!retry&&esp_timer_get_time()-begin<1000000)waitMs(50);
+        if(slow)lastSlow=begin;
+        // 轮询间隔跟随 GPS 频率：10Hz 100ms、5Hz 200ms、1Hz 1000ms。
+        int64_t period=std::max<int64_t>(100000,gpsRateMs.load()*1000LL);
+        while(wanted&&!retry&&esp_timer_get_time()-begin<period)waitMs(20);
     }while(wanted);
     if(active)gpio_reset_pin(wire::pin);
 }
 static void start(){
+    static bool gpsLoaded;
+    if(!gpsLoaded){gpsLoaded=true;gpsSettingsLoad();}
     wanted=true;
     if(running.exchange(true))return;
     if(xTaskCreate([](void*){scan();running=false;vTaskDelete(nullptr);},"sensor_diag",12288,nullptr,3,nullptr)!=pdPASS)running=false;

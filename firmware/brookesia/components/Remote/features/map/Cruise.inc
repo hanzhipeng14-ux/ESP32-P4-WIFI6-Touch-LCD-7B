@@ -23,7 +23,6 @@
 #include "systems/base/esp_brookesia_diag.hpp"
 #include "freertos/idf_additions.h"
 
-extern "C" void cruise_ble(bool);
 extern "C" bool p4_card_take(void);
 extern "C" void p4_card_release(void);
 struct CardAccess {
@@ -40,8 +39,6 @@ struct CardAccess {
 #endif
 namespace cruise {
 using diagnostics::Fix;
-static Fix phone;
-static std::atomic<bool> accept{};
 static int64_t now(){return esp_timer_get_time()/1000;}
 // 地图阶段耗时统计：高频阶段只累计，每 5 秒由 tick 汇总输出一次（模拟器下不输出）。
 #ifdef _WIN32
@@ -81,18 +78,6 @@ static void reportCruiseDiag(){
 #ifndef _WIN32
 static void (*closeRequest)();
 static bool exitRequested;
-extern "C" void cruise_packet(const uint8_t *p){
-    if(!accept||p[0]!=0x50||p[1]!=1)return;
-    auto u=[&](int i){return p[i]+256*p[i+1];};
-    int32_t lat,lon;
-    memcpy(&lat,p+2,4);memcpy(&lon,p+6,4);
-    if(lat< -900000000||lat>900000000||lon< -1800000000||lon>1800000000||
-       u(10)>10000||!u(14)||u(14)>5000||u(16)>2000||(u(12)>=36000&&u(12)!=65535))return;
-    Fix f{lat/1e7,lon/1e7,u(10)*.036,u(12)<36000?u(12)/100.:-1,u(14)*.01,esp_timer_get_time()-1000LL*u(16)};
-    portENTER_CRITICAL(&diagnostics::guard);
-    phone=f;
-    portEXIT_CRITICAL(&diagnostics::guard);
-}
 #endif
 struct Config {
     bool on[8]={false,true,true,true,false,false,false,false};
@@ -103,7 +88,7 @@ struct Config {
 static Config cfg;
 struct Options {
     bool cache=false,names=true,alerts=true;
-    int interval=3,stopped=30,source=0,sensitivity=1;
+    int interval=3,stopped=30,sensitivity=1;
 };
 static Options options;
 #ifdef _WIN32
@@ -131,7 +116,7 @@ int appendBarometer(const diagnostics::BarometerSample &sample,const Fix &fix){
         "raw_pressure,raw_temperature,altitude_m,relative_altitude_m,vertical_speed_mpm,grade_percent,"
         "p0_hpa,p0_calibrated,gnss_altitude_m\n";
     char line[256];
-    bool hasFix=fix.stamp&&esp_timer_get_time()-fix.stamp<3500000&&
+    bool hasFix=fix.stamp&&esp_timer_get_time()-fix.stamp<diagnostics::gpsFreshUs()&&
         std::isfinite(fix.lat)&&std::isfinite(fix.lon);
     int length=hasFix?
         snprintf(line,sizeof(line),"%lld,%lld,%.7f,%.7f,%.2f,%.1f,%.2f,%.2f,%u,%u,%.2f,%.2f,%.2f,",
@@ -320,7 +305,6 @@ static void load(){
     get("tileUpdates",&checkTileUpdates,sizeof checkTileUpdates);
     if(loadedOptions.interval==15)loadedOptions.interval=3;
     if(loadedOptions.stopped==300)loadedOptions.stopped=30;
-    if(loadedOptions.source<0||loadedOptions.source>2)loadedOptions={};
 #ifndef _WIN32
     portENTER_CRITICAL(&diagnostics::guard);
 #endif
@@ -334,9 +318,6 @@ static void load(){
             count=std::max<unsigned>(count,history[i].seq);
     }
     if(projected)for(unsigned i=0;i<std::min(count,capacity);i++)projected[i]=project(history[i/16].p[i%16]);
-    cfg.on[0]=true; // Start each boot ready for the phone GPS sender.
-    accept=cfg.on[0];
-    if(accept)cruise_ble(true);
 }
 static double world(int z){return 256.*(1<<z);}
 static double px(double lon,int z){return (lon+180)/360*world(z);}
@@ -1314,7 +1295,7 @@ static void sendFix(Job &j){
     strcpy(j.result,"上报未确认");
     if(!reporting||!configured(s))return;
     long long ms=j.fixTimeMs?j.fixTimeMs:(long long)time(nullptr)*1000;
-    bool stale=!j.parkingEpoch&&f.stamp&&esp_timer_get_time()-f.stamp>3500000;
+    bool stale=!j.parkingEpoch&&f.stamp&&esp_timer_get_time()-f.stamp>diagnostics::gpsFreshUs();
     ReportPoint batch[10]{};
     bool replay=false;
     unsigned take=0;
@@ -1441,22 +1422,18 @@ static void worker(void* arg){
 static Fix fix;
 Fix selectFix(Fix onboard){
     Fix selected{};
-    int source;
 #ifdef _WIN32
     selected=fix;
-    source=options.source;
 #else
     portENTER_CRITICAL(&diagnostics::guard);
-    selected=fix;source=options.source;
+    selected=fix;
     portEXIT_CRITICAL(&diagnostics::guard);
 #endif
-    auto fresh=[](Fix value){return value.stamp&&esp_timer_get_time()-value.stamp<3500000;};
+    auto fresh=[](Fix value){return value.stamp&&esp_timer_get_time()-value.stamp<diagnostics::gpsFreshUs();};
     if(fresh(selected))return selected;
-    if(source==2)return {};
     if(fresh(onboard))return onboard;
     return {};
 }
-static bool fromPhone;
 static char village[100]="--",report[100]="--";
 static int drive,rest;
 static bool clockKnown,clockPark,movedThisBoot,parkedForMenu;
@@ -1650,10 +1627,9 @@ static void sample(){
     data=diagnostics::latest;
     portEXIT_CRITICAL(&diagnostics::guard);
 #endif
-    auto fresh=[](Fix f){return f.stamp&&esp_timer_get_time()-f.stamp<3500000;};
-    fromPhone=false; // P4 uses only its own onboard GPS receiver.
+    auto fresh=[](Fix f){return f.stamp&&esp_timer_get_time()-f.stamp<diagnostics::gpsFreshUs();};
     Fix selected=fresh(data.fix)?data.fix:Fix{};
-    if(data.stamp&&esp_timer_get_time()-data.stamp<3500000&&strstr(data.row[0],"横滚")&&!strstr(data.row[0],"待校准")){
+    if(data.stamp&&esp_timer_get_time()-data.stamp<diagnostics::gpsFreshUs()&&strstr(data.row[0],"横滚")&&!strstr(data.row[0],"待校准")){
         double a;
         if(sscanf(data.row[0],"%lf",&a)==1&&a>=0&&a<360&&std::isfinite(a))selected.course=a;
     }
@@ -1664,9 +1640,9 @@ static void sample(){
     fix=selected;
     portEXIT_CRITICAL(&diagnostics::guard);
 #endif
-    for(int i=0;i<7;i++)snprintf(readings[i],100,"%s",data.stamp&&esp_timer_get_time()-data.stamp<3500000&&*data.row[i]?data.row[i]:"--");
+    for(int i=0;i<7;i++)snprintf(readings[i],100,"%s",data.stamp&&esp_timer_get_time()-data.stamp<diagnostics::gpsFreshUs()&&*data.row[i]?data.row[i]:"--");
 #ifndef _WIN32
-    altitudeOk=data.stamp&&esp_timer_get_time()-data.stamp<3500000&&data.hasAltitude&&std::isfinite(data.altitude);
+    altitudeOk=data.stamp&&esp_timer_get_time()-data.stamp<diagnostics::gpsFreshUs()&&data.hasAltitude&&std::isfinite(data.altitude);
     altitudeM=altitudeOk?data.altitude:0;
 #else
     altitudeOk=false;altitudeM=0;
@@ -1995,28 +1971,18 @@ static void more(){
     button(panel,158,8,180,"API 剩余量",[](lv_event_t*){quotaView();});
     button(panel,354,8,170,"接口设置",[](lv_event_t*){edit();});
     button(panel,544,8,100,"返回",[](lv_event_t*){settings();});
-    const char *items[]={"定位来源","行驶上报","停车上报","地图注记","驾驶提醒"};
-    const char *sources[]={"自动选择","板载 GPS","仅手机 GPS"};
-    for(int i=0;i<5;i++){
+    const char *items[]={"行驶上报","停车上报","地图注记","驾驶提醒"};
+    for(int i=0;i<4;i++){
         label(panel,30,84+i*60,items[i]);
-        const char *val=i==0?sources[options.source]:i==1?(options.interval==3?"3 秒":options.interval==30?"30 秒":"60 秒"):
-            i==2?(options.stopped==30?"30 秒":"10 分钟"):(i==3?options.names:options.alerts)?"开启":"关闭";
+        const char *val=i==0?(options.interval==3?"3 秒":options.interval==30?"30 秒":"60 秒"):
+            i==1?(options.stopped==30?"30 秒":"10 分钟"):(i==2?options.names:options.alerts)?"开启":"关闭";
         button(panel,355,72+i*60,288,val,[](lv_event_t *e){
             int k=(intptr_t)lv_event_get_user_data(e);
             auto old=options;
-            if(k==0){
-#ifndef _WIN32
-                portENTER_CRITICAL(&diagnostics::guard);
-#endif
-                options.source=(options.source+1)%3;
-#ifndef _WIN32
-                portEXIT_CRITICAL(&diagnostics::guard);
-#endif
-            }
-            if(k==1)options.interval=options.interval==3?30:options.interval==30?60:3;
-            if(k==2)options.stopped=options.stopped==30?600:30;
-            if(k==3)options.names=!options.names;
-            if(k==4)options.alerts=!options.alerts;
+            if(k==0)options.interval=options.interval==3?30:options.interval==30?60:3;
+            if(k==1)options.stopped=options.stopped==30?600:30;
+            if(k==2)options.names=!options.names;
+            if(k==3)options.alerts=!options.alerts;
             if(!saveOptions()){
 #ifndef _WIN32
                 portENTER_CRITICAL(&diagnostics::guard);
@@ -2033,7 +1999,7 @@ static void more(){
     auto stat=label(panel,26,424,"");
     lv_label_set_text_fmt(stat,"缓存命中 %u   写入 %u   读错 %u   写错 %u\n村界错误 %u    关缓存和村界可停用地图读卡",
         hits.load(),writes.load(),readErrors.load(),writeErrors.load(),villageErrors.load());
-    label(panel,26,502,options.source==2&&!cfg.on[0]?"仅手机定位需打开手机 GPS":notice,0xffbf70);
+    label(panel,26,502,notice,0xffbf70);
 }
 static void trailDates(){
     dismiss();
@@ -2075,15 +2041,15 @@ static void settings(){
     label(panel,24,20,"地图设置");
     button(panel,286,8,194,"系统设置",[](lv_event_t*){more();});
     button(panel,496,8,76,"X",[](lv_event_t*){dismiss();});
-    static const char *names[]={"手机 GPS","自动缩放","轨迹记录","显示轨迹","村界查询","位置上报","日间模式","设为默认位置","地图缓存","定期检查更新"};
-    for(int i=0;i<10;i++){
+    static const char *names[]={"自动缩放","轨迹记录","显示轨迹","村界查询","位置上报","日间模式","设为默认位置","地图缓存","定期检查更新"};
+    for(int i=0;i<9;i++){
         label(panel,28,72+42*i,names[i]);
-        if(i==3){
+        if(i==2){
             auto l=button(panel,172,60+42*i,274,period.days==3?"最近 3 天":period.days==7?"最近 7 天":period.days==30?"最近 30 天":"自定义日期",[](lv_event_t*){trailDates();});
             lv_obj_set_height(lv_obj_get_parent(l),42);
         }
         auto sw=lv_switch_create(panel);lv_obj_set_size(sw,66,34);lv_obj_set_pos(sw,490,68+42*i);
-        if(i==9?checkTileUpdates:i==8?options.cache:cfg.on[i])lv_obj_add_state(sw,LV_STATE_CHECKED);
+        if(i==8?checkTileUpdates:i==7?options.cache:cfg.on[i+1])lv_obj_add_state(sw,LV_STATE_CHECKED);
         lv_obj_add_event_cb(sw,[](lv_event_t *e){
             int k=(intptr_t)lv_event_get_user_data(e);auto o=(lv_obj_t*)lv_event_get_target(e);
             bool on=lv_obj_has_state(o,LV_STATE_CHECKED);
@@ -2109,13 +2075,6 @@ static void settings(){
                 cfg.on[k]=on;
                 if(k==7&&on){cfg.lat=fix.lat;cfg.lon=fix.lon;}
                 if(save()){
-                    if(k==0){
-                        accept=on;cruise_ble(on);
-                        #ifndef _WIN32
-                        portENTER_CRITICAL(&diagnostics::guard);phone={};portEXIT_CRITICAL(&diagnostics::guard);
-                        #endif
-                        if(on)notice="手机连接 P4JK-GPS 后发送定位";
-                    }
                     if(k==1)manual=0;
                     if(k==2){sampling={};if(!on)flushTrack();}
                     if(k==4){villages=on;villageAt=0;strcpy(village,"--");}
@@ -2124,7 +2083,7 @@ static void settings(){
             }
             if(cfg.on[k])lv_obj_add_state(o,LV_STATE_CHECKED);else lv_obj_remove_state(o,LV_STATE_CHECKED);
             lv_label_set_text(hint,notice);
-        },LV_EVENT_VALUE_CHANGED,(void*)(intptr_t)i);
+        },LV_EVENT_VALUE_CHANGED,(void*)(intptr_t)(i+1));
     }
     hint=label(panel,24,502,notice,0x45e4c6);
 }
@@ -2678,12 +2637,10 @@ static void releaseMapCache(){
 }
 static void tick(lv_timer_t*){
     CruiseTimed timer(aggTick);
-    static int64_t phoneRetry;
     static int64_t diagAt;
 #ifndef _WIN32
     if(exitRequested){exitRequested=false;if(closeRequest)closeRequest();return;}
 #endif
-    if(accept&&now()>=phoneRetry){phoneRetry=now()+5000;cruise_ble(true);}
     {auto t=now();if(t>=diagAt){diagAt=t+5000;reportCruiseDiag();}}
     resetQuota();result();sample();
     if(pendingRelease&&!busy)releaseMapCache();
@@ -2821,7 +2778,7 @@ static void tick(lv_timer_t*){
     }
     if(flashOk)snprintf(flashText,sizeof flashText,"%u.%uM",flashFreeKb/1024,flashFreeKb%1024*10/1024);
 #endif
-    const char *gps=fromPhone?"手机 GPS":fix.stamp?"板载 GPS":"GPS --";
+    const char *gps=fix.stamp?"板载 GPS":"GPS --";
 #ifdef _WIN32
     gps=fix.stamp?"模拟 GPS":"GPS --";
 #endif

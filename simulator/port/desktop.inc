@@ -14,10 +14,10 @@
 #pragma comment(lib,"ole32.lib")
 #pragma comment(lib,"winhttp.lib")
 static int64_t esp_timer_get_time(){return GetTickCount64()*1000LL;}
-static void cruise_ble(bool){}
 namespace diagnostics {
 struct Fix { double lat{},lon{},speed{-1},course{-1},accuracy{-1}; int64_t stamp{}; };
 struct Snapshot { char row[7][100]; Fix fix; int64_t stamp{}; };
+static int64_t gpsFreshUs(){return 3500000;}
 }
 namespace desktop {
 static std::string folder(){

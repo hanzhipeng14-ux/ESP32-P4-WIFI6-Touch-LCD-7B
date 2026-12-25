@@ -27,18 +27,17 @@ constexpr int dark=0x091722,card=0x152c40,blue=0x176bde,amber=0xffc16a;
 Screen screen=Map;
 lv_obj_t *progress;
 lv_obj_t *root,*status,*drive,*clockLabel,*detail,*tree,*field,*message,*token,*device;
-int style=0,zoom=80,dx=0,dy=0,source=0,interval=15,stopped=300;
-bool names=true,cache=true,alerts=true,report=false,phone=true;
+int style=0,zoom=80,dx=0,dy=0,interval=15,stopped=300;
+bool names=true,cache=true,alerts=true,report=false;
 int elapsed=0,rest=0;
 enum State {Moving,Traffic,Parked,Lost};
 State state=Moving;
 const char *styles[]={"矢量","影像","地形"};
-const char *sources[]={"自动选择","板载 GPS","手机 GPS"};
 const char *states[]={"行驶","等灯","停车休息","定位中断"};
 char key[129]{},url[240]{},auth[160]{},ident[65]{};
 struct Config {
     unsigned version=1;
-    int style,source,interval,stopped;
+    int style,interval,stopped;
     bool names,cache,alerts,report;
     char key[129],url[240],auth[160],ident[65];
 };
@@ -55,7 +54,7 @@ bool save(){
         }
     }
     Config c{};
-    c.style=style;c.source=source;c.interval=interval;c.stopped=stopped;
+    c.style=style;c.interval=interval;c.stopped=stopped;
     c.names=names;c.cache=cache;c.alerts=alerts;c.report=report;
     strcpy(c.key,key);strcpy(c.url,url);strcpy(c.auth,auth);strcpy(c.ident,ident);
     DATA_BLOB in{sizeof(c),(BYTE*)&c},out{};
@@ -87,13 +86,12 @@ void load(){
     Config c{};
     if(out.cbData==sizeof c)memcpy(&c,out.pbData,sizeof c);else c.version=0;
     SecureZeroMemory(out.pbData,out.cbData);LocalFree(out.pbData);
-    if(c.version!=1||unsigned(c.style)>2||unsigned(c.source)>2)return;
-    style=c.style;source=c.source;interval=c.interval;stopped=c.stopped;
+    if(c.version!=1||unsigned(c.style)>2)return;
+    style=c.style;interval=c.interval;stopped=c.stopped;
     names=c.names;cache=c.cache;alerts=c.alerts;report=c.report;
     memcpy(key,c.key,sizeof key);memcpy(url,c.url,sizeof url);memcpy(auth,c.auth,sizeof auth);memcpy(ident,c.ident,sizeof ident);
 }
-bool gps(){return state!=Lost&&((source!=2&&sensors[1].online)||(source!=1&&phone));}
-bool mobile(){return gps()&&(source==2||!sensors[1].online);}
+bool gps(){return state!=Lost&&sensors[1].online;}
 void advance(int seconds){
     if(!gps())return;
     if(state==Parked){
@@ -166,7 +164,7 @@ void drawStatus(){
     Point arrow[]={{92,10},{100,31},{92,27},{84,31}};
     SolidBrush nav(rgb(gps()?sky:muted)),dot(rgb(tracking&&gps()?0xff6273:muted));
     g.FillPolygon(&nav,arrow,4);
-    text(105,22,!gps()?L"未定位":mobile()?L"手机 GPS":L"模拟 GPS",16,white,true,false,true);
+    text(105,22,!gps()?L"未定位":L"模拟 GPS",16,white,true,false,true);
     g.FillEllipse(&dot,199,16,11,11);
     text(215,22,!tracking?L"关闭":gps()?L"记录":L"暂停",16,muted,false,false,true);
     const int edges[]={275,386,499,638,753,843};
@@ -245,7 +243,6 @@ void settings(){
     header("设置");
     label(root,30,83,"行车与导航",muted);
     row(120,"地图服务","天地图  /  密钥、样式与缓存",[]{go(Service);});
-    row(183,"定位来源",sources[source],[]{go(Location);});
     row(246,"位置上报",report?"本地演练已开启":"关闭",[]{go(Report);});
     row(309,"驾驶提醒",alerts?"开启":"关闭",[]{go(Reminder);});
     label(root,30,388,"设备与系统",muted);
@@ -675,9 +672,9 @@ void menu(){
     label(sheet,32,29,"地图设置");
     btn(762,76,152,"系统设置",[]{go(Settings);});
     btn(931,76,58,"X",[]{go(Map);},0x0c1929);
-    const char*t[]={"手机 GPS","自动缩放","轨迹记录","显示轨迹","村界查询","位置上报","日间模式","设为默认位置"};
-    bool *flags[]={&phone,&autoZoom,&tracking,&trail,&village,&report,&day,&home};
-    for(int i=0;i<8;i++){
+    const char*t[]={"自动缩放","轨迹记录","显示轨迹","村界查询","位置上报","日间模式","设为默认位置"};
+    bool *flags[]={&autoZoom,&tracking,&trail,&village,&report,&day,&home};
+    for(int i=0;i<7;i++){
         int y=82+54*i;
         panel(sheet,28,y,487,1,0x243b52);
         label(sheet,34,y+17,t[i]);
@@ -921,11 +918,8 @@ void show(Screen s){
     case Service:service();break;
     case Location:
         header("定位来源   /   模拟");
-        row(100,"优先来源",sources[source],[]{source=(source+1)%3;save();go(Location);});
         row(169,"板载 GPS",sensors[1].online?"在线":"断开",[]{sensors[1].online=!sensors[1].online;go(Location);});
-        row(238,"手机 GPS",phone?"在线":"断开",[]{phone=!phone;go(Location);});
-        label(root,38,340,gps()?mobile()?"当前使用手机模拟定位":"当前使用板载模拟定位":"定位中断",mint);
-        label(root,38,400,"自动模式优先板载，断开时切换手机。两者共用模拟车速。",muted);
+        label(root,38,340,gps()?"当前使用板载模拟定位":"定位中断",mint);
         break;
     case Report:reporting();break;
     case Reminder:reminder();break;
