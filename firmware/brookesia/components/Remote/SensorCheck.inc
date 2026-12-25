@@ -396,9 +396,6 @@ static int64_t gpsFreshUs(){
     int64_t w=int64_t(gpsRateMs.load())*10000;
     return w<1500000?1500000:w>3500000?3500000:w;
 }
-namespace diagnostics {
-static int64_t gpsFreshUs(){return ::gpsFreshUs();}
-}
 static void gpsCommand(const char *body){
     if(!body||!*body)return;
     if(!strncmp(body,"PAIR864,",8)){
