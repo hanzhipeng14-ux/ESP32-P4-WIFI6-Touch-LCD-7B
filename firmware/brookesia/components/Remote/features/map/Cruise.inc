@@ -2553,12 +2553,13 @@ static void showTools(bool on){
     visible(toolsLayer,on);
     hideToolsAt=on&&!parkedForMenu?now()+6500:0;
     if(zoom)lv_obj_set_x(lv_obj_get_parent(zoom),on?834:934);
+    if(menuHandle)lv_obj_set_ext_click_area(menuHandle,on?0:16);
 }
 static void updateNotices(int64_t t){
     if(parkedForMenu!=lastMenuParked){
         lastMenuParked=parkedForMenu;showTools(parkedForMenu);
     }
-    if(hideToolsAt&&t>=hideToolsAt)showTools(false);
+    if(hideToolsAt&&(t>=hideToolsAt||(movingConfirmed&&!parkedForMenu)))showTools(false);
     static const char *messages[][3]={
         {"正在上报位置","位置已上报","位置上报失败"},
         {"TF 正在备份轨迹","TF 轨迹已备份","TF 轨迹备份失败"},
@@ -3007,11 +3008,13 @@ static void openMap(){
     button(side,199,6,62,"X",[](lv_event_t*){visible(side,false);});
     visible(side,false);
     button(toolsLayer,924,122,86,"仪表",[](lv_event_t*){visible(side,true);lv_obj_move_to_index(side,-1);});
-    menuHandle=box(root,1012,252,12,96,0x25485f,6);
+    menuHandle=box(root,1006,252,18,96,0x25485f,9);
     lv_obj_set_style_border_width(menuHandle,1,0);
     lv_obj_set_style_border_color(menuHandle,lv_color_hex(0x67cfe6),0);
-    lv_obj_set_ext_click_area(menuHandle,6);
-    auto grip=box(menuHandle,5,30,2,36,0xa7eafa,1);
+    lv_obj_set_style_bg_color(menuHandle,lv_color_hex(0x3d6f93),LV_STATE_PRESSED);
+    lv_obj_set_style_border_color(menuHandle,lv_color_hex(0xa7eafa),LV_STATE_PRESSED);
+    lv_obj_set_ext_click_area(menuHandle,16);
+    auto grip=box(menuHandle,7,30,3,36,0xa7eafa,1);
     lv_obj_remove_flag(grip,LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(menuHandle,[](lv_event_t*){
         showTools(lv_obj_has_flag(toolsLayer,LV_OBJ_FLAG_HIDDEN));
