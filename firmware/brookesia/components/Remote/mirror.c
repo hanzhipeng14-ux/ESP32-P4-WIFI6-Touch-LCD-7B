@@ -15,7 +15,11 @@
 extern const char html[] asm("_binary_remote_html_start");
 static httpd_handle_t server;
 static atomic_bool enabled,paired,starting;
+static atomic_bool want=1; // 远程控制默认开启；15 分钟无连接或手动停止后置为关闭
+static uint32_t tryAt;
+#define IDLE_TIMEOUT_MS (15U*60U*1000U)
 static atomic_uint last;
+static atomic_bool timedOut;
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time()/1000); }
 static uint8_t *in,*out;
 static size_t ni,no;
@@ -38,7 +42,12 @@ static bool address(esp_netif_ip_info_t *ip)
 void mirror_info(char *out,size_t size)
 {
     esp_netif_ip_info_t ip;
-    if (!enabled) snprintf(out,size,"%s",starting?"请稍候...":atomic_load(&state));
+    if (!enabled) {
+        const char *s=starting?"请稍候...":atomic_load(&state);
+        if (timedOut && !starting) s="15 分钟无连接，已断开";
+        else if (want && !starting && !strcmp(s,"已关闭")) s="等待无线网络";
+        snprintf(out,size,"%s",s);
+    }
     else if (failures>=5) snprintf(out,size,"已锁定，请关闭后重新开启");
     else if (!address(&ip)) snprintf(out,size,"请先在设置中连接无线网络");
     else snprintf(out,size,"http://" IPSTR ":8091/\n%s%s",IP2STR(&ip.ip),
@@ -48,8 +57,22 @@ void mirror_info(char *out,size_t size)
 // LVGL and all screenshots stay on the display thread. The HTTP task owns the buffers.
 void mirror_tick(void)
 {
-    if (!enabled) return;
-    if (now_ms()-last>(paired?300:120)*1000U) {mirror_toggle();return;}
+    if (!enabled) {
+        // 远程控制默认开启：网络就绪后自动启动，等待手机连接。
+        if (want && !starting && now_ms()-tryAt>=2000U) {
+            esp_netif_ip_info_t ip;
+            tryAt=now_ms();
+            if (address(&ip)) { printf("[REMOTE] auto start\n"); mirror_toggle(); }
+        }
+        return;
+    }
+    if (now_ms()-last>IDLE_TIMEOUT_MS) {
+        printf("[REMOTE] idle timeout, stop\n");
+        timedOut=true;
+        want=false;
+        mirror_toggle();
+        return;
+    }
     if (!xSemaphoreTake(gate,0)) return;
     if (request) {
         request=false;
@@ -166,10 +189,11 @@ static void change(void *arg)
 void mirror_toggle(void)
 {
     if (atomic_exchange(&starting,true)) return;
-    if (enabled) enabled=false;
+    if (enabled) {enabled=false; want=false;}
     else {
         esp_netif_ip_info_t ip;
         if (!address(&ip)) {state="请先在设置中连接无线网络"; starting=false; return;}
+        want=true; timedOut=false;
     }
     if (xTaskCreate(change,"mirror",4096,NULL,3,NULL)!=pdPASS) {
         enabled=server!=NULL; state="内存不足"; starting=false;
