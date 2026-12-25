@@ -23,12 +23,10 @@ static atomic_bool timedOut;
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time()/1000); }
 static uint8_t *in,*out;
 static size_t ni,no;
-static const char pin[]="0000";
 static char token[33];
 static SemaphoreHandle_t ready,gate;
 static bool request;
 static uint8_t *pixels;
-static atomic_int failures;
 static _Atomic(const char *) state="已关闭";
 #define RAW (1024*600*2)
 #define JPEG_LIMIT (512*1024)
@@ -48,10 +46,9 @@ void mirror_info(char *out,size_t size)
         else if (want && !starting && !strcmp(s,"已关闭")) s="等待无线网络";
         snprintf(out,size,"%s",s);
     }
-    else if (failures>=5) snprintf(out,size,"已锁定，请关闭后重新开启");
     else if (!address(&ip)) snprintf(out,size,"请先在设置中连接无线网络");
-    else snprintf(out,size,"http://" IPSTR ":8091/\n%s%s",IP2STR(&ip.ip),
-        paired?"已配对，停止即可断开":"配对码   ",paired?"":pin);
+    else snprintf(out,size,"http://" IPSTR ":8091/\n%s",IP2STR(&ip.ip),
+        paired?"已连接，停止即可断开":"手机浏览器打开上面的地址");
 }
 
 // LVGL and all screenshots stay on the display thread. The HTTP task owns the buffers.
@@ -137,14 +134,11 @@ static esp_err_t serve(httpd_req_t *r)
         if (n<=0) return ESP_FAIL;
         got+=n;
     }
-    if (!paired && !strcmp(msg,"pair") && failures<5) {
-        if (!strcmp(key,pin)) {
-            uint8_t buf[16]; esp_fill_random(buf,sizeof(buf));
-            for(int i=0;i<16;i++) snprintf(token+i*2,3,"%02x",buf[i]);
-            last=now_ms(); paired=true;
-            return httpd_resp_sendstr(r,token);
-        }
-        failures++;
+    if (!paired && !strcmp(msg,"pair")) {
+        uint8_t buf[16]; esp_fill_random(buf,sizeof(buf));
+        for(int i=0;i<16;i++) snprintf(token+i*2,3,"%02x",buf[i]);
+        last=now_ms(); paired=true;
+        return httpd_resp_sendstr(r,token);
     }
     if (!enabled || !paired || strcmp(key,token)) return httpd_resp_send_err(r,HTTPD_403_FORBIDDEN,"Pair again");
     last=now_ms();
@@ -177,7 +171,7 @@ static void change(void *arg)
         if (gate && ready && httpd_start(&server,&cfg)==ESP_OK &&
             httpd_register_uri_handler(server,&home)==ESP_OK && httpd_register_uri_handler(server,&api)==ESP_OK &&
             httpd_register_uri_handler(server,&files)==ESP_OK) {
-            failures=0; paired=false; last=now_ms(); enabled=true;
+            paired=false; last=now_ms(); enabled=true;
         } else {
             if (server) httpd_stop(server);
             server=NULL; state="镜像服务不可用";

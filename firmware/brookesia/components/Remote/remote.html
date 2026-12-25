@@ -10,8 +10,7 @@ section{width:100%;text-align:center}img{display:block;margin:auto;touch-action:
 [hidden]{display:none!important}footer{flex-wrap:wrap}#files{align-self:start;width:min(100%,940px);padding:16px;overflow-wrap:anywhere}#files b{font-size:22px}#path{flex:1;min-width:0}#files button{font-size:15px;padding:10px 14px}#files input[type=checkbox]{width:19px;height:19px;vertical-align:middle;accent-color:#18c6e1}#files small{letter-spacing:0}#files button:disabled{opacity:.4}#files .bar{display:flex;align-items:center;justify-content:space-between;gap:7px;margin-bottom:12px;flex-wrap:wrap}#files .bar:nth-child(n+3){justify-content:flex-start}#upload,#paste:enabled{background:#156ddd}#remove{color:#ffabab}#note{color:#8fe5dc;padding:8px 0}progress{width:100%}#rows{border-radius:16px;background:#081b32}#rows div{display:flex;gap:10px;align-items:center;padding:9px;border-bottom:1px solid #193553}#rows button{background:none;text-align:left;flex:1;min-width:0;overflow-wrap:anywhere}#rows span{white-space:nowrap}#rows .dir{color:#76dfff}
 
 </style>
-<main><small>P4 &nbsp; / &nbsp; REMOTE</small><h1>连接车载屏幕</h1><p>输入屏幕上显示的 4 位配对码。<br>仅在可信的局域网中使用。</p>
-<form><input aria-label="配对码" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" required autocomplete="off"><button>开始镜像</button></form><p id="err"></p></main>
+<main><small>P4 &nbsp; / &nbsp; REMOTE</small><h1>连接车载屏幕</h1><p>正在连接车载屏幕，无需输入密码。<br>仅在可信的局域网中使用。</p><p id="err"></p></main>
 <section hidden><img draggable="false" alt="等待画面"><footer><span>连接中</span><input placeholder="输入或粘贴文字，支持长文本" maxlength="4096" autocomplete="off"><button id="send">发送</button><button id="del">⌫</button><button id="enter">回车</button><button id="tf">TF 卡</button><button id="full">全屏</button></footer></section>
 <article hidden id="files">
 <div class="bar"><b>TF 文件管理</b><button id="back">返回镜像</button></div>
@@ -27,14 +26,22 @@ const $=s=>document.querySelector(s),screenImage=$('img'),statusText=$('span');
 let key='',held=false,point='',chain=Promise.resolve(),oldURL;
 async function call(body){
  const r=await fetch('/control',{method:'POST',headers:{'X-P4':key},body,signal:AbortSignal.timeout(4000)});
- if(r.status===403)throw Error('配对失效，请在 P4 重新开启镜像');
+ if(r.status===403)throw Error('连接已断开，请在 P4 重新开启镜像');
  if(!r.ok)throw Error('连接中断');return r
 }
-$('form').onsubmit=async e=>{
- e.preventDefault();key=$('form input').value;
- try{key=await (await call('pair')).text();$('main').hidden=true;$('section').hidden=false;loop()}
- catch(e){$('#err').textContent='请检查配对码。连续失败 5 次后需在 P4 重新开启镜像。'}
-};
+async function connect(){
+ key='';
+ try{
+  const r=await fetch('/control',{method:'POST',headers:{'X-P4':'auto'},body:'pair',signal:AbortSignal.timeout(4000)});
+  if(!r.ok)throw Error('等待连接');
+  key=await r.text();
+  $('main').hidden=true;$('section').hidden=false;$('#err').textContent='';loop();
+ }catch(e){
+  $('#err').textContent='等待连接车载屏幕…';
+  setTimeout(connect,2000)
+ }
+}
+connect();
 async function loop(){
  if(!document.hidden&&files.hidden)try{
  const url=URL.createObjectURL(await (await call('frame')).blob());
