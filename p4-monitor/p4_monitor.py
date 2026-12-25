@@ -25,6 +25,7 @@ READ_CHUNK_BYTES = 4096
 MAX_PENDING_MESSAGES = 2048
 MAX_RECORDS_PER_POLL = 500
 LOG_FLUSH_INTERVAL = 1.0
+LOG_RETENTION_DAYS = 7
 BAUD_RATES = ("2000000", "115200", "921600", "460800", "230400")
 AUTO_PORT = "COM6"
 AUTO_BAUD = "2000000"
@@ -152,9 +153,20 @@ class SerialReader(threading.Thread):
             root = (Path(local_app_data) if local_app_data else Path.home() / "AppData" / "Local")
             root = root / "P4Monitor" / "logs"
         root.mkdir(parents=True, exist_ok=True)
+        self._prune_old_logs(root)
         safe_port = re.sub(r"[^A-Za-z0-9_-]", "_", self.port)
         timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         return root / "p4-{}-{}-{}.log".format(safe_port, timestamp, os.getpid())
+
+    def _prune_old_logs(self, root):
+        """只保留最近 LOG_RETENTION_DAYS 天的会话日志，更早的删除。"""
+        cutoff = time.time() - LOG_RETENTION_DAYS * 86400
+        for path in root.glob("p4-*.log"):
+            try:
+                if path.is_file() and path.stat().st_mtime < cutoff:
+                    path.unlink()
+            except OSError:
+                pass
 
 
 def load_log_file(path):

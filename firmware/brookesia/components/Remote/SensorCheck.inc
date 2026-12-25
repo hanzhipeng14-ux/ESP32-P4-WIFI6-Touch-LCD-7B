@@ -434,7 +434,7 @@ struct Gps {
     int64_t sysAt[5]{};
     bool gsvSeen=false;
     char lastReply[72]{};
-    int64_t lastValidAt=0,lastSwitchAt=0,pendingBaudAt=0;
+    int64_t lastValidAt=0,lastSwitchAt=0,pendingBaudAt=0,startedAt=0;
     int pendingBaud=0;
     unsigned long rawCount=0;
     bool baudFound=false;
@@ -638,6 +638,7 @@ struct Gps {
             }
         }
         auto now=esp_timer_get_time();
+        if(!startedAt)startedAt=now;
         if(pendingBaud&&now>=pendingBaudAt){
             setBaud(pendingBaud);
             printf("[SENSOR] gps baud=%d\n",baudRate);
@@ -648,6 +649,7 @@ struct Gps {
         if(lastValidAt&&now-lastValidAt<2000000){
             if(!baudFound){
                 baudFound=true;
+                printf("[SENSOR] gps locked baud=%d\n",baudRate);
                 if(baudRate!=gpsBaud.load()){gpsBaud.store(baudRate);gpsSettingsSave();}
             }
             int wantRate=gpsRateMs.load();
@@ -658,7 +660,8 @@ struct Gps {
                 rateSent=wantRate;
             }
         }
-        if(owned&&!baudFound&&now-lastValidAt>5000000&&now-lastSwitchAt>3000000){
+        // 上电后先给模块 12 秒启动时间，期间不轮换波特率，避免开机绕圈。
+        if(owned&&!baudFound&&now-startedAt>12000000&&now-lastValidAt>5000000&&now-lastSwitchAt>3000000){
             static constexpr int bauds[]={115200,9600,38400,4800};
             size_t index=0;
             for(size_t i=0;i<sizeof(bauds)/sizeof(bauds[0]);i++)if(bauds[i]==baudRate){index=i;break;}
@@ -682,7 +685,7 @@ static void scan(){
     double pressureFilter[4]{};
     int pressureFilterCount=0,pressureFilterIndex=0;
     int logState=0;
-    int64_t lastBarLog=0;
+    int64_t lastBarLog=0,lastGpsLog=0;
     i2c_master_bus_handle_t board=nullptr;
     i2c_master_get_bus_handle(I2C_NUM_0,&board);
     ExternalBus ext;
@@ -882,6 +885,22 @@ static void scan(){
             snap.altitudeCalibrated=p0Calibrated;
         }else snprintf(snap.detail,sizeof snap.detail,
             "BMP无数据 TF暂停\nP0待校；Δh判升降");
+        // 定位数据诊断日志：每秒一行，用于在真机日志中核对坐标、海拔与串口状态。
+        if(!lastGpsLog||snap.stamp-lastGpsLog>=1000000){
+            lastGpsLog=snap.stamp;
+            if(snap.fix.stamp)
+                printf("[P4-GPS] lat=%.7f lon=%.7f spd=%.1f crs=%.0f acc=%.1f age=%lldms sat=%u hdop=%.1f q=%u baud=%d alt=%.1f cal=%d galt=%.1f gok=%d p0=%.2f bar=%.2f\n",
+                    snap.fix.lat,snap.fix.lon,snap.fix.speed,snap.fix.course,snap.fix.accuracy,
+                    (long long)((snap.stamp-snap.fix.stamp)/1000),
+                    unsigned(gps.ggaUsed),gps.hdop,unsigned(gps.ggaQuality),gps.baudRate,
+                    snap.altitude,snap.altitudeCalibrated?1:0,
+                    gps.gnssAltitude,gps.gnssAltitudeGood?1:0,p0,barometer.pressure);
+            else
+                printf("[P4-GPS] lat=-- lon=-- age=-1 sat=%u hdop=%.1f q=%u baud=%d alt=%.1f cal=%d galt=%.1f gok=%d p0=%.2f bar=%.2f\n",
+                    unsigned(gps.ggaUsed),gps.hdop,unsigned(gps.ggaQuality),gps.baudRate,
+                    snap.altitude,snap.altitudeCalibrated?1:0,
+                    gps.gnssAltitude,gps.gnssAltitudeGood?1:0,p0,barometer.pressure);
+        }
         portENTER_CRITICAL(&guard);latest=snap;portEXIT_CRITICAL(&guard);
         ++rounds;detecting=false;
         if(force)printf("[SENSOR] manual detection complete round=%u\n",rounds.load());
