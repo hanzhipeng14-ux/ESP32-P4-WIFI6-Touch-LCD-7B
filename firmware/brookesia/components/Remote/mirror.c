@@ -134,10 +134,13 @@ static esp_err_t serve(httpd_req_t *r)
         if (n<=0) return ESP_FAIL;
         got+=n;
     }
-    if (!paired && !strcmp(msg,"pair")) {
-        uint8_t buf[16]; esp_fill_random(buf,sizeof(buf));
-        for(int i=0;i<16;i++) snprintf(token+i*2,3,"%02x",buf[i]);
-        last=now_ms(); paired=true;
+    if (!strcmp(msg,"pair")) {
+        if (!paired) {
+            uint8_t buf[16]; esp_fill_random(buf,sizeof(buf));
+            for(int i=0;i<16;i++) snprintf(token+i*2,3,"%02x",buf[i]);
+            paired=true;
+        }
+        last=now_ms();
         return httpd_resp_sendstr(r,token);
     }
     if (!enabled || !paired || strcmp(key,token)) return httpd_resp_send_err(r,HTTPD_403_FORBIDDEN,"Pair again");

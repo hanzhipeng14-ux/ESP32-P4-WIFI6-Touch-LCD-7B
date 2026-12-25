@@ -26,15 +26,17 @@ const $=s=>document.querySelector(s),screenImage=$('img'),statusText=$('span');
 let key='',held=false,point='',chain=Promise.resolve(),oldURL;
 async function call(body){
  const r=await fetch('/control',{method:'POST',headers:{'X-P4':key},body,signal:AbortSignal.timeout(4000)});
- if(r.status===403)throw Error('连接已断开，请在 P4 重新开启镜像');
+ if(r.status===403)throw Object.assign(Error('连接已断开'),{status:403});
  if(!r.ok)throw Error('连接中断');return r
 }
+async function pair(){
+ const r=await fetch('/control',{method:'POST',headers:{'X-P4':'auto'},body:'pair',signal:AbortSignal.timeout(4000)});
+ if(!r.ok)throw Error('等待连接');
+ return r.text();
+}
 async function connect(){
- key='';
  try{
-  const r=await fetch('/control',{method:'POST',headers:{'X-P4':'auto'},body:'pair',signal:AbortSignal.timeout(4000)});
-  if(!r.ok)throw Error('等待连接');
-  key=await r.text();
+  key=await pair();
   $('main').hidden=true;$('section').hidden=false;$('#err').textContent='';loop();
  }catch(e){
   $('#err').textContent='等待连接车载屏幕…';
@@ -42,14 +44,26 @@ async function connect(){
  }
 }
 connect();
+let reconnecting=false;
+async function relink(){
+ if(reconnecting)return;reconnecting=true;
+ statusText.textContent='重新连接中…';
+ for(;;){
+  try{key=await pair();reconnecting=false;return}
+  catch(e){await new Promise(r=>setTimeout(r,1500))}
+ }
+}
 async function loop(){
  if(!document.hidden&&files.hidden)try{
  const url=URL.createObjectURL(await (await call('frame')).blob());
  screenImage.src=url;if(oldURL)URL.revokeObjectURL(oldURL);oldURL=url;statusText.textContent='在线'
- }catch(e){statusText.textContent=e.message}
+ }catch(e){
+ if(e.status===403){await relink();statusText.textContent='在线'}
+ else statusText.textContent=e.message
+ }
  setTimeout(loop,180)
 }
-function queue(s){chain=chain.then(()=>call(s)).catch(()=>{statusText.textContent='操作未送达'})}
+function queue(s){chain=chain.then(()=>call(s)).catch(async e=>{if(e.status===403)await relink();else statusText.textContent='操作未送达'})}
 function where(e){
  const r=screenImage.getBoundingClientRect();
  return 'P'+Math.min(1023,Math.max(0,Math.floor((e.clientX-r.left)*1024/r.width)))+','+Math.min(599,Math.max(0,Math.floor((e.clientY-r.top)*600/r.height)))+','
