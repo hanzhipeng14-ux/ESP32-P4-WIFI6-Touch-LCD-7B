@@ -1,4 +1,4 @@
-// Windows services only. Map layout, input actions and settings belong to Cruise.inc.
+// Windows services only. Map layout, input actions and settings belong to Remote/features/map/Cruise.inc.
 #include <winhttp.h>
 #include <wincodec.h>
 #include <wrl/client.h>

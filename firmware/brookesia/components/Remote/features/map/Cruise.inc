@@ -1640,7 +1640,6 @@ static bool tileInflight(int x,int y,int z,int style){
 static void sample(){
     auto t=now();
     diagnostics::Snapshot data{};
-    Fix mobile;
 #ifdef _WIN32
     if(sensors[1].online)data.fix={36.6512,117.1201,double(sensors[1].value),-1,-1,esp_timer_get_time()};
     for(int i=0;i<7;i++)if(sensors[i].online)
@@ -1648,12 +1647,12 @@ static void sample(){
     data.stamp=esp_timer_get_time();
 #else
     portENTER_CRITICAL(&diagnostics::guard);
-    data=diagnostics::latest;mobile=phone;
+    data=diagnostics::latest;
     portEXIT_CRITICAL(&diagnostics::guard);
 #endif
     auto fresh=[](Fix f){return f.stamp&&esp_timer_get_time()-f.stamp<3500000;};
-    fromPhone=cfg.on[0]&&options.source!=1&&fresh(mobile);
-    Fix selected=fromPhone?mobile:options.source!=2&&fresh(data.fix)?data.fix:Fix{};
+    fromPhone=false; // P4 uses only its own onboard GPS receiver.
+    Fix selected=fresh(data.fix)?data.fix:Fix{};
     if(data.stamp&&esp_timer_get_time()-data.stamp<3500000&&strstr(data.row[0],"横滚")&&!strstr(data.row[0],"待校准")){
         double a;
         if(sscanf(data.row[0],"%lf",&a)==1&&a>=0&&a<360&&std::isfinite(a))selected.course=a;

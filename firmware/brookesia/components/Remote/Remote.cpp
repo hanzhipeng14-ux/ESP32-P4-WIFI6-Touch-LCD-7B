@@ -432,4 +432,4 @@ ESP_UTILS_REGISTER_PLUGIN_WITH_CONSTRUCTOR(systems::base::App, Remote, "Remote",
     return std::make_shared<Remote>();
 })
 }
-#include "Cruise.inc"
+#include "features/map/Cruise.inc"

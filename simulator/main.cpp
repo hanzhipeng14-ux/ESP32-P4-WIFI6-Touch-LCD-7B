@@ -130,7 +130,7 @@ void build_ui(){
     label(note,16,170,"1024 x 600",muted);
 }
 }
-#include "../firmware/brookesia/components/Remote/Cruise.inc"
+#include "../firmware/brookesia/components/Remote/features/map/Cruise.inc"
 namespace parameterInput {
 static HWND window;
 static WNDPROC original;

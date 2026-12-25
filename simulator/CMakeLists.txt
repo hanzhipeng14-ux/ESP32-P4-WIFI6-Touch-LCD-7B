@@ -17,7 +17,7 @@ string(REPLACE "__attribute__((aligned(4)))" "" icon "${icon}")
 file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/icon.c" CONTENT "${icon}" @ONLY)
 configure_file("${REMOTE}/cn22.asset" "${CMAKE_BINARY_DIR}/cn22.asset" COPYONLY)
 add_executable(P4JK-Pro-Simulator WIN32 main.cpp "${REMOTE}/Chinese.cpp" "${CMAKE_BINARY_DIR}/icon.c")
-set_property(SOURCE main.cpp APPEND PROPERTY OBJECT_DEPENDS "${REMOTE}/Cruise.inc")
+set_property(SOURCE main.cpp APPEND PROPERTY OBJECT_DEPENDS "${REMOTE}/features/map/Cruise.inc")
 target_include_directories(P4JK-Pro-Simulator PRIVATE port)
 target_link_libraries(P4JK-Pro-Simulator PRIVATE lvgl user32 gdi32 imm32 winmm shell32)
 
