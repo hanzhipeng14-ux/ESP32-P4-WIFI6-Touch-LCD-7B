@@ -24,7 +24,7 @@ struct GpsSat {
     char lastReply[72]{};
     bool gsvSeen{};
 };
-struct Snapshot { char row[7][192]; char detail[100]; Fix fix; int64_t stamp{}; GpsSat gps{}; bool hasAltitude{}; double altitude{}; };
+struct Snapshot { char row[7][192]; char detail[100]; Fix fix; int64_t stamp{}; GpsSat gps{}; bool hasAltitude{}; bool altitudeCalibrated{}; double altitude{}; };
 static std::atomic<bool> tracking{};
 static Snapshot latest{};
 static portMUX_TYPE guard=portMUX_INITIALIZER_UNLOCKED;
@@ -422,8 +422,14 @@ struct Gps {
     char line[160]{},result[96]{};
     size_t used=0;
     int64_t last=0,received=0,qualityAt=0,gnssAltitudeAt=0,gnssGoodSince=0;
-    double estimate=-1,gnssAltitude{};
+    double estimate=-1,gnssAltitude{},gnssAltitudeSmooth{};
     bool gnssAltitudeGood=false;
+    // GNSS 高程平滑与 20 秒质量窗口（校准门槛用）。
+    bool gnssSmoothInit=false,altWinSpanInit=false,gnssStrictReady=false;
+    static constexpr int64_t altWindowUs=20000000;
+    int64_t altWinStart=0;
+    unsigned altWinTotal=0,altWinStrict=0,altWinLegacy=0;
+    double altWinMin=0,altWinMax=0;
     int baudRate=115200;
     unsigned char ggaUsed{},ggaQuality{};
     double hdop{-1};
@@ -550,17 +556,40 @@ struct Gps {
             double altitude=fields>10&&*f[9]?strtod(f[9],&altitudeEnd):0;
             bool altitudeValid=fields>10&&*f[9]&&!*altitudeEnd&&!strcmp(f[10],"M")&&
                 std::isfinite(altitude)&&altitude>=-500&&altitude<=9000;
-            bool calibrationQuality=qualityValid&&satellitesEnd&&!*satellitesEnd&&satellites>=6&&
-                hdopValid&&dop<=1.5&&altitudeValid;
+            bool satValid=satellitesEnd&&!*satellitesEnd;
+            bool calibrationQuality=qualityValid&&satValid&&satellites>=6&&hdopValid&&dop<=1.5&&altitudeValid;
+            bool strictQuality=qualityValid&&satValid&&satellites>=7&&hdopValid&&dop<=1.2&&altitudeValid;
+            if(!altWinStart||now-altWinStart>=altWindowUs){
+                altWinStart=now;altWinTotal=0;altWinStrict=0;altWinLegacy=0;altWinSpanInit=false;
+            }
+            altWinTotal++;
+            if(strictQuality)altWinStrict++;
             if(calibrationQuality){
+                altWinLegacy++;
+                const double tauUs=4000000.0;
+                if(!gnssSmoothInit){gnssAltitudeSmooth=altitude;gnssSmoothInit=true;}
+                else{
+                    double dt=double(std::max<int64_t>(0,now-gnssAltitudeAt));
+                    gnssAltitudeSmooth+=(1.0-std::exp(-dt/tauUs))*(altitude-gnssAltitudeSmooth);
+                }
+                if(!altWinSpanInit){altWinMin=altitude;altWinMax=altitude;altWinSpanInit=true;}
+                else{
+                    altWinMin=std::min(altWinMin,altitude);
+                    altWinMax=std::max(altWinMax,altitude);
+                }
                 if(!gnssAltitudeGood||now-gnssAltitudeAt>gpsFreshUs())gnssGoodSince=now;
-                gnssAltitude=altitude;
+                gnssAltitude=gnssAltitudeSmooth;
                 gnssAltitudeAt=now;
                 gnssAltitudeGood=true;
             }else{
                 gnssAltitudeGood=false;
                 gnssGoodSince=0;
             }
+            bool windowReady=altWinStart&&now-altWinStart>=altWindowUs&&altWinTotal>=5&&altWinSpanInit;
+            double span=altWinSpanInit?altWinMax-altWinMin:1e9;
+            bool strictOk=windowReady&&altWinStrict*10>=altWinTotal*9&&span<=6.0;
+            bool relaxedOk=windowReady&&altWinLegacy*10>=altWinTotal*8&&span<=10.0;
+            gnssStrictReady=strictOk||relaxedOk;
             return;
         }
         if(strcmp(f[0]+3,"RMC"))return;
@@ -647,10 +676,14 @@ struct Gps {
 };
 static void scan(){
     Gps gps;
-    double p0=1013.25,basePressure=0,rateBaseAltitude=0,lastP0Candidate=0;
-    int64_t rateBaseStamp=0;
+    double p0=1013.25,basePressure=0,rateBaseAltitude=0,lastP0Candidate=0,previousBarPressure=0;
+    int64_t rateBaseStamp=0,pressureSampleAt=0;
     int64_t lastP0GgaAt=0,lastP0Update=0;
     bool basePressureSet=false,p0Calibrated=false;
+    bool tempHeightValid=false;
+    double tempHeight=0;
+    double pressureFilter[4]{};
+    int pressureFilterCount=0,pressureFilterIndex=0;
     int logState=0;
     int64_t lastBarLog=0;
     i2c_master_bus_handle_t board=nullptr;
@@ -704,6 +737,7 @@ static void scan(){
             }
             barometer=BarometerSample{};
             {Device d(board,0x76);if(!d.h){Device alt(board,0x77);pressure(alt,snap.row[2],barometer);}else pressure(d,snap.row[2],barometer);}
+            if(barometer.pressure>0)pressureSampleAt=esp_timer_get_time();
             if(sht.due(force))cabin(sht,snap.row[3]);
             if(lux.due(force))light(lux,snap.row[5]);
             else if(!lux.online)strcpy(snap.row[5],"VEML7700 未响应，等待重试");
@@ -729,32 +763,43 @@ static void scan(){
             snap.gps.visible[i]=fresh?gps.sysVisible[i]:0;
             snap.gps.used[i]=fresh?gps.sysUsed[i]:0;
         }
-        double previousPressure=0;
+        double previousPressure=previousBarPressure;
         Fix previousFix{};
         int64_t previousStamp=0;
         portENTER_CRITICAL(&guard);
         if(latest.stamp){
-            char *end=nullptr;
-            const char *pressureText=latest.row[2];
-            if(const char *separator=strchr(pressureText,'\n'))pressureText=separator+1;
-            double value=strtod(pressureText,&end);
-            if(end!=pressureText&&std::isfinite(value)&&value>=300&&value<=1250)
-                previousPressure=value;
             previousFix=latest.fix;
             previousStamp=latest.stamp;
         }
         portEXIT_CRITICAL(&guard);
         if(slow&&barometer.pressure>0){
+            pressureFilter[pressureFilterIndex]=barometer.pressure;
+            pressureFilterIndex=(pressureFilterIndex+1)%4;
+            if(pressureFilterCount<4)pressureFilterCount++;
+            double pressureSum=0;
+            for(int i=0;i<pressureFilterCount;i++)pressureSum+=pressureFilter[i];
+            const double rawPressure=barometer.pressure;
+            barometer.pressure=pressureSum/pressureFilterCount;
+            previousBarPressure=barometer.pressure;
+            // 温度修正：按实测气温换算海平面等效温度，替代固定 15°C 标准大气。
+            const double ambient=std::isfinite(barometer.temperature)?std::clamp(barometer.temperature,-25.0,45.0):15.0;
+            auto heightScale=[&](double heightEstimate){
+                const double seaLevelK=std::clamp(ambient+273.15+0.0065*std::clamp(heightEstimate,-500.0,9000.0),250.0,325.0);
+                return seaLevelK/0.0065;
+            };
             bool goodGnss=gps.gnssAltitudeGood&&snap.stamp-gps.gnssAltitudeAt<gpsFreshUs()&&
-                snap.stamp-gps.gnssGoodSince>=10000000;
-            if(goodGnss&&gps.gnssAltitudeAt!=lastP0GgaAt){
+                gps.gnssStrictReady;
+            if(goodGnss&&gps.gnssAltitudeAt!=lastP0GgaAt&&
+               std::llabs(gps.gnssAltitudeAt-pressureSampleAt)<=1200000){
                 lastP0GgaAt=gps.gnssAltitudeAt;
-                double pressureRatio=1.0-gps.gnssAltitude/44330.0;
-                double candidate=barometer.pressure/std::pow(pressureRatio,1.0/0.190294957);
+                const double gnssHeight=std::clamp(gps.gnssAltitude,-500.0,9000.0);
+                double pressureRatio=1.0-gnssHeight/heightScale(gnssHeight);
+                double candidate=rawPressure/std::pow(pressureRatio,1.0/0.190294957);
                 if(std::isfinite(candidate)&&candidate>=800&&candidate<=1100){
                     double elapsed=lastP0Update?
                         std::clamp((snap.stamp-lastP0Update)/1000000.0,0.0,10.0):1.0;
-                    double alpha=1.0-std::exp(-elapsed/300.0);
+                    double alpha=(!p0Calibrated||std::fabs(candidate-p0)>0.5)?
+                        1.0:1.0-std::exp(-elapsed/300.0);
                     p0+=alpha*(candidate-p0);
                     lastP0Candidate=candidate;
                     p0Calibrated=true;
@@ -765,12 +810,15 @@ static void scan(){
             barometer.referenceCalibrated=p0Calibrated;
             barometer.hasGnssAltitude=gps.gnssAltitudeGood&&snap.stamp-gps.gnssAltitudeAt<gpsFreshUs();
             if(barometer.hasGnssAltitude)barometer.gnssAltitude=gps.gnssAltitude;
-            auto altitudeAtPressure=[](double pressure,double reference){
-                return 44330.0*(1.0-std::pow(pressure/reference,0.190294957));
+            auto altitudeAtPressure=[&](double pressure,double reference,double heightEstimate){
+                return heightScale(heightEstimate)*(1.0-std::pow(pressure/reference,0.190294957));
             };
-            barometer.altitude=altitudeAtPressure(barometer.pressure,p0);
+            double altEstimate=tempHeightValid?tempHeight:(gps.gnssAltitudeGood?gps.gnssAltitude:0.0);
+            for(int i=0;i<2;i++)altEstimate=altitudeAtPressure(barometer.pressure,p0,altEstimate);
+            tempHeight=altEstimate;tempHeightValid=true;
+            barometer.altitude=altEstimate;
             if(!basePressureSet){basePressure=barometer.pressure;basePressureSet=true;}
-            barometer.relativeAltitude=barometer.altitude-altitudeAtPressure(basePressure,p0);
+            barometer.relativeAltitude=barometer.altitude-altitudeAtPressure(basePressure,p0,altEstimate);
             if(!rateBaseStamp){rateBaseAltitude=barometer.relativeAltitude;rateBaseStamp=snap.stamp;}
             auto rateElapsed=snap.stamp-rateBaseStamp;
             if(rateElapsed>0&&rateElapsed<=120000000)
@@ -785,7 +833,7 @@ static void scan(){
                 double distance=std::hypot(dx,dy);
                 double minDistance=std::max(4.0,(snap.fix.accuracy+previousFix.accuracy)*0.5);
                 if(distance>=minDistance&&distance<=200){
-                    double previousAltitude=altitudeAtPressure(previousPressure,p0);
+                    double previousAltitude=altitudeAtPressure(previousPressure,p0,altEstimate);
                     double grade=(barometer.altitude-previousAltitude)/distance*100.0;
                     if(std::isfinite(grade)&&std::fabs(grade)<=50){
                         barometer.grade=grade;
@@ -834,6 +882,7 @@ static void scan(){
                 "海拔%.0fm Δh%+.0fm 垂速%+.0fm/min 坡度%s TF%s\nP0修天气压；Δh判升降",
                 barometer.altitude,barometer.relativeAltitude,barometer.verticalSpeed,grade,logText);
             snap.hasAltitude=true;snap.altitude=barometer.altitude;
+            snap.altitudeCalibrated=p0Calibrated;
         }else snprintf(snap.detail,sizeof snap.detail,
             "BMP无数据 TF暂停\nP0待校；Δh判升降");
         portENTER_CRITICAL(&guard);latest=snap;portEXIT_CRITICAL(&guard);

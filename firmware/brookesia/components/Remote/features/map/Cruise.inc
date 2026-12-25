@@ -1642,7 +1642,7 @@ static void sample(){
 #endif
     for(int i=0;i<7;i++)snprintf(readings[i],100,"%s",data.stamp&&esp_timer_get_time()-data.stamp<diagnostics::gpsFreshUs()&&*data.row[i]?data.row[i]:"--");
 #ifndef _WIN32
-    altitudeOk=data.stamp&&esp_timer_get_time()-data.stamp<diagnostics::gpsFreshUs()&&data.hasAltitude&&std::isfinite(data.altitude);
+    altitudeOk=data.stamp&&esp_timer_get_time()-data.stamp<diagnostics::gpsFreshUs()&&data.hasAltitude&&data.altitudeCalibrated&&std::isfinite(data.altitude);
     altitudeM=altitudeOk?data.altitude:0;
 #else
     altitudeOk=false;altitudeM=0;
@@ -2533,7 +2533,7 @@ static void render(bool net){
     lv_obj_center(bearing);
     lv_label_set_text(compassText,lv_label_get_text(bearing));
     lv_obj_invalidate(dial);
-    if(altitudeOk)lv_label_set_text_fmt(altitudeLabel,"海拔 %.0f m",altitudeM);
+    if(altitudeOk)lv_label_set_text_fmt(altitudeLabel,"海拔 %.1f m",altitudeM);
     else lv_label_set_text(altitudeLabel,"海拔 --");
     lv_obj_center(altitudeLabel);
     char dist[64];snprintf(dist,sizeof dist,"%.1f km     海拔 --",km);lv_label_set_text(tripText,dist);
@@ -2928,8 +2928,8 @@ static void openMap(){
     }
     speed=label(card,0,0,"--");lv_obj_set_style_text_font(speed,&lv_font_montserrat_44,0);
     lv_obj_align(label(card,0,0,"km/h",0x25ceff),LV_ALIGN_BOTTOM_MID,0,-22);
-    bearing=label(box(root,18,196,136,40),0,0,"--",0x45ebca);
-    altitudeLabel=label(box(root,18,244,136,40),0,0,"海拔 --",0x45ebca);
+    bearing=label(box(root,18,196,152,40),0,0,"--",0x45ebca);
+    altitudeLabel=label(box(root,18,244,152,40),0,0,"海拔 --",0x45ebca);
     driveCard=box(root,18,474,334,42,0x0b1c2c,14);
     lv_obj_set_style_border_width(driveCard,1,0);
     lv_obj_set_style_border_color(driveCard,lv_color_hex(0x6083a2),0);
