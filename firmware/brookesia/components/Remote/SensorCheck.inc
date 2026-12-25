@@ -556,9 +556,15 @@ struct Gps {
             bool satValid=satellitesEnd&&!*satellitesEnd;
             bool calibrationQuality=qualityValid&&satValid&&satellites>=6&&hdopValid&&dop<=1.5&&altitudeValid;
             bool strictQuality=qualityValid&&satValid&&satellites>=7&&hdopValid&&dop<=1.2&&altitudeValid;
-            if(!altWinStart||now-altWinStart>=altWindowUs){
+            if(altWinStart&&now-altWinStart>=altWindowUs){
+                // 先结算已满一个窗口的统计，再开启新窗口；原实现先清零导致 windowReady 永远为假。
+                double span=altWinSpanInit?altWinMax-altWinMin:1e9;
+                bool full=altWinTotal>=5&&altWinSpanInit;
+                bool strictOk=full&&altWinStrict*10>=altWinTotal*9&&span<=6.0;
+                bool relaxedOk=full&&altWinLegacy*10>=altWinTotal*8&&span<=10.0;
+                gnssStrictReady=strictOk||relaxedOk;
                 altWinStart=now;altWinTotal=0;altWinStrict=0;altWinLegacy=0;altWinSpanInit=false;
-            }
+            }else if(!altWinStart)altWinStart=now;
             altWinTotal++;
             if(strictQuality)altWinStrict++;
             if(calibrationQuality){
@@ -582,11 +588,7 @@ struct Gps {
                 gnssAltitudeGood=false;
                 gnssGoodSince=0;
             }
-            bool windowReady=altWinStart&&now-altWinStart>=altWindowUs&&altWinTotal>=5&&altWinSpanInit;
-            double span=altWinSpanInit?altWinMax-altWinMin:1e9;
-            bool strictOk=windowReady&&altWinStrict*10>=altWinTotal*9&&span<=6.0;
-            bool relaxedOk=windowReady&&altWinLegacy*10>=altWinTotal*8&&span<=10.0;
-            gnssStrictReady=strictOk||relaxedOk;
+            // 窗口结果只在满 20 秒结算时更新（见上），这里直接返回。
             return;
         }
         if(strcmp(f[0]+3,"RMC"))return;
@@ -790,7 +792,7 @@ static void scan(){
             bool goodGnss=gps.gnssAltitudeGood&&snap.stamp-gps.gnssAltitudeAt<gpsFreshUs()&&
                 gps.gnssStrictReady;
             if(goodGnss&&gps.gnssAltitudeAt!=lastP0GgaAt&&
-               std::llabs(gps.gnssAltitudeAt-pressureSampleAt)<=1200000){
+               std::llabs(gps.gnssAltitudeAt-pressureSampleAt)<=2500000){
                 lastP0GgaAt=gps.gnssAltitudeAt;
                 const double gnssHeight=std::clamp(gps.gnssAltitude,-500.0,9000.0);
                 double pressureRatio=1.0-gnssHeight/heightScale(gnssHeight);
@@ -889,17 +891,21 @@ static void scan(){
         if(!lastGpsLog||snap.stamp-lastGpsLog>=1000000){
             lastGpsLog=snap.stamp;
             if(snap.fix.stamp)
-                printf("[P4-GPS] lat=%.7f lon=%.7f spd=%.1f crs=%.0f acc=%.1f age=%lldms sat=%u hdop=%.1f q=%u baud=%d alt=%.1f cal=%d galt=%.1f gok=%d p0=%.2f bar=%.2f\n",
+                printf("[P4-GPS] lat=%.7f lon=%.7f spd=%.1f crs=%.0f acc=%.1f age=%lldms sat=%u hdop=%.1f q=%u baud=%d alt=%.1f cal=%d galt=%.1f gok=%d win=%d span=%.1f dt=%lldms p0=%.2f bar=%.2f\n",
                     snap.fix.lat,snap.fix.lon,snap.fix.speed,snap.fix.course,snap.fix.accuracy,
                     (long long)((snap.stamp-snap.fix.stamp)/1000),
                     unsigned(gps.ggaUsed),gps.hdop,unsigned(gps.ggaQuality),gps.baudRate,
                     snap.altitude,snap.altitudeCalibrated?1:0,
-                    gps.gnssAltitude,gps.gnssAltitudeGood?1:0,p0,barometer.pressure);
+                    gps.gnssAltitude,gps.gnssAltitudeGood?1:0,gps.gnssStrictReady?1:0,
+                    gps.altWinSpanInit?gps.altWinMax-gps.altWinMin:0.0,
+                    (long long)(gps.gnssAltitudeAt-pressureSampleAt)/1000,p0,barometer.pressure);
             else
-                printf("[P4-GPS] lat=-- lon=-- age=-1 sat=%u hdop=%.1f q=%u baud=%d alt=%.1f cal=%d galt=%.1f gok=%d p0=%.2f bar=%.2f\n",
+                printf("[P4-GPS] lat=-- lon=-- age=-1 sat=%u hdop=%.1f q=%u baud=%d alt=%.1f cal=%d galt=%.1f gok=%d win=%d span=%.1f dt=%lldms p0=%.2f bar=%.2f\n",
                     unsigned(gps.ggaUsed),gps.hdop,unsigned(gps.ggaQuality),gps.baudRate,
                     snap.altitude,snap.altitudeCalibrated?1:0,
-                    gps.gnssAltitude,gps.gnssAltitudeGood?1:0,p0,barometer.pressure);
+                    gps.gnssAltitude,gps.gnssAltitudeGood?1:0,gps.gnssStrictReady?1:0,
+                    gps.altWinSpanInit?gps.altWinMax-gps.altWinMin:0.0,
+                    (long long)(gps.gnssAltitudeAt-pressureSampleAt)/1000,p0,barometer.pressure);
         }
         portENTER_CRITICAL(&guard);latest=snap;portEXIT_CRITICAL(&guard);
         ++rounds;detecting=false;
