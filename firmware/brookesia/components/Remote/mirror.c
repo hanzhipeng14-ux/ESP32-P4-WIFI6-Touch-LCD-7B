@@ -21,6 +21,8 @@ static uint32_t tryAt;
 static atomic_uint last;
 static atomic_bool timedOut;
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time()/1000); }
+volatile int64_t p4CardIoAt;   // 最近一次 TF 卡读写时刻(ms)，供地图状态栏指示灯读取
+volatile uint8_t p4CardIoWrite; // 1=写，0=读
 static uint8_t *in,*out;
 static size_t ni,no;
 static char token[33];

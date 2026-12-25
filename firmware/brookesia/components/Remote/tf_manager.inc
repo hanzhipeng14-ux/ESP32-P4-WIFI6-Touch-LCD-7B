@@ -153,7 +153,10 @@ static esp_err_t tf_serve(httpd_req_t *r){
        !tf_valid(a+base)||!tf_valid(b+base))
         return tf_fail(r,"400 Bad Request","路径过长或包含无效字符");
     if(!p4_card_take())return tf_fail(r,"423 Locked","地图或村界正在使用 TF 卡，请稍后重试");
+    p4CardIoWrite=strcmp(op,"read")&&strcmp(op,"list"); // upload/copy/delete/mkdir 视为写
+    p4CardIoAt=now_ms();
     esp_err_t result=tf_dispatch(r,op,a,b,r->content_len-4-n-m);
+    p4CardIoAt=now_ms();
     p4_card_release();last=now_ms();
     return result;
 }

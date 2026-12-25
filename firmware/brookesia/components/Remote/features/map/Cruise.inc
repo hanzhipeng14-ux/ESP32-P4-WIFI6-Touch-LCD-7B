@@ -9,6 +9,7 @@
 #include "esp_wifi.h"
 #include "esp_heap_caps.h"
 #include "esp_spiffs.h"
+#include "esp_vfs_fat.h"
 #include "esp_jpeg_dec.h"
 #include "board_storage.h"
 #include <sys/stat.h>
@@ -25,16 +26,26 @@
 
 extern "C" bool p4_card_take(void);
 extern "C" void p4_card_release(void);
+extern "C" volatile int64_t p4CardIoAt;   // TF 服务最近一次读写时刻(ms)
+extern "C" volatile uint8_t p4CardIoWrite; // 1=写，0=读
+// 状态栏 TF 读写指示灯：每次卡操作结束记录类型与时刻，显示端据此判断读/写/空闲。
+static std::atomic<int64_t> cardReadAt{},cardWriteAt{};
 struct CardAccess {
-    bool held;
+    bool held,write;
     // 双通道下另一线程可能正在读写 SD 卡：短暂等待释放，避免直接当缓存未命中。
-    explicit CardAccess(unsigned waitMs=0){
+    explicit CardAccess(unsigned waitMs=0,bool write=false):write(write){
         held=p4_card_take();
         for(unsigned waited=0;!held&&waited<waitMs;waited+=10){
             vTaskDelay(pdMS_TO_TICKS(10));held=p4_card_take();
         }
+        if(held)(write?cardWriteAt:cardReadAt).store(esp_timer_get_time()/1000);
     }
-    ~CardAccess(){if(held)p4_card_release();}
+    ~CardAccess(){
+        if(held){
+            (write?cardWriteAt:cardReadAt).store(esp_timer_get_time()/1000);
+            p4_card_release();
+        }
+    }
 };
 #endif
 namespace cruise {
@@ -107,7 +118,7 @@ static bool writeAll(int fd,const char *data,size_t size){
     return true;
 }
 int appendBarometer(const diagnostics::BarometerSample &sample,const Fix &fix){
-    CardAccess access;
+    CardAccess access(0,true);
     if(!access.held)return 2;
     if(board_sdcard_mount()!=ESP_OK)return 3;
     if(mkdir("/sdcard/p4jk",0775)&&errno!=EEXIST)return 3;
@@ -565,7 +576,7 @@ static void reportAckPop(long long trip,uint32_t id){
 // 只读回放：TF 池里确认游标之后的记录，按同一个数据集取一批（最多 cap 条）。
 static unsigned spoolReadAfter(ReportPoint *out,unsigned cap){
 #ifndef _WIN32
-    CardAccess lock;
+    CardAccess lock(0,false);
     if(!lock.held||board_sdcard_mount()!=ESP_OK)return 0;
     FILE *fp=fopen("/sdcard/P4TRACK.BIN","rb");
     if(!fp)return 0;
@@ -768,7 +779,7 @@ static uint32_t checksum(const uint16_t *p){
     return h;
 }
 // Workers publish status only. LVGL consumes it on the display thread.
-enum Activity { Position, Backup, Cache, ActivityCount };
+enum Activity { Backup, Cache, ActivityCount };
 enum Phase { Idle, Running, Complete, Failed };
 static std::atomic<int> activity[ActivityCount]{};
 static const char *backupReason="轨迹积累";
@@ -787,7 +798,7 @@ static bool diskTile(Tile t,uint16_t *pixels,bool write,uint32_t *stamp=nullptr,
     auto folder=desktop::folder();
     if(folder.empty()){errors++;return false;}
 #else
-    CardAccess access(200);
+    CardAccess access(200,write);
     if(!access.held)return false;
     if(board_sdcard_mount()!=ESP_OK){errors++;return false;}
     std::string folder="/sdcard";
@@ -1023,7 +1034,7 @@ static void lookup(Job &j){
 #ifdef _WIN32
     FILE *fp=fopen((desktop::folder()+"/villages.p4v").c_str(),"rb");
 #else
-    CardAccess access(120);
+    CardAccess access(120,false);
     if(!access.held){strcpy(j.result,"TF 忙");return;}
     const char *path="/sdcard/p4jk/admin/villages.p4v";
     FILE *fp=fopen(path,"rb");
@@ -1076,7 +1087,7 @@ static void archive(Job &j){
     auto dir=desktop::folder();
     if(dir.empty())return;
 #else
-    CardAccess lock(200);
+    CardAccess lock(200,true);
     if(!lock.held||board_sdcard_mount()!=ESP_OK)return;
     std::string dir="/sdcard";
 #endif
@@ -1347,7 +1358,6 @@ static void sendFix(Job &j){
     strcpy(body+used,"]}");
     ReportTurn turn;
     if(!turn.ready){strcpy(j.result,"等待地图连接释放");return;}
-    ActivityScope notice(Position);
     if(!request(url,(uint8_t*)reply,sizeof reply-1,body,s.token))return;
     auto root=cJSON_Parse(reply);
     if(!root){printf("[P4-REPORT] stage=parse_response invalid JSON\n");return;}
@@ -1363,7 +1373,6 @@ static void sendFix(Job &j){
         strcpy(j.result,"上报成功");
     }
     if(!ok)printf("[P4-REPORT] stage=acknowledgement expected=%u received=%d\n",take,cJSON_GetArraySize(ack));
-    notice.ok=ok;
     j.success[0]=ok;
     bool follow=!j.parkingEpoch&&cJSON_GetNumberValue(cJSON_GetObjectItem(root,"follow_ms"))>0;
     j.skipNames=follow||reportCount()>=reportFastBacklog;
@@ -1420,6 +1429,7 @@ static void worker(void* arg){
 }
 #endif
 static Fix fix;
+static int satCount;
 Fix selectFix(Fix onboard){
     Fix selected{};
 #ifdef _WIN32
@@ -1642,6 +1652,7 @@ static void sample(){
 #endif
     for(int i=0;i<7;i++)snprintf(readings[i],100,"%s",data.stamp&&esp_timer_get_time()-data.stamp<diagnostics::gpsFreshUs()&&*data.row[i]?data.row[i]:"--");
 #ifndef _WIN32
+    satCount=data.stamp&&esp_timer_get_time()-data.stamp<diagnostics::gpsFreshUs()?int(data.gps.ggaUsed):0;
     altitudeOk=data.stamp&&esp_timer_get_time()-data.stamp<diagnostics::gpsFreshUs()&&data.hasAltitude&&data.altitudeCalibrated&&std::isfinite(data.altitude);
     altitudeM=altitudeOk?data.altitude:0;
 #else
@@ -1704,7 +1715,7 @@ static unsigned failedCursor;
 static Miss missing[32];
 static int cursorMiss;
 static lv_obj_t *driveCard,*driveCaption,*driveDistance,*driveMessage,*driveIcon,*driveDivider;
-static lv_obj_t *gauge,*root,*base,*trail,*mark,*hud,*speed,*bearing,*altitudeLabel,*driveBox,*progress,*address,*style,*zoom,*panel,*keyboard,*hint;
+static lv_obj_t *gauge,*root,*base,*trail,*mark,*hud,*cardLed,*speed,*bearing,*altitudeLabel,*driveBox,*progress,*address,*style,*zoom,*panel,*keyboard,*hint;
 static lv_obj_t *fields[4];
 static lv_timer_t *timer;
 static int level=15;
@@ -2562,7 +2573,6 @@ static void updateNotices(int64_t t){
     }
     if(hideToolsAt&&(t>=hideToolsAt||(movingConfirmed&&!parkedForMenu)))showTools(false);
     static const char *messages[][3]={
-        {"正在上报位置","位置已上报","位置上报失败"},
         {"TF 正在备份轨迹","TF 轨迹已备份","TF 轨迹备份失败"},
         {"TF 正在写入地图瓦片","TF 地图瓦片已缓存","TF 地图缓存失败"}
     };
@@ -2752,12 +2762,14 @@ static void tick(lv_timer_t*){
         }
     }
     char clock[12]="--:--",signal[16]="--";
-    char dmaText[24]="--",flashText[24]="--";
+    char dmaText[24]="DMA --",flashText[24]="Flash --",tfText[24]="TF --",gpsText[24]="GPS --";
+    int ramPercent=0;
+    char mem[24]="--";
 #ifdef _WIN32
     struct tm local{};localtime_s(&local,&utc);strftime(clock,sizeof clock,"%H:%M",&local);
     MEMORYSTATUSEX m{};m.dwLength=sizeof m;GlobalMemoryStatusEx(&m);
-    int ramPercent=m.dwMemoryLoad;
-    char mem[24]="--";
+    ramPercent=m.dwMemoryLoad;
+    if(fix.stamp)strcpy(gpsText,"模拟 GPS");
 #else
     if(synced){utc+=28800;struct tm local{};gmtime_r(&utc,&local);strftime(clock,sizeof clock,"%H:%M",&local);}
     if(wifi)snprintf(signal,sizeof signal,"%d",info.rssi);
@@ -2765,29 +2777,46 @@ static void tick(lv_timer_t*){
         auto total=heap_caps_get_total_size(caps);
         return total?int((total-heap_caps_get_free_size(caps))*100ULL/total):-1;
     };
-    char mem[24]="--";int used=usage(MALLOC_CAP_SPIRAM);
-    int ramPercent=usage(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
+    int used=usage(MALLOC_CAP_SPIRAM);
+    ramPercent=usage(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
     if(used>=0)snprintf(mem,sizeof mem,"%d%%",used);
-    snprintf(dmaText,sizeof dmaText,"%uK",unsigned(heap_caps_get_free_size(MALLOC_CAP_DMA)/1024));
-    static int64_t flashAt;
-    static unsigned flashFreeKb;
-    static bool flashOk;
-    if(t>=flashAt){
-        flashAt=t+5000;
+    int dmaPercent=usage(MALLOC_CAP_DMA);
+    if(dmaPercent>=0)snprintf(dmaText,sizeof dmaText,"DMA %d%%",dmaPercent);
+    if(fix.stamp)snprintf(gpsText,sizeof gpsText,"GPS %d",satCount);
+    static int64_t storageAt,tfRetryAt;
+    if(t>=storageAt){
+        storageAt=t+5000;
         size_t totalBytes=0,usedBytes=0;
-        flashOk=esp_spiffs_info("storage",&totalBytes,&usedBytes)==ESP_OK&&usedBytes<=totalBytes;
-        flashFreeKb=flashOk?unsigned((totalBytes-usedBytes)/1024):0;
+        if(esp_spiffs_info("storage",&totalBytes,&usedBytes)==ESP_OK&&usedBytes<=totalBytes&&totalBytes){
+            int pct=int(usedBytes*100ULL/totalBytes);
+            snprintf(flashText,sizeof flashText,"Flash %d%%",pct);
+        }else strcpy(flashText,"Flash --");
+        uint64_t tfTotal=0,tfFree=0;
+        if(t>=tfRetryAt){
+            if(board_sdcard_mount()==ESP_OK&&esp_vfs_fat_info(BOARD_SD_MOUNT_POINT,&tfTotal,&tfFree)==ESP_OK&&tfTotal){
+                double freePct=double(tfFree)*100.0/double(tfTotal);
+                snprintf(tfText,sizeof tfText,"TF %.3f%%",freePct);
+            }else{tfRetryAt=t+30000;strcpy(tfText,"TF --");}
+        }
     }
-    if(flashOk)snprintf(flashText,sizeof flashText,"%u.%uM",flashFreeKb/1024,flashFreeKb%1024*10/1024);
 #endif
-    const char *gps=fix.stamp?"板载 GPS":"GPS --";
-#ifdef _WIN32
-    gps=fix.stamp?"模拟 GPS":"GPS --";
-#endif
-    lv_label_set_text_fmt(hud,"%s  %s  %s  RAM %d%%  PSRAM %s  DMA %s  Flash %s  Wi-Fi %s  %s",
-        clock,gps,
+    lv_label_set_text_fmt(hud,"%s  %s  %s  RAM %d%%  PSRAM %s  %s  %s  %s  Wi-Fi %s",
+        clock,gpsText,
         cfg.on[2]?(!history||writeFault?"记录失败":!fix.stamp||fix.speed<0?"记录 --":sampling.stopped?"已停车":"记录中"):"记录关",
-        ramPercent,mem,dmaText,flashText,signal,reporting?(net?report:"上报 --"):"");
+        ramPercent,mem,dmaText,flashText,tfText,signal);
+    // TF 读写指示灯：400ms 内有读=绿、有写=橙、否则熄灭
+    if(cardLed){
+        uint32_t color=0x2a4058;int opa=40;
+#ifndef _WIN32
+        int64_t readAt=cardReadAt.load(),writeAt=cardWriteAt.load();
+        int64_t ioAt=p4CardIoAt;
+        if(ioAt>0)(p4CardIoWrite?writeAt:readAt)=std::max(std::max(readAt,writeAt),ioAt);
+        if(t-readAt<=400){color=0x45ebca;opa=255;}
+        else if(t-writeAt<=400){color=0xffac57;opa=255;}
+#endif
+        lv_obj_set_style_bg_color(cardLed,lv_color_hex(color),0);
+        lv_obj_set_style_bg_opa(cardLed,opa,0);
+    }
     if(quotaOpen&&panel)refreshQuota();
     // 拖动地图后，车辆一旦开始移动即恢复跟随当前位置；手势后 2 秒内不拉回，避免拖动被立即弹回。
     if(!follow&&movingConfirmed&&fix.stamp&&t-lastMapGesture>=2000){
@@ -2909,6 +2938,9 @@ static void openMap(){
     lv_obj_remove_flag(truckImage,LV_OBJ_FLAG_CLICKABLE);
     truckSelected=-1;updateVehicle();
     hud=label(box(root,0,0,1024,44,0x081627,0),14,8,"");
+    cardLed=box(root,1000,16,12,12,0x2a4058,6);
+    lv_obj_set_style_bg_opa(cardLed,40,0);
+    lv_obj_remove_flag(cardLed,LV_OBJ_FLAG_CLICKABLE);
     auto card=box(root,18,54,136,136,0x203d57,68);
     lv_obj_set_style_bg_grad_color(card,lv_color_hex(0x040f20),0);
     lv_obj_set_style_bg_grad_dir(card,LV_GRAD_DIR_VER,0);
