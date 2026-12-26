@@ -3,6 +3,10 @@
 # The following five lines of boilerplate have to be in your project's
 # CMakeLists in this exact order for cmake to work correctly
 cmake_minimum_required(VERSION 3.5)
+set(P4_MODULE_ROOT "${CMAKE_CURRENT_LIST_DIR}/../..")
+set(EXTRA_COMPONENT_DIRS
+    "${P4_MODULE_ROOT}/official/components"
+    "${P4_MODULE_ROOT}/common/Remote")
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 idf_build_set_property(MINIMAL_BUILD ON)
 project(esp32-p4-lcd-7b-brookesia)
@@ -19,4 +23,4 @@ endif()
 #     )
 # endif()
 
-esptool_py_flash_to_partition(flash cnfont "${CMAKE_CURRENT_SOURCE_DIR}/components/Remote/cn22.asset")
+esptool_py_flash_to_partition(flash cnfont "${P4_MODULE_ROOT}/common/ui/cn22.asset")

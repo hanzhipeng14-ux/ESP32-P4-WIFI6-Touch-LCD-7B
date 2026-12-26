@@ -1,7 +1,9 @@
 # Pull in every project component. With MINIMAL_BUILD only components reachable
-# from main are built, so a new app only needs its own directory under
-# components/ plus an ESP_UTILS_REGISTER_PLUGIN_WITH_CONSTRUCTOR registration.
-file(GLOB PROJECT_COMPONENT_DIRS LIST_DIRECTORIES true "${CMAKE_CURRENT_LIST_DIR}/../components/*")
+# from main are built. Preserve the existing component names and app registrars
+# while discovering the relocated official and common components.
+file(GLOB PROJECT_COMPONENT_DIRS LIST_DIRECTORIES true
+    "${CMAKE_CURRENT_LIST_DIR}/../../../official/components/*")
+list(APPEND PROJECT_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/../../../common/Remote")
 set(PROJECT_COMPONENTS "")
 foreach(component_dir IN LISTS PROJECT_COMPONENT_DIRS)
     if(EXISTS "${component_dir}/CMakeLists.txt")
