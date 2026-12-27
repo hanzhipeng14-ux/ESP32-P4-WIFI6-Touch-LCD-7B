@@ -1,0 +1,63 @@
+#include "brookesia/lib_utils/log.hpp"
+#include "esp_timer.h"
+#include "esp_log.h"
+#include "v2_diagnostics.hpp"
+#include "v2_runtime.hpp"
+
+namespace {
+using namespace v2;
+uint32_t sequence = 0;
+void sample()
+{
+    const auto start = esp_timer_get_time();
+    const Memory memory = measure_memory();
+    if (++sequence == 0) ++sequence;
+    events().publish({sequence, start, memory, esp_timer_get_time() - start});
+}
+
+esp_err_t ready() { return ESP_OK; }
+esp_err_t start_metrics(Resources &)
+{
+    sample();
+    return ESP_OK;
+}
+
+Runtime runtime;
+Module panel{"panel", start_panel, ready};
+Module metrics{"memory", start_metrics, ready};
+Module diagnostics{"diagnostics", start_page, pause_page};
+
+esp_err_t boot()
+{
+    metrics.tick = sample;
+    metrics.period_us = 1000000;
+    auto err = events().bind();
+    if (err == ESP_OK) err = runtime.add(panel);
+    if (err == ESP_OK) err = runtime.add(metrics, &panel);
+    if (err == ESP_OK) err = runtime.add(diagnostics, &metrics);
+    return err == ESP_OK ? runtime.start() : err;
+}
+} // namespace
+
+extern "C" void app_main()
+{
+    BROOKESIA_LOGI("P4JK V2 baseline boot");
+    const auto err = boot();
+    if (err == ESP_OK) {
+        // Reuse the main task rather than allocating another task stack.
+        for (;;) {
+            const auto deadline = runtime.dispatch(esp_timer_get_time());
+            const auto remaining = deadline - esp_timer_get_time();
+            const auto ms = remaining <= 0 ? 0 : remaining / 1000;
+            const auto ticks = pdMS_TO_TICKS(ms > 1000 ? 1000 : ms);
+            const auto flags = v2::events().wait(ticks ? ticks : 1);
+            if (flags & v2::Events::Stop) break;
+            if (flags & v2::Events::SampleNow) sample();
+        }
+    } else {
+        ESP_LOGE("boot", "Startup failed: %s", esp_err_to_name(err));
+    }
+    const auto cleanup = runtime.stop();
+    if (cleanup != ESP_OK) ESP_LOGE("boot", "Cleanup incomplete: %s", esp_err_to_name(cleanup));
+    // app_main may return; the event group and callback targets have static lifetime.
+}

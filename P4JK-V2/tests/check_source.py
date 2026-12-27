@@ -1,0 +1,63 @@
+"""Read-only V2 source checks. Does not run CMake, a compiler or a device."""
+from pathlib import Path
+import re
+import yaml
+
+root = Path(__file__).resolve().parents[1] / "firmware"
+components = root / "components"
+
+
+def check(value, message):
+    if not value:
+        raise ValueError(message)
+
+
+def read(path):
+    return path.read_text(encoding="utf-8-sig")
+
+
+def manifest(path):
+    return yaml.safe_load(read(path / "idf_component.yml"))["dependencies"]
+
+
+main = root / "main"
+hardware = components / "v2_hardware"
+check(manifest(main) == {
+    "idf": ">=6.0,<6.1",
+    "espressif/brookesia_lib_utils": "0.8.5",
+    "espressif/brookesia_gui_lvgl": "0.8.5",
+}, "Review IDF/Brookesia versions")
+check(manifest(hardware) == {
+    "waveshare/esp32_p4_wifi6_touch_lcd_7b": "3.0.1",
+    "espressif/esp_lvgl_adapter": "0.6.*",
+    "lvgl/lvgl": "9.5.0",
+}, "Review 7B and LVGL versions")
+check("set(IDF_TARGET esp32p4)" in read(root / "CMakeLists.txt"), "Wrong target")
+config = set(read(root / "sdkconfig.defaults").splitlines())
+check({"CONFIG_BSP_LCD_COLOR_FORMAT_RGB888=y", "CONFIG_LV_COLOR_DEPTH_24=y",
+       "CONFIG_SPIRAM=y", "CONFIG_BSP_LCD_DPI_BUFFER_NUMS=3"} <= config,
+      "Review color depth and BSP buffer mode")
+
+sources = []
+for folder in [main, *sorted(p for p in components.iterdir() if p.is_dir())]:
+    cmake = read(folder / "CMakeLists.txt")
+    listed = set(re.findall(r'"([^"]+\.cpp)"', cmake))
+    check(listed and listed == {p.name for p in folder.glob("*.cpp")}, folder)
+    for dep in re.findall(r'\bv2_\w+', cmake):
+        check((components / dep / "CMakeLists.txt").is_file(), dep)
+    for name in listed:
+        sources.append(read(folder / name))
+    sources.extend(read(p) for p in (folder / "include").glob("*.hpp"))
+
+code = "\n".join(sources)
+for header in re.findall(r'#include "(v2_\w+\.hpp)"', code):
+    check(len(list(components.glob("*/include/" + header))) == 1, header)
+check(code.count("void app_main(") == 1, "Single entry point required")
+check(code.count("bsp_display_start(") == 1, "Check adapter ownership")
+check(not re.search(r'\b(lv_demo_\w+|lv_init|esp_lv_adapter_init)\(', code),
+      "Unexpected demo or duplicate initialization")
+page = read(hardware / "diagnostics.cpp")
+check(page.index("owner.track(page_lease") < page.index("owner.track(timer_lease"),
+      "Timer must unwind before page")
+check("lv_timer_delete(" in page and "lv_obj_delete(" in page, "Missing page cleanup")
+print("PASS: manifest declarations, target, display defaults, sources, local headers, entry and cleanup markers")
