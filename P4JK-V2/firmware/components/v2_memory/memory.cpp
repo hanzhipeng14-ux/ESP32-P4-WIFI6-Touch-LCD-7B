@@ -35,6 +35,16 @@ static FlashStats read_flash()
         result.chip_bytes = 0;
         ESP_LOGW("memory", "Flash capacity unavailable");
     }
+    size_t end = 0;
+    for (auto it = esp_partition_find(ESP_PARTITION_TYPE_ANY, ESP_PARTITION_SUBTYPE_ANY, nullptr);
+         it; it = esp_partition_next(it)) {
+        const auto *entry = esp_partition_get(it);
+        if (entry->flash_chip != esp_flash_default_chip) continue;
+        const size_t limit = entry->address + entry->size;
+        if (limit > end) end = limit;
+    }
+    if (end && end <= result.chip_bytes)
+        result.layout = usage(end, result.chip_bytes - end);
     const auto *part = esp_ota_get_running_partition();
     if (part) {
         const esp_partition_pos_t region{part->address, part->size};

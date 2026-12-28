@@ -2,6 +2,7 @@
 #include "bsp/esp32_p4_wifi6_touch_lcd_7b.h"
 #include "bsp/display.h"
 #include "lvgl.h"
+#include "esp_lv_adapter.h"
 #include "esp_log.h"
 #include <cstdio>
 
@@ -15,7 +16,15 @@ struct Row {
     char percent_text[16], value_text[96], detail_text[80];
     unsigned last;
 };
-Row rows[4]{};
+Row rows[5]{};
+lv_obj_t *touch_info = nullptr, *dot = nullptr;
+lv_indev_t *input = nullptr;
+char touch_text[128];
+struct TouchStats {
+    unsigned reads, errors, presses;
+    uint16_t x, y;
+    bool seen, failed, hooked;
+} touch{};
 lv_obj_t *clock_label = nullptr;
 lv_obj_t *status = nullptr;
 char clock_text[96], status_text[64];
@@ -60,15 +69,15 @@ bool make_row(Row &r, int y, const char *name)
     r.last = 1001;
     if (!label_at(32, y, name)) return false;
     r.percent = label_at(0, 0, "--");
-    r.values = label_at(32, y + 56, "");
+    r.values = label_at(32, y + 46, "");
     r.detail = label_at(0, 0, "");
     r.bar = lv_bar_create(page);
     if (!r.percent || !r.values || !r.detail || !r.bar) return false;
     lv_obj_align(r.percent, LV_ALIGN_TOP_RIGHT, -32, y);
-    lv_obj_align(r.detail, LV_ALIGN_TOP_RIGHT, -32, y + 56);
+    lv_obj_align(r.detail, LV_ALIGN_TOP_RIGHT, -32, y + 46);
     lv_obj_set_style_text_color(r.detail, lv_color_hex(0xB0C7D9), 0);
-    lv_obj_set_pos(r.bar, 32, y + 34);
-    lv_obj_set_size(r.bar, 960, 12);
+    lv_obj_set_pos(r.bar, 32, y + 29);
+    lv_obj_set_size(r.bar, 960, 10);
     lv_bar_set_range(r.bar, 0, 1000);
     lv_obj_set_style_bg_color(r.bar, lv_color_hex(0x31475A), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(r.bar, LV_OPA_COVER, LV_PART_MAIN);
@@ -104,22 +113,73 @@ void show_heap(Row &r, const HeapStats &h)
            h.minimum / 1024, h.largest / 1024);
 }
 
+// Same read sequence as the official adapter. No extra bus polling or task.
+esp_err_t read_touch(esp_lcd_touch_handle_t tp, esp_lcd_touch_point_data_t *points,
+                     uint8_t *count, uint8_t capacity, void *)
+{
+    ++touch.reads;
+    *count = 0;
+    auto err = esp_lcd_touch_read_data(tp);
+    if (err == ESP_OK) err = esp_lcd_touch_get_data(tp, points, count, capacity);
+    touch.failed = err != ESP_OK;
+    if (touch.failed) {
+        *count = 0;
+        if (++touch.errors == 1) ESP_LOGE("page", "GT911: %s", esp_err_to_name(err));
+    } else if (*count) {
+        touch.seen = true;
+        touch.x = points[0].x;
+        touch.y = points[0].y;
+    }
+    return err;
+}
+
+void show_touch()
+{
+    const char *state = !input ? "NO INPUT" : !touch.hooked ? "NO PROBE" :
+                        !touch.reads ? "WAIT" : touch.failed ? "ERROR" : "OK";
+    if (touch.seen)
+        update(touch_info, touch_text, "GT911 %s   Reads %u   Errors %u   XY %u,%u   LVGL taps %u",
+               state, touch.reads, touch.errors, unsigned(touch.x), unsigned(touch.y), touch.presses);
+    else
+        update(touch_info, touch_text, "GT911 %s   Reads %u   Errors %u   XY --   LVGL taps %u",
+               state, touch.reads, touch.errors, touch.presses);
+}
+
+void pressed(lv_event_t *)
+{
+    ++touch.presses;
+    lv_point_t point{};
+    lv_indev_get_point(input, &point);
+    lv_obj_set_pos(dot, point.x - 8, point.y - 8);
+    lv_obj_remove_flag(dot, LV_OBJ_FLAG_HIDDEN);
+    show_touch();
+}
+
 void draw(lv_timer_t *)
 {
+    show_touch();
     const auto s = channel.read();
     if (!s.sequence || s.sequence == rendered) return;
     if (!rendered) {
-        Row &r = rows[3];
+        Row &chip = rows[3], &r = rows[4];
         const auto &f = s.memory.flash;
+        gauge(chip, f.layout);
+        if (f.layout.total) {
+            update(chip.values, chip.value_text, "Total %zu    Reserved %zu    Unallocated tail %zu",
+                   f.layout.total / 1024, f.layout.used / 1024, f.layout.free_bytes / 1024);
+        } else lv_label_set_text_static(chip.values, "Layout unavailable");
+        if (f.chip_bytes)
+            update(chip.detail, chip.detail_text, "%lu MiB chip",
+                   static_cast<unsigned long>(f.chip_bytes / 1048576));
         gauge(r, f.app);
         if (f.app.total) {
             update(r.values, r.value_text, "App %zu    Image %zu    Free %zu",
                    f.app.total / 1024, f.app.used / 1024, f.app.free_bytes / 1024);
         } else lv_label_set_text_static(r.values, "App size unavailable");
-        if (f.chip_bytes) {
-            update(r.detail, r.detail_text, "Flash chip %lu MiB",
-                   static_cast<unsigned long>(f.chip_bytes / 1048576));
-        } else lv_label_set_text_static(r.detail, "Flash chip N/A");
+        if (f.chip_bytes && f.app.total) {
+            const unsigned pct = (uint64_t{f.app.used} * 10000 + f.chip_bytes / 2) / f.chip_bytes;
+            update(r.detail, r.detail_text, "Image / chip %u.%02u%%", pct / 100, pct % 100);
+        }
     }
     rendered = s.sequence;
     update(clock_label, clock_text, "Up %lld s    #%lu    %lld us",
@@ -156,6 +216,7 @@ bool make_button(int x, const char *text, lv_event_cb_t cb, lv_event_code_t code
     if (!button) return false;
     auto *caption = lv_label_create(button);
     if (!caption) return false;
+    lv_obj_set_style_bg_color(button, lv_color_hex(0xFA862C), LV_STATE_PRESSED);
     lv_obj_set_size(button, 210, 60);
     lv_obj_set_pos(button, x, 516);
     lv_obj_set_style_text_font(caption, &lv_font_montserrat_20, 0);
@@ -177,6 +238,13 @@ esp_err_t delete_page(void *root)
 {
     DisplayLock guard;
     if (!guard.locked) return ESP_ERR_TIMEOUT;
+    if (input) {
+        lv_indev_remove_event_cb_with_user_data(input, pressed, page);
+        if (touch.hooked) esp_lv_adapter_set_touch_callbacks(input, nullptr);
+    }
+    input = nullptr;
+    touch = {};
+    dot = touch_info = nullptr;
     lv_obj_delete(static_cast<lv_obj_t *>(root));
     for (auto &row : rows) row = {};
     clock_label = status = page = nullptr;
@@ -229,19 +297,39 @@ esp_err_t start_page(Resources &owner)
     lv_obj_set_style_pad_all(page, 0, 0);
     lv_obj_remove_flag(page, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_text_font(page, &lv_font_montserrat_20, 0);
-    auto *title = label_at(32, 20, "P4JK V2   /   MEMORY   /   KiB");
+    auto *title = label_at(32, 6, "P4JK V2   /   MEMORY   /   KiB");
+    touch_info = label_at(0, 0, "");
     clock_label = label_at(0, 0, "");
     status = label_at(32, 534, "1024 x 600    RGB888");
-    if (!title || !clock_label || !status) return ESP_ERR_NO_MEM;
+    if (!title || !touch_info || !clock_label || !status) return ESP_ERR_NO_MEM;
     lv_obj_set_style_text_color(title, lv_color_hex(0x5CD8BB), 0);
-    lv_obj_align(clock_label, LV_ALIGN_TOP_RIGHT, -32, 20);
-    if (!make_row(rows[0], 68, "Internal RAM") ||
-        !make_row(rows[1], 178, "DMA   /   subset of internal RAM") ||
-        !make_row(rows[2], 288, "PSRAM") ||
-        !make_row(rows[3], 398, "Flash   /   running app partition") ||
+    lv_obj_align(clock_label, LV_ALIGN_TOP_RIGHT, -32, 6);
+    lv_obj_align(touch_info, LV_ALIGN_TOP_RIGHT, -32, 37);
+    if (!make_row(rows[0], 73, "Internal RAM") ||
+        !make_row(rows[1], 159, "DMA   /   subset of internal RAM") ||
+        !make_row(rows[2], 245, "PSRAM") ||
+        !make_row(rows[3], 331, "Flash layout   /   partitions + reserved space") ||
+        !make_row(rows[4], 417, "Firmware   /   running app partition") ||
         !make_button(562, "Refresh", sample_click, LV_EVENT_CLICKED) ||
         !make_button(786, "Touch test", touch_test, LV_EVENT_PRESSING))
         return ESP_ERR_NO_MEM;
+    dot = lv_obj_create(page);
+    if (!dot) return ESP_ERR_NO_MEM;
+    lv_obj_remove_style_all(dot);
+    lv_obj_remove_flag(dot, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(dot, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(dot, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_size(dot, 16, 16);
+    lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(dot, lv_color_hex(0xFF3636), 0);
+    lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
+    input = bsp_display_get_input_dev();
+    if (input) {
+        esp_lv_adapter_touch_callbacks_t callbacks{};
+        callbacks.custom_touch_read = read_touch;
+        touch.hooked = esp_lv_adapter_set_touch_callbacks(input, &callbacks) == ESP_OK;
+        lv_indev_add_event_cb(input, pressed, LV_EVENT_PRESSED, page);
+    }
     draw(nullptr);
     refresh = lv_timer_create(draw, 250, nullptr);
     if (!refresh) return ESP_ERR_NO_MEM;

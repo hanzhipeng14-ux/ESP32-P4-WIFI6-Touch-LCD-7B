@@ -14,6 +14,7 @@ struct HeapStats {
 };
 struct FlashStats {
     uint32_t chip_bytes;
+    Usage layout; // Reserved prefix through the last partition, not bytes programmed
     Usage app;
 };
 struct Memory {
