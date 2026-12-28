@@ -1,0 +1,114 @@
+"""Incremental V2 build and application-only update for the factory layout."""
+from contextlib import redirect_stdout, redirect_stderr
+from datetime import datetime
+from pathlib import Path
+import hashlib
+import msvcrt
+import subprocess
+import sys
+import time
+import traceback
+
+import esptool
+
+ROOT = Path(__file__).resolve().parents[1]
+PORT = "COM6"
+APP = 0x100000
+
+
+class Tee:
+    def __init__(self, log):
+        self.log = log
+
+    def write(self, text):
+        sys.__stdout__.write(text)
+        return self.log.write(text)
+
+    def flush(self):
+        sys.__stdout__.flush()
+        self.log.flush()
+
+
+def validate(folder):
+    if not (folder / "任务已完成").is_file() or (folder / "任务失败").exists():
+        raise RuntimeError("Build did not finish successfully")
+    table = (folder / "partition-table.bin").read_bytes()
+    # Only accept the verified 4 MiB factory layout. OTA layouts need a different updater.
+    if hashlib.sha256(table).hexdigest() != "be643bb24c664287dbfb601c4b0b747c00082a6cef9f34c04d628c3e0dbcc143":
+        raise RuntimeError("Unexpected partition layout")
+    data = (folder / "p4jk_v2.bin").read_bytes()
+    if not 288 <= len(data) <= 0x400000 or data[:1] != b"\xe9" or data[12:14] != b"\x12\x00":
+        raise RuntimeError("Invalid ESP32-P4 image or size")
+    if data[80:112].split(b"\0")[0] != b"p4jk_v2" or data[23] != 1 or hashlib.sha256(data[:-32]).digest() != data[-32:]:
+        raise RuntimeError("Invalid project name or image digest")
+    print(f"Validated application: {len(data)} bytes")
+    return table, data
+
+
+def device_id(rom):
+    if rom.CHIP_NAME != "ESP32-P4":
+        raise RuntimeError(f"Unexpected chip on {PORT}: {rom.CHIP_NAME}")
+    return rom.read_mac()
+
+
+def run(stamp):
+    print(f"Checking ESP32-P4 on {PORT}")
+    with esptool.detect_chip(PORT) as rom:
+        mac = device_id(rom)
+        esptool.reset_chip(rom)
+    folder = ROOT / "output" / ("编译-" + stamp)
+    print(f"Build stage: {folder}")
+    with subprocess.Popen(["python", "-B", "-u", "tools/build_v2.py", stamp],
+                          cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          encoding="utf-8", errors="replace") as proc:
+        for line in proc.stdout:
+            print(line, end="")
+        if proc.wait():
+            raise RuntimeError("Build failed. No flash attempted.")
+    table, data = validate(folder)
+    with esptool.detect_chip(PORT) as rom:
+        if device_id(rom) != mac:
+            raise RuntimeError("Device changed during build")
+        esp = rom.run_stub()
+        esp.change_baud(460800)
+        esptool.attach_flash(esp)
+        if esptool.read_flash(esp, 0x8000, len(table)) != table:
+            raise RuntimeError("Device partition table differs. Flash cancelled.")
+        images = [(APP, data)]
+        print("Writing factory application only at 0x100000")
+        esptool.write_flash(esp, images)
+        esptool.verify_flash(esp, images)
+        esptool.reset_chip(esp)
+
+
+def main():
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    out = ROOT / "output" / ("编译刷写-" + stamp)
+    out.mkdir(parents=True, exist_ok=False)
+    start = time.monotonic()
+    with (out / "progress.log").open("x", encoding="utf-8", buffering=1) as log:
+        stream = Tee(log)
+        with redirect_stdout(stream), redirect_stderr(stream):
+            print(f"Build + flash results: {out}")
+            try:
+                cache = ROOT / ".cache"
+                cache.mkdir(exist_ok=True)
+                with (cache / "flash-COM6.lock").open("a+b") as lock:
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    run(stamp)
+                print(f"Application verified, reset requested. Total {time.monotonic()-start:.1f}s")
+                stream.flush()
+                (out / "任务已完成").touch(exist_ok=False)
+                return 0
+            except (Exception, KeyboardInterrupt):
+                details = traceback.format_exc()
+                print(details)
+                print(f"FAILED after {time.monotonic()-start:.1f}s")
+                (out / "error.txt").write_text(details, encoding="utf-8")
+                (out / "任务失败").touch(exist_ok=False)
+                return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
