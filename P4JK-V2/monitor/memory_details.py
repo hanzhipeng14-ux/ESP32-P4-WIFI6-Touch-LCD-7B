@@ -1,0 +1,266 @@
+"""Bounded COM snapshots. Keep incomplete batches separate from complete observations."""
+import json
+import re
+import queue
+import threading
+
+
+def accept(db, obj):
+    def valid(n, low=0, high=2**32-1):
+        return type(n) is int and low <= n <= high
+
+    if (set(obj) != set("v type device boot us total offset flags cost workspace fail rows".split())
+            or not valid(obj["v"], 1, 1) or obj["type"] != "tasks"
+            or not re.fullmatch("[0-9a-f]{12}", obj["device"])
+            or not re.fullmatch("[0-9a-f]{16}", obj["boot"])
+            or not valid(obj["us"], 1, 2**63-1) or not valid(obj["total"], 0, 48)
+            or not valid(obj["offset"], 0, 47) or not valid(obj["flags"], 0, 15)
+            or not valid(obj["cost"]) or not valid(obj["workspace"])
+            or not isinstance(obj["fail"], list) or len(obj["fail"]) != 3
+            or not all(valid(x) for x in obj["fail"])):
+        raise ValueError("task header")
+    rows, pos = obj["rows"], obj["offset"]
+    if (not isinstance(rows, list) or len(rows) > 4 or pos + len(rows) > obj["total"]
+            or (not rows and obj["total"])):
+        raise ValueError("task range")
+    for r in rows:
+        if (not isinstance(r, list) or len(r) != 14 or not re.fullmatch(r"[\w.-]{0,15}", r[0], re.ASCII)
+                or not valid(r[1]) or not valid(r[2], -1, 1) or not valid(r[3], 0, 5)
+                or not all(valid(i) for i in r[4:7]) or not valid(r[7], 0, 1)
+                or not all(valid(i, -1) for i in r[8:])):
+            raise ValueError("task row")
+    key = obj["device"], obj["boot"], obj["us"]
+    with db:
+        for old, in db.execute("SELECT payload FROM task_parts WHERE device=? AND boot=? AND us=?", key):
+            part = json.loads(old)
+            if part == obj:
+                return
+            start = part["offset"]
+            if (any(part[k] != obj[k] for k in ("total","cost","flags","workspace","fail"))
+                    or start == pos or start < pos + len(rows) and pos < start + len(part["rows"])):
+                raise ValueError("conflicting task packet")
+        db.execute("INSERT INTO task_parts VALUES(?,?,?,?,?)", (*key, pos, json.dumps(obj)))
+
+
+def batches(db, key):
+    result, pending = [], ""
+    for us, in db.execute("SELECT DISTINCT us FROM task_parts WHERE device=? AND boot=? ORDER BY us DESC LIMIT 4", key):
+        parts = [json.loads(x[0]) for x in db.execute(
+            "SELECT payload FROM task_parts WHERE device=? AND boot=? AND us=? ORDER BY part", (*key,us))]
+        snap = parts[0]
+        rows = [r for p in parts for r in p["rows"]]
+        if len(rows) != snap["total"]:
+            if not result and not pending:
+                pending = f"最新分包未齐 {len(rows)}/{snap['total']}，等待或缺包"
+            continue
+        result.append(dict(snap, rows=rows))
+        if len(result) == 2:
+            break
+    return result, pending
+
+
+def ranked(snaps):
+    new = snaps[0]
+    prev = snaps[1] if len(snaps)>1 else None
+    before = {(r[1],r[0]):r for r in prev["rows"] if r[1]} if prev else {}
+    for r in sorted(new["rows"], key=lambda row: -row[8]):
+        name, tid, core, state, runtime, stack, low, ext, used, peak, ram, dma, ps, blocks = r
+        old = before.get((tid,name))
+        cpu = change = None
+        if old:
+            dt = new["us"] - prev["us"]
+            diff = (runtime-old[4]) % 2**32
+            if 0 < dt < 2**32 and diff <= dt:
+                cpu = round(diff*100/dt, 1)
+            if min(used,old[8]) >= 0:
+                change = used-old[8]
+        yield (name or "未归属", tid or None, *[v if v >= 0 else None for v in
+               (used,peak,ram,dma,ps,blocks)], change, stack or None, low if tid else None,
+               ("外部" if ext else "内部") if tid else None, cpu,
+               ("不限" if core < 0 else core) if tid else None,
+               ("运行","就绪","阻塞","挂起","删除","未知")[state])
+
+
+def growth(samples):
+    if len(samples)<60 or samples[-1]["uptime"] < 30000000 or any(
+            a["seq"] != b["seq"]+1 for a,b in zip(samples,samples[1:])):
+        return "趋势待采集（启动 30 秒后连续 60 次）"
+    warnings = []
+    for key in ("ram","psram"):
+        means = [sum(s[key][0] for s in samples[i:i+10])/10 for i in range(0,60,10)]
+        if all(a>b for a,b in zip(means,means[1:])) and means[0]-means[-1]>=1024:
+            warnings.append(f"{key.upper()} 持续增长 {means[0]-means[-1]:.0f} B，需复核")
+    return "  ".join(warnings) or "近 60 次未见连续六组均值递增 ≥1 KiB"
+
+
+def open_window(root, db, current, stages, startup, versions):
+    import tkinter as tk
+    from tkinter import ttk
+    from static_memory import analyze
+
+    win = tk.Toplevel(root)
+    win.title("内存明细 · 字节 B")
+    win.geometry("1190x640")
+    bar = ttk.Frame(win)
+    bar.pack(fill="x", padx=10, pady=8)
+    select = ttk.Combobox(bar, state="readonly", width=54)
+    select.pack(side="left")
+    for text,fn in (("开机内存",startup),("版本对比",versions)):
+        ttk.Button(bar,text=text,command=fn).pack(side="right",padx=4)
+    summary = ttk.Label(win,justify="left",wraplength=1120)
+    summary.pack(fill="x",padx=12,pady=5)
+    book = ttk.Notebook(win)
+    book.pack(fill="both",expand=True,padx=8,pady=6)
+
+    def table(title, columns, hint, hierarchy=False):
+        page = ttk.Frame(book)
+        book.add(page,text=title)
+        ttk.Label(page,text=hint,wraplength=1080).pack(anchor="w",padx=6,pady=6)
+        columns = columns.split()
+        tree = ttk.Treeview(page,columns=columns,show="tree headings" if hierarchy else "headings")
+        if hierarchy:
+            tree.heading("#0",text="库 / 目标文件")
+            tree.column("#0",width=390)
+        for i,k in enumerate(columns):
+            tree.heading(k,text=k)
+            tree.column(k,width=144 if not i else 73,anchor="center")
+        for orient,side,fill in (("horizontal","bottom","x"),("vertical","right","y")):
+            scroll = ttk.Scrollbar(page,orient=orient,command=tree.xview if fill=="x" else tree.yview)
+            scroll.pack(side=side,fill=fill)
+            tree.configure(**{fill+"scrollcommand":scroll.set})
+        tree.pack(fill="both",expand=True)
+        tree.tag_configure("warn",foreground="#b53a14")
+        return tree
+
+    tasks = table("任务排行","任务 ID 当前堆 峰值 RAM DMA PSRAM 块数 净变化 栈块 栈最低余 栈区 CPU% 绑核 状态",
+                  "按分配任务统计，DMA 属于 RAM。栈块含分配对齐，可能记在创建者名下，不能重复相加。CPU 按单核计算。— 表示未采集。")
+    modules = table("模块与开机","初始化阶段 开机秒 RAM变化 DMA变化 PSRAM变化 RAM占用 DMA占用 PSRAM占用",
+                    "相邻阶段的全局变化，含并发活动。缺失前一阶段时不推算。")
+    apps = table("应用回收","应用 模块 操作 编号 上级 RAM变化 DMA变化 PSRAM变化 剩余资源 结果",
+                 "最近 200 条关闭和全周期记录。正值为全局净增长，需结合剩余资源复核，不能单凭增长判定泄漏。")
+    libs = table("静态模块","RAM PSRAM Flash 其他","展开查看目标文件。按运行地址归类，静态区与动态堆分开看，Flash 节合计不等于镜像大小。",True)
+    symbols = table("静态对象","变量 节 大小","按 ELF 对象大小排序，别名可能重叠。")
+    symbols.column("变量",width=600)
+    notice = ttk.Label(win)
+    notice.pack(anchor="w",padx=10,pady=6)
+    results = queue.Queue()
+    active = None
+    generation = 0
+    sessions = {}
+    previous = None
+
+    def worker(image, ticket):
+        try:
+            results.put((ticket,analyze(image)))
+        except Exception as exc:
+            results.put((ticket,(str(exc),{},[],{})))
+
+    def show_static(data):
+        msg,regions,objects,totals = data
+        notice.config(text=msg)
+        kinds = ("RAM","PSRAM","Flash","其他")
+        for lib in sorted({k[0] for k in totals}):
+            files = sorted({k[1] for k in totals if k[0]==lib})
+            values = [sum(totals[lib,f,k] for f in files) for k in kinds]
+            node = libs.insert("","end",text=lib,values=values)
+            for f in files:
+                if f:
+                    libs.insert(node,"end",text=f,values=[totals[lib,f,k] for k in kinds])
+        if not totals:
+            for name,_,size,kind in regions.values():
+                libs.insert("","end",text=name,values=[size if k==kind else 0 for k in kinds])
+        for row in objects:
+            symbols.insert("","end",values=row)
+
+    def fill(tree,rows):
+        tree.delete(*tree.get_children())
+        for row in rows:
+            tree.insert("","end",values=["—" if x is None else x for x in row],
+                        tags=("warn",) if tree is apps and (row[-1] or (row[-2] or 0)>0) else ())
+
+    def refresh():
+        nonlocal active,previous,generation
+        key = sessions.get(select.get()) or current()
+        if key is None or not sessions:
+            sessions.update({f"{d} / {b} / {v}":(d,b) for d,b,v in db.execute(
+                "SELECT device,boot,firmware FROM samples GROUP BY device,boot ORDER BY max(received) DESC")})
+        if key is None:
+            key = next(iter(sessions.values()),None)
+        if key and key not in sessions.values():
+            sessions[" / ".join(key)] = key
+        select["values"] = ["跟随当前设备",*sessions]
+        if not select.get():
+            select.current(0)
+        if not key:
+            summary.config(text="等待串口采样")
+            return
+        samples = [json.loads(x[0]) for x in db.execute(
+            "SELECT payload FROM samples WHERE device=? AND boot=? ORDER BY seq DESC LIMIT 60",key)]
+        if not samples:
+            return
+        s = samples[0]
+        if active != s["image"]:
+            active = s["image"]
+            for t in (libs,symbols):
+                t.delete(*t.get_children())
+            notice.config(text=f"正在核对 ELF · {active}")
+            generation += 1
+            threading.Thread(target=worker,args=(active,generation),daemon=True).start()
+        while not results.empty():
+            ticket,data = results.get()
+            if ticket==generation:
+                show_static(data)
+        snaps,pending = batches(db,key)
+        lines = [f"{key[0]} / {key[1]} · {active} · 最后采样 {s['uptime']/1e6:.1f} 秒   "+
+                 "   ".join(f"{k.upper()} {s[k][0]:,} / {s[k][1]:,}" for k in ("ram","dma","psram","flash"))]
+        if snaps:
+            snap = snaps[0]
+            count,size,caps = snap["fail"]
+            warnings = [label for i,label in enumerate(("失败计数不可用","任务列表受限","堆统计受限","块明细受限"))
+                        if snap["flags"] & (1<<i)]
+            lines.append(f"快照 {snap['us']/1e6:.1f} 秒 · {snap['total']} 项 · 耗时 {snap['cost']} μs · PSRAM 工作区 {snap['workspace']} B · "+
+                         (f"分配失败 {count} 次" + (f" 最近 {size} B / 0x{caps:x}" if count else "")
+                          if not snap["flags"]&1 else "")+"  "+" ".join(warnings))
+            if s["uptime"]-snap["us"] > 25000000:
+                lines.append("快照已落后超过 25 秒，请检查串口分包")
+            if snap["rows"] and not snap["flags"]&14:
+                closest = min(samples,key=lambda p:abs(p["uptime"]-snap["us"]))
+                diff = [closest[k][0]-sum(max(0,r[i]) for r in snap["rows"]) for i,k in ((10,"ram"),(12,"psram"))]
+                if abs(closest["uptime"]-snap["us"])<=1500000:
+                    lines.append(f"未归属差额（含统计口径与采样时差） RAM {diff[0]:+} B   PSRAM {diff[1]:+} B")
+        else:
+            lines.append("无完整任务快照，等待新固件数据")
+        lines.append(pending+"  "+growth(samples))
+        summary.config(text="\n".join(lines))
+        stamp = key,tuple(x["us"] for x in snaps)
+        if stamp!=previous:
+            fill(tasks,ranked(snaps) if snaps else [])
+            previous = stamp
+        data = {i:json.loads(p) for i,p in db.execute(
+            "SELECT stage,payload FROM startup WHERE device=? AND boot=?",key)}
+        rows = []
+        for i,name in enumerate(stages):
+            if i not in data:
+                rows.append((name,"缺测"))
+                continue
+            used = data[i]["used"]
+            delta = [a-b for a,b in zip(used,data[i-1]["used"])] if i-1 in data else [None]*3
+            rows.append((name,round(data[i]["us"]/1e6,3),*delta,*used))
+        fill(modules,rows)
+        fill(apps,db.execute("""SELECT app,module,CASE action WHEN 'lifetime' THEN '页面全周期'
+            WHEN 'close' THEN '关闭' ELSE '回收检查' END,id,parent,ram,dma,psram,nullif(remaining,-1),result
+            FROM operations WHERE device=? AND boot=? AND action IN ('close','lifetime','close_audit')
+            ORDER BY seq DESC LIMIT 200""",key))
+
+    def tick():
+        refresh()
+        timer[0] = win.after(2000,tick)
+
+    timer = [None]
+    def cleanup(event):
+        if event.widget is win and timer[0]:
+            win.after_cancel(timer[0])
+    win.bind("<Destroy>",cleanup)
+    select.bind("<<ComboboxSelected>>",lambda _:refresh())
+    tick()
+    return win

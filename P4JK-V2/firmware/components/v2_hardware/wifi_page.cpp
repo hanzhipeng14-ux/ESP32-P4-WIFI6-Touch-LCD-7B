@@ -13,6 +13,7 @@ char digits[65];
 unsigned index_ap, generation;
 bool first_scan;
 uint32_t instance, scan_parent;
+trace::Operation lifetime{};
 Resources owner;
 Lease panel_lease, timer_lease;
 esp_err_t remove_panel(void *handle)
@@ -163,6 +164,7 @@ void close_wifi()
     timer = nullptr;
     panel = password = nullptr;
     selected = {};
+    trace::finish(lifetime, ESP_OK);
 }
 
 void open_wifi(lv_event_t *)
@@ -170,12 +172,14 @@ void open_wifi(lv_event_t *)
     trace::Scope open({"wifi", "page", "open"});
     if (panel) { open.result = ESP_ERR_INVALID_STATE; return; }
     instance = scan_parent = open.id();
+    lifetime = trace::begin({"wifi", "page", "lifetime"}, instance);
     panel = lv_obj_create(lv_screen_active());
-    if (!panel) { open.result = ESP_ERR_NO_MEM; return; }
+    if (!panel) { open.result = ESP_ERR_NO_MEM; trace::finish(lifetime, open.result); return; }
     open.result = owner.track(panel_lease, panel, remove_panel);
     if (open.result != ESP_OK) {
         lv_obj_delete(panel);
         panel = nullptr;
+        trace::finish(lifetime, open.result);
         return;
     }
     lv_obj_remove_style_all(panel);

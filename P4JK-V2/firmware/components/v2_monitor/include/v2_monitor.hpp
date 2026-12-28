@@ -2,6 +2,8 @@
 #include "v2_events.hpp"
 
 namespace v2::monitor {
+void watch_failures();
+void task_record(const char *device, const char *boot, char *line, size_t size);
 void bind(Events &events);
 esp_err_t start(Resources &);
 void tick();

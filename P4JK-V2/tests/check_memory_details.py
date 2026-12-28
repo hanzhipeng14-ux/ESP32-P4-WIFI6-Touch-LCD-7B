@@ -1,0 +1,86 @@
+"""No device access. Exercise the COM record path, rendering and optional local artifacts."""
+import hashlib
+import json
+import unittest
+from unittest.mock import patch
+from check_live import History, live, sample
+import memory_details as md
+import static_memory as sm
+
+
+class Details(unittest.TestCase):
+    def setUp(self):
+        self.store = live.Store(History(":memory:"))
+        self.db = self.store.db
+        self.addCleanup(self.db.close)
+        s = sample()
+        self.key = s["device"],s["boot"]
+        self.send(s)
+        self.row = ["main",1,0,2,2**32-50,4096,256,0,120,200,100,80,20,2]
+        self.packet = dict(v=1,type="tasks",device=self.key[0],boot=self.key[1],us=1000,
+                           total=1,offset=0,flags=0,cost=20,workspace=36900,fail=[0,0,0],rows=[self.row])
+
+    def send(self,obj):
+        self.store.accept(b"@P4JK "+json.dumps(obj).encode())
+
+    def test_batches(self):
+        self.assertEqual(md.batches(self.db,self.key),([], ""))
+        self.send(self.packet)
+        self.send(self.packet)
+        new = dict(self.packet,us=2000,total=2)
+        self.send(dict(new,offset=1,rows=[["idle",2,*self.row[2:]]]))
+        snaps,msg = md.batches(self.db,self.key)
+        self.assertIn("1/2",msg)
+        self.assertEqual(snaps[0]["us"],1000)
+        self.row[4],self.row[8] = 50,130
+        self.send(new)
+        snaps,msg = md.batches(self.db,self.key)
+        self.assertFalse(msg)
+        first,second = md.ranked(snaps)
+        self.assertEqual((first[0],first[8],first[12]),("main",10,10.0))
+        self.assertIsNone(second[12])
+
+    def test_invalid(self):
+        self.send(self.packet)
+        for bad in (dict(extra=1),dict(rows=[]),dict(rows=[["bad name",*self.row[1:]]]),
+                    dict(flags=3),dict(offset=1),dict(total=49),dict(fail=[True,1,0])):
+            with self.assertRaises(ValueError):
+                self.send(dict(self.packet,**bad))
+
+    def test_trend(self):
+        samples = [dict(sample(i),ram=[100*i,10000,0]) for i in range(60,0,-1)]
+        self.assertIn("持续增长",md.growth(samples))
+        samples[4]["seq"] = 0
+        self.assertIn("待采集",md.growth(samples))
+
+    def test_local_map(self):
+        path = sm.ROOT/".cache/build/p4jk_v2.elf"
+        if not path.exists() or not path.with_suffix(".map").exists():
+            self.skipTest("no local ELF/map")
+        with path.open("rb") as f:
+            image = hashlib.file_digest(f,"sha256").hexdigest()[:16]
+        _,regions,objects,totals = sm.analyze(image)
+        self.assertTrue(objects and totals)
+        for kind in ("RAM","PSRAM","Flash","其他"):
+            self.assertEqual(sum(n for _,_,n,k in regions.values() if k==kind),
+                             sum(n for (_,_,k),n in totals.items() if k==kind))
+            self.assertGreaterEqual(totals["未归属及对齐","",kind],0)
+
+    def test_window(self):
+        import tkinter as tk
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            self.send(self.packet)
+            with patch.object(sm,"analyze",return_value=("测试",{},[],{})):
+                win = md.open_window(root,self.db,lambda:self.key,live.STAGES,None,None)
+                win.withdraw()
+                root.update()
+                book = next(w for w in win.winfo_children() if w.winfo_class()=="TNotebook")
+                self.assertEqual(len(book.tabs()),5)
+        finally:
+            root.destroy()
+
+
+if __name__=="__main__":
+    unittest.main()

@@ -1,5 +1,6 @@
 """Tk controls for the monitor. Read COM data on a worker thread."""
 from collections import deque
+import memory_details
 import json
 import queue
 import sqlite3
@@ -230,6 +231,8 @@ def install(root, parent, history, path, on_events):
     ttk.Button(head,text="断开",command=disconnect,width=6).pack(side="left")
     ttk.Button(head,text="版本对比",command=show_versions).pack(side="left",padx=5)
 
+    ttk.Button(head, text="内存明细", command=lambda: memory_details.open_window(
+        root, history.db, lambda: session, STAGES, startup, show_versions)).pack(side="left", padx=5)
     ttk.Button(head,text="开机内存",command=startup).pack(side="left",padx=5)
 
     def draw(s,errors):

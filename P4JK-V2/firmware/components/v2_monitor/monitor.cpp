@@ -104,6 +104,8 @@ void tick()
         event_record(replay, line, sizeof(line));
     }
     stage_record(line, sizeof(line));
+    task_record(device, boot, line, sizeof(line));
+    if (line[0]) emit(line);
     auto s = source->read();
     auto radio = wifi::view(0);
     const auto &m = s.memory;

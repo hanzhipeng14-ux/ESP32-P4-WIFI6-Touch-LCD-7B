@@ -32,7 +32,7 @@
 
 ## 当前 WiFi 接入示例与边界
 
-- page 记录 open、close，resources 记录 close_audit。登记页面树与刷新定时器。扫描结果另由 WiFi 服务按代次释放，需实机核查扫描中退出。后台联网服务不属于页面私有资源。
+- page 记录 open、close 和 lifetime（从创建前到成功回收或创建失败），resources 记录 close_audit。登记页面树与刷新定时器。扫描结果另由 WiFi 服务按代次释放，需实机核查扫描中退出。后台联网服务不属于页面私有资源。
 - ui 记录 prev、next、rescan、input、clear、delete、join、retry、drop、forget、back。十个数字共用 input，不记录按键编号、输入值、SSID 或触点位置。
 - radio 记录 init、scan、join、connect、link_lost、disconnect、reconnect、forget，storage 记录 save_profile。UI 请求成功与实际连接成功分开看。连接超时和取消保留错误码。
 - P4 暂存最近 64 条完成事件。每秒优先发送最多 2 条新事件，空闲时轮发 1 条缓存事件，PC 按设备、启动和序号去重。串口单向无确认。未接 TF 卡，当前重启会丢失缓冲，覆盖时返回 lost。接口缓冲不足返回错误，不输出半条记录。

@@ -6,7 +6,7 @@ import sqlite3
 
 FIELDS = "v device boot firmware seq lost id parent app module action start end result ram dma psram remaining".split()
 TEXT = {"device", "boot", "firmware", "app", "module", "action"}
-NAMES = dict(open="打开", close="关闭", close_audit="回收检查", scan="扫描", rescan="重新扫描",
+NAMES = dict(lifetime="页面全周期", open="打开", close="关闭", close_audit="回收检查", scan="扫描", rescan="重新扫描",
              input="数字输入", prev="上一网络", next="下一网络", delete="删除", clear="清空",
              join="加入", retry="重试", drop="断开", back="返回", connect="连接",
              reconnect="重新连接", disconnect="断开连接", link_lost="连接丢失",

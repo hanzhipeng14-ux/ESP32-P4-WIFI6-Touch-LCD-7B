@@ -9,6 +9,7 @@ import threading
 import time
 
 import serial
+import memory_details
 from serial.tools import list_ports
 
 CACHE = Path(__file__).resolve().parents[1] / ".cache"
@@ -65,6 +66,9 @@ class Store:
         self.db.executescript("""
             CREATE INDEX IF NOT EXISTS op_filters ON operations(device,boot,app,module,action);
             CREATE TABLE IF NOT EXISTS monitor_settings(name TEXT PRIMARY KEY,value TEXT);
+            CREATE TABLE IF NOT EXISTS task_parts(
+                device TEXT, boot TEXT, us INTEGER, part INTEGER, payload TEXT,
+                PRIMARY KEY(device,boot,us,part));
             CREATE TABLE IF NOT EXISTS startup(
                 device TEXT, boot TEXT, stage INTEGER, us INTEGER, payload TEXT,
                 PRIMARY KEY(device,boot,stage));
@@ -131,6 +135,8 @@ class Store:
         if obj.get("type") == "sample":
             self.save(obj,[],None)
             return ("sample",obj)
+        if obj.get("type") == "tasks":
+            return memory_details.accept(self.db, obj)
         if obj.get("type") == "stage":
             if (set(obj) != set("v type device boot stage us used free largest".split())
                     or obj["v"] != 1 or not re.fullmatch("[0-9a-f]{12}",obj["device"])

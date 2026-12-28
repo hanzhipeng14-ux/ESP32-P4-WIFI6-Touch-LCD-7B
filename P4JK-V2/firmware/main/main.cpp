@@ -50,6 +50,7 @@ esp_err_t boot()
 
 extern "C" void app_main()
 {
+    v2::monitor::watch_failures();
     v2::checkpoint(v2::Stage::App);
     BROOKESIA_LOGI("P4JK V2 baseline boot");
     const auto err = boot();
