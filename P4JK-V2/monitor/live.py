@@ -29,10 +29,15 @@ def reset_info(code):
 
 
 def check_sample(s):
-    if not isinstance(s, dict) or set(s) - {"display","timing","monitor","reset"} != set(
+    if not isinstance(s, dict) or set(s) - {"display","timing","monitor","reset","scene"} != set(
         "v type device boot firmware image seq uptime rssi cpu ram dma psram flash cursor".split()
     ) or s["type"] != "sample" or s["v"] != 1:
         raise ValueError("sample")
+    if "scene" in s:
+        scene = s["scene"]
+        if (not isinstance(scene,list) or len(scene)!=2 or any(type(n)!=int for n in scene)
+                or not 1<=scene[0]<=255 or not 0<=scene[1]<=3):
+            raise ValueError("scene")
     if "reset" in s and (type(s["reset"]) != int or not 0 <= s["reset"] <= 255):
         raise ValueError("reset")
     if "monitor" in s:
@@ -80,6 +85,67 @@ def display_summary(samples):
             pixels*100/(1024*600*frames) if frames else None, slow, size, where)
 
 
+SCENES = ("切换中或配网页面", "冷启动 · WiFi 未开启", "预热 · WiFi 已关闭", "WiFi 已联网")
+WINDOW = 30
+SETTLE = 5
+
+
+def condition(s):
+    if "scene" not in s or "monitor" not in s:
+        return None, "旧数据 · 条件未知"
+    layout,radio = s["scene"]
+    mode,flags,_ = s["monitor"]
+    if layout != 1:
+        return None, "未识别的显示场景"
+    if not radio:
+        return None, SCENES[0]
+    if flags:
+        return None, "监控缓存异常"
+    if s["uptime"] < 30000000:
+        return None, "等待开机满 30 秒"
+    if "display" not in s or s["display"][8] < 0 or not s["display"][7]:
+        return None, "绘制缓冲配置缺测"
+    size,ext = s["display"][7:]
+    label = f"{SCENES[radio]} · {('普通','明细')[mode-1]} · 诊断页 1024×600 RGB888 180° · "
+    return (layout,radio,mode,size,ext), label + f"{'PSRAM' if ext else '内部'} {size} B"
+
+
+def resource_summary(samples):
+    result = {}
+    def stats(name,series,unit):
+        valid = len(series)==WINDOW
+        result[name+" 平均"] = [sum(series)/WINDOW if valid else None,unit]
+        result[name+" 峰值"] = [max(series) if valid else None,unit]
+    for core in range(2):
+        stats(f"CPU{core}",[s["cpu"][core]/10 for s in samples if s["cpu"][core]>=0],"%")
+    for key in ("ram","dma","psram"):
+        name = key.upper()
+        rows = [s[key] for s in samples if s[key][1]]
+        stats(name,[r[0] for r in rows],"B")
+        result[name+" 平均占用率"] = [sum(100*r[0]/r[1] for r in rows)/WINDOW if len(rows)==WINDOW else None,"%"]
+        result[name+" 最低空闲"] = [min(r[1]-r[0] for r in rows) if len(rows)==WINDOW else None,"B"]
+        result[name+" 最大连续块下限"] = [min(r[2] for r in rows) if len(rows)==WINDOW else None,"B"]
+    used,total,_ = samples[-1]["flash"]
+    result["Flash 固件"] = [used if total else None,"B"]
+    result["应用分区容量"] = [total or None,"B"]
+    result["应用分区占用"] = [100*used/total if total else None,"%"]
+    perf = display_summary(samples)
+    for i,(name,unit) in enumerate((("LVGL 帧率","FPS"),("屏幕刷新率","Hz"),("绘制","ms/帧"),
+                                     ("刷屏","ms/帧"),("刷新面积","%"),("慢帧","帧"))):
+        result[name] = [perf[i] if perf else None,unit]
+    return result
+
+
+def differences(current, previous):
+    changes = {}
+    for name,(value,unit) in current.items():
+        old = previous.get(name,(None,unit))[0]
+        delta = value-old if value is not None and old is not None else None
+        relative = 100*delta/old if delta is not None and old and unit!="%" else None
+        changes[name] = (old,value,delta,relative,unit)
+    return changes
+
+
 class Store:
     def __init__(self, history):
         self.history = history
@@ -87,6 +153,14 @@ class Store:
         self.db = history.db
         self.reset_capture()
         self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS baselines(
+                device TEXT, boot TEXT, firmware TEXT, image TEXT, profile TEXT, label TEXT,
+                received INTEGER, first_seq INTEGER, last_seq INTEGER, start_us INTEGER, end_us INTEGER,
+                summary TEXT, PRIMARY KEY(device,boot,image,profile));
+            CREATE INDEX IF NOT EXISTS baseline_lookup ON baselines(device,profile,received);
+            CREATE TABLE IF NOT EXISTS baseline_changes(
+                device TEXT, boot TEXT, profile TEXT, image TEXT, previous_boot TEXT,
+                previous_image TEXT, changes TEXT, PRIMARY KEY(device,boot,profile,image));
             CREATE TABLE IF NOT EXISTS faults(
                 device TEXT, boot TEXT, kind TEXT, received INTEGER, firmware TEXT, image TEXT,
                 reason TEXT, abnormal INTEGER, core INTEGER, registers TEXT, snapshot TEXT,
@@ -121,6 +195,8 @@ class Store:
 
     def reset_capture(self):
         self.latest = self.panic_id = self.dump_core = None
+        self.window = []
+        self.progress = "等待采样"
         self.panic_key = None
         self.sample_time = self.panic_time = 0
 
@@ -168,6 +244,52 @@ class Store:
                     self.db.execute("UPDATE faults SET registers=? WHERE event_id=? AND core=? AND registers IS NULL",
                                     (values,self.panic_id,self.dump_core))
 
+    def collect(self, s, received):
+        profile,label = condition(s)
+        if profile is None:
+            self.window.clear()
+            self.progress = label
+            return
+        key = (s["device"],s["boot"],s["image"],json.dumps(profile))
+        restart = ""
+        if self.window:
+            prev = self.window[-1]
+            if any(prev[k]!=s[k] for k in ("device","boot","firmware","image")) or condition(prev)[0]!=profile:
+                restart = " · 条件变化"
+            elif s["seq"]!=prev["seq"]+1 or not 800000 <= s["uptime"]-prev["uptime"] <= 1500000:
+                restart = " · 采样不连续"
+            elif prev["cursor"]!=s["cursor"]:
+                restart = " · 操作记录变化"
+            if restart:
+                self.window.clear()
+        if not self.window and self.db.execute("""SELECT 1 FROM baselines
+                WHERE device=? AND boot=? AND image=? AND profile=?""",key).fetchone():
+            self.progress = label+" · 已归档"
+            return
+        self.window.append(s)
+        count = len(self.window)-SETTLE
+        if count < WINDOW:
+            self.progress = label + restart + (f" · 稳定观察 {len(self.window)}/{SETTLE}" if count<=0
+                                     else f" · 采集 {count}/{WINDOW}")
+            return
+        rows = self.window[SETTLE:]
+        first = rows[0]
+        previous = self.db.execute("""SELECT boot,image,summary FROM baselines
+            WHERE device=? AND profile=? AND image<>? ORDER BY received DESC LIMIT 1""",
+            (s["device"],key[3],s["image"])).fetchone()
+        summary = resource_summary(rows)
+        self.db.execute("""INSERT INTO baselines
+            (device,boot,image,profile,firmware,label,received,first_seq,last_seq,start_us,end_us,summary)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",(*key,s["firmware"],label,received,first["seq"],
+            s["seq"],first["uptime"],s["uptime"],json.dumps(summary,ensure_ascii=False)))
+        if previous:
+            changes = differences(summary,json.loads(previous["summary"]))
+            self.db.execute("""INSERT INTO baseline_changes
+                (device,boot,image,profile,previous_boot,previous_image,changes) VALUES(?,?,?,?,?,?,?)""",
+                (*key,previous["boot"],previous["image"],json.dumps(changes,ensure_ascii=False)))
+        self.progress = label+" · 已归档"
+        self.window.clear()
+
     def save(self, sample, events, latency):
         check_sample(sample)
         identity = sample["device"],sample["boot"]
@@ -185,9 +307,12 @@ class Store:
                     (device,boot,kind,received,firmware,image,reason,abnormal)
                     VALUES(?,?,'reset',?,?,?,?,?)""",
                     (*identity,time.time_ns(),sample["firmware"],sample["image"],*reset_info(sample["reset"])))
-            self.db.execute("INSERT OR IGNORE INTO samples VALUES(?,?,?,?,?,?,?,?,?)",
+            received = time.time_ns()
+            inserted = self.db.execute("INSERT OR IGNORE INTO samples VALUES(?,?,?,?,?,?,?,?,?)",
                             (*identity,sample["seq"],sample["image"],sample["firmware"],sample["uptime"],
-                             time.time_ns(),latency,json.dumps(sample)))
+                             received,latency,json.dumps(sample)))
+            if inserted.rowcount:
+                self.collect(sample,received)
             self.db.execute("INSERT INTO receipts VALUES(?,?,?) ON CONFLICT(device,boot) DO UPDATE SET cursor=max(cursor,excluded.cursor)", (*identity,sample["cursor"]))
         self.latest = sample
         self.sample_time = time.monotonic()
@@ -373,6 +498,7 @@ class Client:
                     if now-last > 3:
                         identity = None
                         store.latest = None
+                        store.window.clear()
                     transmit(mode)
                     deadline,previous_mode = now+1,mode
                 pending.extend(link.read(min(2048,link.in_waiting or 1)))
@@ -401,6 +527,7 @@ class Client:
                                 store.db.execute("INSERT OR REPLACE INTO monitor_settings VALUES('port',?)",(port,))
                             verified = True
                         self.send("sample",(obj,errors))
+                        self.send("baseline",store.progress)
                     else:
                         self.send(kind,obj)
                 if len(pending)>2048:

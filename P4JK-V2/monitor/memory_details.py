@@ -126,6 +126,34 @@ def batches(db, key):
     return result, pending
 
 
+def baseline_tasks(db, record):
+    """Last complete task snapshot inside this exact detailed-mode window."""
+    if record is None or json.loads(record["profile"])[2]!=2:
+        return None
+    batches_by_time = {}
+    for us,payload in db.execute("""SELECT us,payload FROM task_parts WHERE device=? AND boot=?
+            AND us BETWEEN ? AND ? ORDER BY us DESC,part""",
+            (record["device"],record["boot"],record["start_us"],record["end_us"])):
+        batches_by_time.setdefault(us,[]).append(json.loads(payload))
+    complete = []
+    for parts in batches_by_time.values():
+        head = parts[0]
+        rows = [r for part in parts for r in part["rows"]]
+        if not head["flags"] and rows and len(rows)==head["total"]:
+            complete.append(dict(head,rows=rows))
+            if len(complete)==2:
+                break
+    if not complete:
+        return None
+    tasks = {}
+    for row in ranked(complete):
+        if row[1] is None:
+            continue
+        # Task IDs change across boots. Never pair ambiguous same-name tasks.
+        tasks[row[0]] = row if row[0] not in tasks else None
+    return tasks or None
+
+
 def ranked(snaps):
     new = snaps[0]
     prev = snaps[1] if len(snaps)>1 else None

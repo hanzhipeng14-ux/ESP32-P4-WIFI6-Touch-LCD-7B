@@ -35,6 +35,7 @@ Command pending{};
 View info{};
 Network *list = nullptr;
 bool running, stopping, ready, enabled;
+bool attempted, warmed;
 esp_err_t shutdown_result = ESP_OK;
 Demand manual;
 uint32_t session = 1;
@@ -419,6 +420,7 @@ void worker(void *)
         info.state = cleanup != ESP_OK ? "WiFi stop failed - reset required" :
                      result == ESP_OK ? "WiFi OFF" : "WiFi init failed - retry";
         shutdown_result = cleanup;
+        if (result == ESP_OK && cleanup == ESP_OK) warmed = true;
         if (cleanup != ESP_OK) enabled = false;
         stopping = running = false;
     }
@@ -444,6 +446,7 @@ esp_err_t acquire(Demand &client)
         client.session = session;
         ++users;
         if (running) return ESP_OK;
+        attempted = true;
         started = initialized = online = trying = save_pending = want = false;
         netif = nullptr;
         storage = 0;
@@ -515,6 +518,13 @@ View view(unsigned index)
     View result = info;
     result.manual = manual.session == session;
     result.shared = users > unsigned(result.manual);
+    // Only synchronized state is read here. An open settings page holds a shared demand.
+    result.baseline = Baseline::busy;
+    if (enabled && !stopping && !result.shared && pending.action == Action::idle) {
+        if (!running && !attempted) result.baseline = Baseline::cold;
+        else if (!running && warmed) result.baseline = Baseline::warm;
+        else if (running && ready && result.manual && info.ip[0]) result.baseline = Baseline::connected;
+    }
     if (index < info.count) result.selected = list[index];
     return result;
 }

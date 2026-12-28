@@ -8,6 +8,7 @@ struct Network {
     int8_t signal;
     uint8_t auth;
 };
+enum class Baseline : uint8_t { busy, cold, warm, connected };
 struct View {
     const char *state;
     const char *scan_status;
@@ -16,6 +17,7 @@ struct View {
     unsigned count, generation;
     Network selected;
     bool manual, shared;
+    Baseline baseline;
 };
 // One non-copyable token per APP/OTA client. Acquire schedules startup;
 // wait for view().ip before network I/O. Release only after closing sockets.

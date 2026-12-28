@@ -17,6 +17,130 @@ def sample(seq=1, image="1"*16, boot="0"*15+"1"):
                 psram=[3000,10000,6000],flash=[2000000,4194304,33554432],cursor=1)
 
 
+def measured(seq,boot="a",image="1",radio=1,mode=1,**fields):
+    obj = sample(seq,image*16,boot*16)
+    obj.update(scene=[1,radio],monitor=[mode,0,0],
+               display=[1000000,1,60,3000,2000,1024,0,153600,1])
+    obj.update(fields)
+    return obj
+
+
+class Baselines(unittest.TestCase):
+    def setUp(self):
+        self.history = History(":memory:")
+        self.db = self.history.db
+        self.addCleanup(self.db.close)
+        self.store = live.Store(self.history)
+
+    def feed(self,seqs,**kw):
+        for i in seqs:
+            self.store.save(measured(i,**kw),[],None)
+
+    def records(self):
+        return list(self.db.execute("SELECT * FROM baselines ORDER BY rowid"))
+
+    def test_archive(self):
+        self.feed(range(1,35))
+        self.feed([34])
+        self.assertFalse(self.records())
+        self.feed(range(35,80))
+        row, = self.records()
+        self.assertEqual((row["first_seq"],row["last_seq"]),(6,35))
+        self.feed(range(1,36),boot="b",image="2",radio=2)
+        self.feed(range(1,36),boot="c",image="3",mode=2)
+        self.feed(range(1,36),boot="d",image="4",device="123456789abc")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM baseline_changes").fetchone()[0],0)
+        self.feed(range(1,36),boot="e",image="5",ram=[11000,20000,8000],cpu=[260,-1])
+        change, = self.db.execute("SELECT * FROM baseline_changes")
+        self.assertEqual(change["previous_image"],"1"*16)
+        diff = json.loads(change["changes"])
+        self.assertEqual(diff["RAM 平均"][2:4],[1000,10])
+        self.assertEqual(diff["RAM 最低空闲"][1],9000)
+        self.assertEqual(diff["RAM 最大连续块下限"][1],8000)
+        self.assertEqual(diff["CPU0 平均"][2],3)
+        self.assertIsNone(diff["CPU1 峰值"][2])
+        self.assertEqual(diff["屏幕刷新率"][1],60)
+        self.assertEqual(diff["Flash 固件"][2],0)
+
+    def test_discontinuities(self):
+        self.feed(range(1,34))
+        self.feed(range(35,60))
+        self.feed(range(60,73),radio=0)
+        self.feed(range(73,95),radio=3)
+        self.feed(range(95,122),radio=3,mode=2)
+        self.feed(range(122,145),radio=3,mode=2,cursor=2)
+        self.store.reset_capture()
+        self.feed(range(145,165),radio=3,mode=2,cursor=2)
+        self.feed(range(165,185),boot="b",radio=3,mode=2,cursor=2)
+        self.assertFalse(self.records())
+        self.feed(range(185,200),boot="b",radio=3,mode=2,cursor=2)
+        self.assertEqual(self.records()[0]["first_seq"],170)
+
+    def test_unknown(self):
+        for i in range(1,40):
+            self.store.save(sample(i),[],None)
+        self.assertIn("条件未知",self.store.progress)
+        self.feed(range(1,40),scene=[2,1])
+        self.feed(range(40,80),monitor=[1,1,0])
+        self.assertFalse(self.records())
+        for bad in (True,[1,False],[1,4],[],[0,2]):
+            with self.assertRaises(ValueError):
+                live.check_sample(measured(1,scene=bad))
+
+    def test_profiles_and_time_gap(self):
+        self.feed(range(1,30),uptime=29000000)
+        self.assertIn("30 秒",self.store.progress)
+        self.feed(range(30,51))
+        self.feed([51],uptime=85000000)
+        self.feed(range(52,80))
+        self.assertFalse(self.records())
+        for i,(radio,mode) in enumerate(((1,1),(2,1),(3,1),(1,2),(2,2),(3,2))):
+            self.feed(range(80+i*35,115+i*35),radio=radio,mode=mode)
+        self.assertEqual(len({r["profile"] for r in self.records()}),6)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM baseline_changes").fetchone()[0],0)
+
+    def test_buffer_switch(self):
+        self.feed(range(1,34))
+        different = [1000000,2,60,2000,1000,1024,1,153600,0]
+        self.feed(range(34,68),display=different)
+        self.assertFalse(self.records())
+        self.feed([68],display=different)
+        self.assertEqual(self.records()[0]["first_seq"],39)
+        self.assertEqual(json.loads(self.records()[0]["summary"])["慢帧"][0],30)
+
+    def test_firmware_scene_frame(self):
+        import re
+        base = Path(__file__).resolve().parents[1]/"firmware/components"
+        src = (base/"v2_monitor/monitor.cpp").read_text(encoding="utf8")
+        body = src.split("void tick()",1)[1].split("snprintf(line, sizeof(line),",1)[1]
+        template,args = body.split("device, boot, app->version",1)
+        fmt = "".join(json.loads(x.strip().rstrip(",")) for x in template.strip().splitlines())
+        values = (["a"*12,"b"*16,"test","c"*16,1,1,31000000,-45,10,20] +
+                  [10,20,5]*4 + [0,1,1000000,1,60,10,20,40,0,153600,1] + [0]*6 + [1,0,0])
+        raw = (fmt.replace("%zu","%d").replace("%lld","%d") % tuple(values)).encode()
+        self.assertLess(len(raw),int(re.search(r"char line\[(\d+)\]",src.split("void tick()",1)[1])[1]))
+        self.assertIn("unsigned(radio.baseline)",args)
+        self.assertEqual(self.store.accept(b"@P4JK "+raw)[1]["scene"],[1,1])
+        header = (base/"v2_wifi/include/v2_wifi.hpp").read_text(encoding="utf8")
+        self.assertIn("{ busy, cold, warm, connected }",header)
+
+    def test_task_window(self):
+        self.feed(range(1,36),mode=2)
+        rec, = self.records()
+        task = ["main",1,0,2,1000,4096,768,0,120,200,100,80,20,2]
+        def put(us,total=1,flags=0):
+            live.memory_details.accept(self.db,dict(v=1,type="tasks",device=rec["device"],
+                boot=rec["boot"],us=us,total=total,offset=0,flags=flags,cost=1,
+                workspace=1024,fail=[0,0,0],rows=[task]))
+        put(rec["start_us"]-1)
+        put(rec["end_us"]+1)
+        put(rec["end_us"],2)
+        put(rec["end_us"]-1,flags=2)
+        self.assertIsNone(live.memory_details.baseline_tasks(self.db,rec))
+        put(rec["start_us"])
+        self.assertEqual(live.memory_details.baseline_tasks(self.db,rec)["main"][10],768)
+
+
 class Live(unittest.TestCase):
     def test_reset_history(self):
         h = History(":memory:")
@@ -321,6 +445,30 @@ class Live(unittest.TestCase):
         for button in head.winfo_children():
             if isinstance(button,ttk.Button) and button.cget("text") in ("版本对比","开机内存"):
                 button.invoke()
+        window = next(w for w in root.winfo_children() if isinstance(w,tk.Toplevel)
+                      and w.title().startswith("版本对比"))
+        bar = window.winfo_children()[0]
+        def click(text):
+            next(w for w in bar.winfo_children() if isinstance(w,ttk.Button)
+                 and w.cget("text")==text).invoke()
+        click("历史采样（含旧版）")
+        for boot,img in (("a","1"),("b","2")):
+            for i in range(1,36):
+                store.save(measured(i,boot,img),[],None)
+        click("刷新")
+        baseline = next(w for f in window.winfo_children() for w in f.winfo_children()
+                        if isinstance(w,ttk.Treeview))
+        self.assertEqual(len(baseline.get_children()),2)
+        baseline.selection_set(baseline.get_children())
+        baseline.event_generate("<<TreeviewSelect>>")
+        book = next(w for w in window.winfo_children() if isinstance(w,ttk.Notebook))
+        metrics = next(w for f in book.winfo_children()[0].winfo_children()
+                       for w in f.winfo_children() if isinstance(w,ttk.Treeview))
+        self.assertEqual(metrics.item(metrics.get_children()[0],"values")[3],"+0.00 个百分点")
+        baseline.selection_set(baseline.get_children()[-1])
+        baseline.event_generate("<<TreeviewSelect>>")
+        self.assertEqual(metrics.item(metrics.get_children()[0],"values")[1],"缺测")
+        window.destroy()
         tables = [w for win in root.winfo_children() if isinstance(win,tk.Toplevel)
                   for w in win.winfo_children() if isinstance(w,ttk.Treeview)]
         self.assertEqual([len(t.get_children()) for t in tables],[1,1,1])

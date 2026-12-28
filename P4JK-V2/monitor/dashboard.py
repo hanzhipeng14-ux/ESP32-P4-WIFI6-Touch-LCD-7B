@@ -8,7 +8,7 @@ import time
 import tkinter as tk
 from tkinter import ttk, messagebox
 
-from live import Client, Store, STAGES, ports, display_summary
+from live import Client, Store, STAGES, ports, display_summary, differences
 
 
 COLORS = ("#5ee6a7","#6fbaff","#ffcd60","#ff857c","#cb9aff","#5fe3ee","#fb93d2","#dce9fa")
@@ -179,6 +179,131 @@ def fault_window(root, db):
     return win
 
 
+def baseline_window(root,db,device,progress,legacy):
+    win = tk.Toplevel(root)
+    win.title("版本对比 · 纯净系统基准")
+    win.geometry("1120x720")
+    bar = ttk.Frame(win,padding=8)
+    bar.pack(fill="x")
+    devices = ttk.Combobox(bar,state="readonly",width=17)
+    profiles = ttk.Combobox(bar,state="readonly",width=55)
+    ttk.Label(bar,text="设备").pack(side="left")
+    devices.pack(side="left",padx=5)
+    devices.set(device or "")
+    ttk.Button(bar,text="历史采样（含旧版）",command=legacy).pack(side="right")
+    ttk.Button(bar,text="刷新",command=lambda:refresh()).pack(side="right")
+    profiles.pack(side="left",padx=5,fill="x",expand=True)
+    ttk.Label(win,textvariable=progress,padding=(10,3)).pack(anchor="w")
+    note = tk.StringVar(win)
+    ttk.Label(win,textvariable=note,padding=(10,3)).pack(anchor="w")
+
+    def grid(parent,labels,widths,height):
+        frame = ttk.Frame(parent)
+        frame.pack(fill="both",expand=True,padx=8,pady=4)
+        table = ttk.Treeview(frame,columns=labels,show="headings",height=height)
+        for label,width in zip(labels,widths):
+            table.heading(label,text=label)
+            table.column(label,width=width,minwidth=width,anchor="center")
+        scroll = ttk.Scrollbar(frame,command=table.yview)
+        across = ttk.Scrollbar(frame,orient="horizontal",command=table.xview)
+        table.configure(yscrollcommand=scroll.set,xscrollcommand=across.set)
+        across.pack(side="bottom",fill="x")
+        scroll.pack(side="right",fill="y")
+        table.pack(fill="both",expand=True)
+        return table
+
+    history_grid = grid(win,("归档时间","固件 / Git 标识","镜像","启动编号","采样序号","跨度 s"),
+                        (165,190,164,164,135,80),4)
+    book = ttk.Notebook(win)
+    book.pack(fill="both",expand=True,padx=8,pady=4)
+    resources,tasks = ttk.Frame(book),ttk.Frame(book)
+    book.add(resources,text="系统资源")
+    book.add(tasks,text="任务变化")
+    metrics = grid(resources,("指标","旧值","新值","新减旧","相对变化","单位"),
+                   (210,140,140,140,135,100),14)
+    ttk.Label(resources,text="DMA 已包含在 RAM 中。百分比差值用百分点。空闲量和最大连续块取窗口内采样最小值。").pack(anchor="w")
+    task_note = tk.StringVar(win)
+    ttk.Label(tasks,textvariable=task_note).pack(anchor="w")
+    task_grid = grid(tasks,("任务","状态","堆 B","RAM B","DMA B","PSRAM B","栈最低余 B","CPU %"),
+                     (145,85,190,165,165,190,135,120),12)
+    entries = {}
+    def number(value):
+        if value is None:
+            return "缺测"
+        return f"{value:,.2f}" if isinstance(value,float) else f"{value:,}"
+
+    def compare(*_):
+        metrics.delete(*metrics.get_children())
+        task_grid.delete(*task_grid.get_children())
+        task_note.set("")
+        selected = [entries[k] for k in history_grid.selection() if k in entries]
+        if not selected or len(selected)>2:
+            note.set("请选择一条基准，或按 Ctrl 选两条同条件记录。" if entries else
+                     "暂无正式基准。旧版条件未知，仍可查看历史采样。")
+            return
+        selected.sort(key=lambda r:r["received"],reverse=True)
+        new = selected[0]
+        old = selected[1] if len(selected)==2 else next((r for r in entries.values()
+            if r["received"]<new["received"] and r["image"]!=new["image"]),None)
+        previous = "旧 "+old["image"] if old else "暂无同条件上一版"
+        note.set(f"新 {new['image']}    {previous}    每组 30 条，按 Ctrl 可另选两条对比")
+        changes = differences(json.loads(new["summary"]),json.loads(old["summary"]) if old else {})
+        for name,(a,b,delta,pct,unit) in changes.items():
+            change = "—" if delta is None else f"{delta:+,.2f}" + (" 个百分点" if unit=="%" else "")
+            metrics.insert("","end",values=(name,number(a),number(b),change,
+                           "—" if pct is None else f"{pct:+.2f}%",unit))
+        before = memory_details.baseline_tasks(db,old)
+        after = memory_details.baseline_tasks(db,new)
+        if before is None and after is None:
+            task_note.set("缺测。请在明细模式下采集基准，窗口内需有完整任务快照。")
+            return
+        task_note.set("旧 → 新，取各窗口最后一份完整快照。单侧缺测不判定增减，CPU 需要两份完整快照。")
+        for name in sorted(set(before or {}) | set(after or {})):
+            a,b = (before or {}).get(name),(after or {}).get(name)
+            if any(group and name in group and group[name] is None for group in (before,after)):
+                task_grid.insert("","end",values=(name,"重名"))
+                continue
+            status = "缺对照" if before is None or after is None else "新增" if not a else "消失" if not b else "保留"
+            cells = [number(a[i] if a else None)+" → "+number(b[i] if b else None)
+                     for i in (2,4,5,6,10,12)]
+            task_grid.insert("","end",values=(name,status,*cells))
+
+    def refresh(*_,latest=False):
+        ids = [r[0] for r in db.execute("SELECT DISTINCT device FROM samples")]
+        devices.configure(values=ids)
+        if ids and devices.get() not in ids:
+            devices.current(0)
+        data = list(db.execute("SELECT * FROM baselines WHERE device=? ORDER BY received DESC",(devices.get(),)))
+        labels = list(dict.fromkeys(r["label"] for r in data))
+        profiles.configure(values=labels)
+        if not labels:
+            profiles.set("")
+        elif latest or profiles.get() not in labels:
+            profiles.current(0)
+        entries.clear()
+        history_grid.delete(*history_grid.get_children())
+        for r in data:
+            if r["label"]!=profiles.get():
+                continue
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S",time.localtime(r["received"]/1e9))
+            key = history_grid.insert("","end",values=(stamp,r["firmware"],r["image"],r["boot"],
+                   f"{r['first_seq']}–{r['last_seq']}",f"{(r['end_us']-r['start_us'])/1e6:.2f}"))
+            entries[key] = r
+        if entries:
+            history_grid.selection_set(next(iter(entries)))
+        compare()
+
+    def archived(*_):
+        refresh(latest=True)
+
+    devices.bind("<<ComboboxSelected>>",archived)
+    profiles.bind("<<ComboboxSelected>>",refresh)
+    history_grid.bind("<<TreeviewSelect>>",compare)
+    win.bind("<<BaselineReady>>",archived)
+    refresh()
+    return win
+
+
 def install(root, parent, history, path, on_events):
     store = Store(history)
     client = Client(path, type(history))
@@ -215,9 +340,16 @@ def install(root, parent, history, path, on_events):
     details = tk.StringVar(value="CPU0 绿色   CPU1 蓝色   ·   内存单位 KiB   ·   DMA 已包含在 RAM 中")
     tk.Label(parent,textvariable=details,bg="#101f30",fg="#c5d7e6",anchor="w").pack(fill="x",padx=18,pady=(4,0))
 
+    baseline_progress = tk.StringVar(root,value="等待实时采样")
+    version_windows = set()
     def show_versions():
+        win = baseline_window(root,history.db,session[0] if session else None,baseline_progress,legacy_versions)
+        version_windows.add(win)
+        win.bind("<Destroy>",lambda e: version_windows.discard(win) if e.widget is win else None,add="+")
+
+    def legacy_versions():
         win = tk.Toplevel(root)
-        win.title("固件资源对比")
+        win.title("历史采样 · 未按运行条件筛选")
         win.geometry("1130x550")
         ids = [r[0] for r in history.db.execute("SELECT DISTINCT device FROM samples")]
         select = ttk.Combobox(win,values=ids,state="readonly")
@@ -238,7 +370,7 @@ def install(root, parent, history, path, on_events):
             perf.column(key,width=width,anchor="center")
         perf.pack(fill="x",padx=10,pady=5)
         note = tk.StringVar()
-        ttk.Label(win,text="同次开机 30～90 秒内前 10 条。CPU 为百分比，存储为 KiB。请在相同负载下比较。").pack(pady=6)
+        ttk.Label(win,text="旧版条件未知。开机 30～90 秒内前 10 条，未区分负载，仅供参考。CPU 为百分比，存储为 KiB。").pack(pady=6)
         ttk.Label(win,textvariable=note).pack(pady=6)
         entries = {}
         def compare(*_):
@@ -330,6 +462,7 @@ def install(root, parent, history, path, on_events):
         nonlocal received
         received = 0
         client.cancel.set()
+        baseline_progress.set("已断开，未完成的基准将在重连后重新采集")
         state.set("已断开，保留上次读数")
 
     connect_btn = ttk.Button(head,text="连接",command=start,width=6)
@@ -401,13 +534,22 @@ def install(root, parent, history, path, on_events):
                     address.set(value)
                 elif kind=="state":
                     state.set(value)
+                    baseline_progress.set(value)
                     received = 0
                 elif kind=="stopped":
+                    baseline_progress.set("监控已停止，历史基准保留")
                     if client.cancel.is_set():
                         state.set("已断开，保留上次读数")
                     connect_btn.configure(state="normal")
                     address.configure(state="normal")
                     received = 0
+                elif kind=="baseline":
+                    text = "实时设备 "+(session[0] if session else "")+"    "+value
+                    if text!=baseline_progress.get():
+                        baseline_progress.set(text)
+                        if value.endswith("已归档"):
+                            for win in tuple(version_windows):
+                                win.event_generate("<<BaselineReady>>")
                 elif kind=="events":
                     on_events(*value)
                 elif kind=="sample":
@@ -423,6 +565,7 @@ def install(root, parent, history, path, on_events):
             messagebox.showerror("历史记录错误",str(error))
         if received and time.monotonic()-received>3:
             state.set("数据过期，等待重连")
+            baseline_progress.set("采样中断，等待重新采集")
         root.after(150,poll)
 
     def shutdown():
