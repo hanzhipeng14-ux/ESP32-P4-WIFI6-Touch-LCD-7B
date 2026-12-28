@@ -4,6 +4,8 @@
 
 ## 当前停在哪里
 
+2026-12-29 06:07 · 01.36 已按下方委派实现框架，未勾选。v2_system 的 v2_app.hpp/app.cpp 由单一协调者调用，四个静态槽，标识在本次启动内递增，清理失败保留槽位。未接入启动或业务。check_app.py、check_source.py、check_psram.py 静态检查通过。tests/check_app.py --emit 可输出包含 app_cases.cpp 的独立主机测试源码。未编译或刷写，后续获授权再执行 C++ 用例和实机验证。
+
 12 月 29 日 · **交给 GPT/Codex 的下一项任务：01.36 应用实例资源登记与统一挂起、恢复、结束机制**。只改固件框架层，不动系统模块。
 
 - 新增 `firmware/components/v2_system/include/v2_app.hpp` 及实现 `app.cpp`，只依赖 `v2_memory.hpp` 的 `Resources`/`Lease`；不改 `runtime.cpp`、`v2_runtime.hpp`、`v2_memory.*`。
