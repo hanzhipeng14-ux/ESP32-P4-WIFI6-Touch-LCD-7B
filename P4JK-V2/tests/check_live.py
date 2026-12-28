@@ -554,5 +554,51 @@ class Live(unittest.TestCase):
             with self.assertRaises(ValueError):
                 live.check_sample({**sample(),**bad})
 
+
+class Losses(unittest.TestCase):
+    def setUp(self):
+        self.history = History(":memory:")
+        self.db = self.history.db
+        self.addCleanup(self.db.close)
+        self.store = live.Store(self.history)
+
+    def rows(self):
+        return [tuple(r) for r in self.db.execute("SELECT kind,count,detail FROM losses ORDER BY kind")]
+
+    def test_gap_counted(self):
+        for i in (1,2,5):
+            self.store.save(measured(i,boot="a"),[],None)
+        self.assertEqual(self.rows(),[("gap",2,"累计 2 条 · 最近序号 3～4 共 2 条")])
+
+    def test_gap_same_boot_only(self):
+        self.store.save(measured(1,boot="a"),[],None)
+        self.store.save(measured(9,boot="b"),[],None)
+        self.assertEqual(self.rows(),[])
+
+    def test_gap_accumulates(self):
+        for i in (1,3,6):
+            self.store.save(measured(i,boot="a"),[],None)
+        kind,count,detail = self.rows()[0]
+        self.assertEqual((kind,count),("gap",3))
+        self.assertEqual(detail,"累计 3 条 · 最近序号 4～5 共 2 条")
+
+    def test_loss_classes(self):
+        self.store.loss_identity = ("000000000001","a"*16)
+        self.store.loss("invalid","无法解析的记录行")
+        self.store.loss("invalid","无法解析的记录行")
+        self.store.loss("overflow","缓冲超过 2048 字节，已丢弃")
+        self.store.loss("bogus","忽略")
+        self.assertEqual([(k,c) for k,c,_ in self.rows()],[("invalid",2),("overflow",1)])
+
+    def test_loss_without_session(self):
+        self.store.loss("invalid","无法解析的记录行")
+        self.assertEqual(self.rows(),[])
+
+    def test_gap_sets_session(self):
+        self.store.save(measured(1,boot="a"),[],None)
+        self.assertEqual(self.store.loss_identity,("000000000001","a"*16))
+        self.store.loss("overflow","缓冲超过 2048 字节，已丢弃")
+        self.assertEqual(self.rows(),[("overflow",1,"缓冲超过 2048 字节，已丢弃")])
+
 if __name__=="__main__":
     unittest.main()

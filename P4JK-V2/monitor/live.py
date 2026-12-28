@@ -23,6 +23,8 @@ RESET_NAMES = ("未知复位", "上电", "外部复位", "软件复位", "程序
 PANIC_WINDOW = 3.0
 WDT_WINDOW = 30.0
 LINK_WINDOW = 60.0
+# Loss classes are counted separately instead of one generic error counter.
+LOSS_KINDS = ("invalid","overflow","gap")
 
 
 def reset_info(code):
@@ -187,6 +189,10 @@ class Store:
                 PRIMARY KEY(device,boot));
             CREATE TABLE IF NOT EXISTS receipts(device TEXT, boot TEXT, cursor INTEGER,
                 PRIMARY KEY(device,boot));
+            CREATE TABLE IF NOT EXISTS losses(
+                device TEXT, boot TEXT, kind TEXT, received INTEGER, count INTEGER, detail TEXT,
+                PRIMARY KEY(device,boot,kind));
+            CREATE INDEX IF NOT EXISTS losses_time ON losses(received);
         """)
         # Existing databases keep their original rows and reset uniqueness.
         with self.db:
@@ -204,6 +210,26 @@ class Store:
         self.panic_key = None
         self.sample_time = self.panic_time = self.wdt_time = 0
         self.wdt_id = None
+        self.loss_identity = None
+
+    def loss(self, kind, detail):
+        # Count one loss of the given class for the current session.
+        identity = self.loss_identity
+        if identity is None or kind not in LOSS_KINDS:
+            return
+        with self.db:
+            self.db.execute("""INSERT INTO losses(device,boot,kind,received,count,detail)
+                VALUES(?,?,?,?,1,?)
+                ON CONFLICT(device,boot,kind) DO UPDATE SET
+                count=count+excluded.count, received=excluded.received, detail=excluded.detail""",
+                (*identity,kind,time.time_ns(),detail))
+
+    def gap(self, sample):
+        # A jump in seq means records were missed; attribute only to the same boot.
+        previous = self.latest
+        if not previous or (previous["device"],previous["boot"]) != (sample["device"],sample["boot"]):
+            return 0
+        return max(0, sample["seq"] - previous["seq"] - 1)
 
     def capture(self, raw):
         # Keep only known panic categories and addresses, never raw console text.
@@ -353,13 +379,27 @@ class Store:
                 if recent:
                     self.db.execute("UPDATE faults SET link_boot=? WHERE rowid=?", (sample["boot"],recent[0]))
             received = time.time_ns()
+            missed = self.gap(sample)
             inserted = self.db.execute("INSERT OR IGNORE INTO samples VALUES(?,?,?,?,?,?,?,?,?)",
                             (*identity,sample["seq"],sample["image"],sample["firmware"],sample["uptime"],
                              received,latency,json.dumps(sample)))
             if inserted.rowcount:
                 self.collect(sample,received)
+            if missed:
+                with self.db:
+                    total = self.db.execute("SELECT count FROM losses WHERE device=? AND boot=? AND kind='gap'",
+                                            identity).fetchone()
+                    total = (total[0] if total else 0) + missed
+                    self.db.execute("""INSERT INTO losses(device,boot,kind,received,count,detail)
+                        VALUES(?,?,'gap',?,?,?)
+                        ON CONFLICT(device,boot,kind) DO UPDATE SET
+                        count=excluded.count, received=excluded.received,
+                        detail=excluded.detail""",
+                        (*identity,received,total,
+                         f"累计 {total} 条 · 最近序号 {self.latest['seq']+1}～{sample['seq']-1} 共 {missed} 条"))
             self.db.execute("INSERT INTO receipts VALUES(?,?,?) ON CONFLICT(device,boot) DO UPDATE SET cursor=max(cursor,excluded.cursor)", (*identity,sample["cursor"]))
         self.latest = sample
+        self.loss_identity = identity
         self.sample_time = time.monotonic()
         self.panic_id = None
 
@@ -534,7 +574,7 @@ class Client:
             pending = bytearray()
             last = time.monotonic()
             verified = False
-            errors = 0
+            errors = {"invalid":0,"overflow":0}
             deadline = previous_mode = 0
             while not self.cancel.is_set() and not flash_active(lock):
                 mode = 2 if self.details.is_set() else 1
@@ -553,8 +593,9 @@ class Client:
                     try:
                         result = store.accept(raw)
                     except (ValueError,TypeError,OverflowError,RecursionError):
-                        errors += 1
-                        self.send("state",f"{port} 无效记录 {errors} 条，已跳过")
+                        errors["invalid"] += 1
+                        store.loss("invalid", "无法解析的记录行")
+                        self.send("state",f"{port} 无效记录 {errors['invalid']} 条，已跳过")
                         continue
                     if not result:
                         continue
@@ -571,14 +612,15 @@ class Client:
                                 store.db.execute("INSERT OR REPLACE INTO monitor_settings VALUES('usb',?)",(usb,))
                                 store.db.execute("INSERT OR REPLACE INTO monitor_settings VALUES('port',?)",(port,))
                             verified = True
-                        self.send("sample",(obj,errors))
+                        self.send("sample",(obj,dict(errors)))
                         self.send("baseline",store.progress)
                     else:
                         self.send(kind,obj)
                 if len(pending)>2048:
                     if b"@P4JK " in pending:
-                        errors += 1
-                        self.send("state","串口记录过长，已丢弃")
+                        errors["overflow"] += 1
+                        store.loss("overflow", "缓冲超过 2048 字节，已丢弃")
+                        self.send("state",f"{port} 串口记录过长，已丢弃 {errors['overflow']} 条")
                     pending.clear()
                 if time.monotonic()-last > 8:
                     raise TimeoutError("no sample")

@@ -63,6 +63,13 @@ def plot(graph, samples):
                 if 0 <= age <= 90:
                     points.extend([33+(w-42)*(90-age)/90,b-row[i]*(b-a)/limit])
         segment()
+    for j in range(1,len(samples)):
+        jump = samples[j]["uptime"] - samples[j-1]["uptime"]
+        if jump > 3000000 or samples[j]["seq"] != samples[j-1]["seq"]+1:
+            age = (samples[-1]["uptime"]-samples[j]["uptime"])/1e6
+            if 0 <= age <= 90:
+                x = 33+(w-42)*(90-age)/90
+                graph.create_line(x,top,x,height-12,fill="#c56b6b",dash=(2,3))
 
 
 def fmt(v):
@@ -327,6 +334,7 @@ def install(root, parent, history, path, on_events):
     session = None
     last = None
     received = 0
+    breaks = 0
     samples = deque(maxlen=90)
     head = tk.Frame(parent, bg="#101f30")
     head.pack(fill="x", padx=18, pady=(10,5))
@@ -503,10 +511,13 @@ def install(root, parent, history, path, on_events):
     ttk.Button(head,text="故障记录",command=lambda:fault_window(root,history.db)).pack(side="left",padx=5)
 
     def draw(s,errors):
-        nonlocal session,last,received
+        nonlocal session,last,received,breaks
         key = s["device"],s["boot"]
         gap = s["seq"] - last["seq"] - 1 if session == key and last else 0
-        if session != key or not received or time.monotonic()-received>3 or gap > 0:
+        stale = time.monotonic()-received>3
+        if session != key or not received or stale or gap > 0:
+            if samples:
+                breaks += 1
             samples.clear()
         session = key
         received = time.monotonic()
@@ -514,7 +525,8 @@ def install(root, parent, history, path, on_events):
         samples.append(s)
         mode, flags, unavailable = s.get("monitor",(0,0,0))
         label = ("旧版","普通","明细")[mode]
-        state.set(f"{address.get().upper()} 在线 921600 · {label}" + (f"  无效记录 {errors} 条" if errors else ""))
+        counts = sum(errors.values()) if isinstance(errors,dict) else errors
+        state.set(f"{address.get().upper()} 在线 921600 · {label}" + (f"  无效记录 {counts} 条" if counts else ""))
         if unavailable:
             missing = store.missing_events(key,unavailable)
             if missing:
@@ -525,6 +537,8 @@ def install(root, parent, history, path, on_events):
             state.set(state.get()+" · 明细缓存申请失败")
         if gap > 0:
             state.set(state.get() + f"  采样间隔 {gap} 个序号")
+        if breaks:
+            state.set(state.get() + f" · 趋势已分段 {breaks} 处")
         plot(graph,samples)
         stats = display_summary([s])
         if stats:
