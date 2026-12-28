@@ -7,6 +7,9 @@
 #include "esp_mac.h"
 #include "esp_timer.h"
 #include "freertos/task.h"
+#include "driver/uart.h"
+#include <fcntl.h>
+#include <unistd.h>
 #include <cstdio>
 #include <cstring>
 #include <cinttypes>
@@ -15,7 +18,10 @@ namespace v2::monitor {
 namespace {
 Events *source;
 char device[13], boot[17];
-uint32_t cursor, replay;
+uint32_t cursor;
+unsigned mode, requested_stages, degraded;
+int64_t heartbeat;
+bool receiver, synced;
 unsigned next_stage;
 int cpu[2]{-1,-1};
 
@@ -35,11 +41,75 @@ bool emit(const char *line)
     return true;
 }
 
+void change_mode(unsigned requested)
+{
+    if (mode == requested && !degraded) return;
+    degraded = 0;
+    if (requested == 0) {
+        details(false);
+        trace::enable(false);
+        monitor_display(false);
+        cursor = requested_stages = send_calls = send_us = 0;
+        synced = false;
+    } else {
+        if (!mode) monitor_display(true);
+        if (!trace::enable(true)) degraded |= 1;
+        if (!details(requested == 2)) degraded |= 2;
+    }
+    mode = requested;
+}
+
+// Fixed ASCII frame: @M1, mode, boot (16 hex), committed seq (8), missing stages (3), LF.
+// A zero boot discovers a session but cannot acknowledge events from another boot.
+void control(const char *p, int64_t now)
+{
+    if (memcmp(p, "@M1", 3) || p[3] < '0' || p[3] > '2') return;
+    uint32_t ack = 0, mask = 0;
+    for (unsigned i = 4; i < 31; ++i) {
+        const char c = p[i];
+        unsigned v;
+        if (c >= '0' && c <= '9') v = c - '0';
+        else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
+        else return;
+        if (i >= 28) mask = mask*16 + v;
+        else if (i >= 20) ack = ack*16 + v;
+    }
+    const bool match = !memcmp(p+4, boot, 16);
+    if (!match && memcmp(p+4, "0000000000000000", 16)) return;
+    if (mask >= (1U << unsigned(Stage::Count)) || ack > trace::head()) return;
+    heartbeat = now;
+    change_mode(unsigned(p[3]-'0'));
+    if (match && mode) {
+        synced = true;
+        cursor = ack;
+        requested_stages = mask;
+    }
+}
+
+void poll_control(int64_t now)
+{
+    static char frame[31];
+    static unsigned used;
+    char bytes[128];
+    const auto n = read(STDIN_FILENO, bytes, sizeof(bytes));
+    for (int i = 0; i < n; ++i) {
+        const char c = bytes[i];
+        if (c == '@') used = 0;
+        if (c == '\n') {
+            if (used == sizeof(frame)) control(frame, now);
+            used = 0;
+        } else if (used < sizeof(frame)) frame[used++] = c;
+        else used = 0;
+    }
+    if (mode && now - heartbeat >= 5000000) change_mode(0);
+}
+
 void stage_record(char *line, size_t size)
 {
     constexpr unsigned count = unsigned(Stage::Count);
     for (unsigned i = 0; i < count; ++i) {
         const unsigned index = next_stage++ % count;
+        if (!(requested_stages & (1U << index))) continue;
         BootMemory r{};
         if (!boot_memory(Stage(index), r)) continue;
         const int n = snprintf(line, size,
@@ -49,7 +119,9 @@ void stage_record(char *line, size_t size)
             unsigned(r.used[0]), unsigned(r.used[1]), unsigned(r.used[2]),
             unsigned(r.free[0]), unsigned(r.free[1]), unsigned(r.free[2]),
             unsigned(r.largest[0]), unsigned(r.largest[1]), unsigned(r.largest[2]));
-        if (n > 0 && size_t(n) < size) emit(line);
+        if (n > 0 && size_t(n) < size) {
+            if (emit(line)) requested_stages &= ~(1U << index);
+        }
         else ESP_LOGE("monitor", "Stage record too long");
         break;
     }
@@ -81,6 +153,11 @@ esp_err_t start(Resources &)
     if (err != ESP_OK) return err;
     for (int i = 0; i < 6; ++i) snprintf(device + i*2, 3, "%02x", unsigned(mac[i]));
     snprintf(boot, sizeof(boot), "%016" PRIx64, trace::boot_id());
+    // Use IDF's existing UART console FIFO. No driver task, DMA or RX ring.
+    const int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
+    receiver = flags >= 0 && fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK) == 0
+               && uart_set_baudrate(UART_NUM_0, 921600) == ESP_OK;
+    if (!receiver) ESP_LOGE("monitor", "UART control unavailable, monitoring disabled");
     return ESP_OK;
 }
 
@@ -89,6 +166,15 @@ void tick()
     static int64_t last;
     static uint32_t idle[2];
     const auto now = esp_timer_get_time();
+    if (now >= 30000000) checkpoint(Stage::Baseline);
+    if (receiver) poll_control(now);
+    if (!mode) { last = 0; return; }
+    if (!last) {
+        cpu[0] = cpu[1] = -1;
+        last = now;
+        for (int i = 0; i < 2; ++i) idle[i] = ulTaskGetIdleRunTimeCounterForCore(i);
+        return;
+    }
     for (int core = 0; core < 2; ++core) {
         uint32_t value = ulTaskGetIdleRunTimeCounterForCore(core);
         int64_t span = now - last;
@@ -99,23 +185,22 @@ void tick()
         idle[core] = value;
     }
     last = now;
-    if (now >= 30000000) checkpoint(Stage::Baseline);
     // Report the preceding complete send cycle, including its sample line.
     const unsigned previous_calls = send_calls, previous_us = send_us;
     send_calls = send_us = 0;
     char line[896];
-    // Bound console work. Replay buffered operations for late readers when idle.
-    if (event_record(cursor, line, sizeof(line))) {
-        event_record(cursor, line, sizeof(line));
-    } else if (cursor) {
-        if (replay >= cursor) replay = 0;
-        event_record(replay, line, sizeof(line));
+    if (synced) {
+        for (unsigned i = 0; i < 8; ++i) {
+            if (!event_record(cursor, line, sizeof(line))) break;
+        }
+        if (requested_stages) stage_record(line, sizeof(line));
     }
-    stage_record(line, sizeof(line));
-    task_record(device, boot, line, sizeof(line));
-    if (line[0]) emit(line);
-    block_record(device, boot, line, sizeof(line));
-    if (line[0]) emit(line);
+    if (mode == 2 && !(degraded & 2)) {
+        task_record(device, boot, line, sizeof(line));
+        if (line[0]) emit(line);
+        block_record(device, boot, line, sizeof(line));
+        if (line[0]) emit(line);
+    }
     auto s = source->read();
     auto radio = wifi::view(0);
     const auto &m = s.memory;
@@ -128,7 +213,7 @@ void tick()
         "\"image\":\"%s\",\"seq\":%u,\"uptime\":%lld,\"rssi\":%d,\"cpu\":[%d,%d],"
         "\"ram\":[%zu,%zu,%zu],\"dma\":[%zu,%zu,%zu],\"psram\":[%zu,%zu,%zu],"
         "\"flash\":[%zu,%zu,%u],\"cursor\":%u,"
-        "\"display\":[%u,%u,%d,%u,%u,%u,%u,%u,%d],\"timing\":[%u,%u,%u,%u,%u,%u]}",
+        "\"display\":[%u,%u,%d,%u,%u,%u,%u,%u,%d],\"timing\":[%u,%u,%u,%u,%u,%u],\"monitor\":[%u,%u,%u]}",
         device, boot, app->version, image, unsigned(s.sequence), (long long)s.uptime_us,
         radio.signal, cpu[0], cpu[1],
         m.internal.usage.used, m.internal.usage.total, m.internal.largest,
@@ -138,10 +223,11 @@ void tick()
         unsigned(perf.elapsed_us), unsigned(perf.frames), int(perf.syncs), unsigned(perf.draw_us),
         unsigned(perf.flush_us), unsigned(perf.pixels), unsigned(perf.slow), unsigned(perf.bytes),
         int(perf.external), unsigned(perf.handlers), unsigned(perf.handler_us),
-        unsigned(perf.touches), unsigned(perf.touch_us), previous_calls, previous_us);
+        unsigned(perf.touches), unsigned(perf.touch_us), previous_calls, previous_us,
+        mode, degraded, unsigned(trace::unavailable_through()));
     if (n > 0 && size_t(n) < sizeof(line)) emit(line);
     else ESP_LOGE("monitor", "Sample too long");
 }
 
-esp_err_t stop() { return ESP_OK; }
+esp_err_t stop() { change_mode(0); return ESP_OK; }
 }

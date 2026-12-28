@@ -231,8 +231,18 @@ def install(root, parent, history, path, on_events):
     ttk.Button(head,text="断开",command=disconnect,width=6).pack(side="left")
     ttk.Button(head,text="版本对比",command=show_versions).pack(side="left",padx=5)
 
-    ttk.Button(head, text="内存明细", command=lambda: memory_details.open_window(
-        root, history.db, lambda: session, STAGES, startup, show_versions)).pack(side="left", padx=5)
+    windows = set()
+    def open_details():
+        win = memory_details.open_window(root, history.db, lambda: session, STAGES, startup, show_versions)
+        windows.add(win)
+        client.details.set()
+        def closed(event):
+            if event.widget is win:
+                windows.discard(win)
+                if not windows:
+                    client.details.clear()
+        win.bind("<Destroy>",closed,add="+")
+    ttk.Button(head, text="内存明细", command=open_details).pack(side="left", padx=5)
     ttk.Button(head,text="开机内存",command=startup).pack(side="left",padx=5)
 
     def draw(s,errors):
@@ -245,7 +255,17 @@ def install(root, parent, history, path, on_events):
         received = time.monotonic()
         last = s
         samples.append(s)
-        state.set(f"{address.get().upper()} 在线  115200" + (f"  无效记录 {errors} 条" if errors else ""))
+        mode, flags, unavailable = s.get("monitor",(0,0,0))
+        label = ("旧版","普通","明细")[mode]
+        state.set(f"{address.get().upper()} 在线 921600 · {label}" + (f"  无效记录 {errors} 条" if errors else ""))
+        if unavailable:
+            missing = store.missing_events(key,unavailable)
+            if missing:
+                state.set(state.get()+f" · {missing} 条操作已无法补发")
+        if flags & 1:
+            state.set(state.get()+" · 操作缓存申请失败")
+        if flags & 2:
+            state.set(state.get()+" · 明细缓存申请失败")
         if gap > 0:
             state.set(state.get() + f"  采样间隔 {gap} 个序号")
         plot(graph,samples)
@@ -301,6 +321,9 @@ def install(root, parent, history, path, on_events):
     def shutdown():
         client.closing.set()
         client.cancel.set()
+        # Give the worker a bounded chance to send OFF before Tk exits.
+        if client.worker:
+            client.worker.join(timeout=.6)
         root.destroy()
     root.protocol("WM_DELETE_WINDOW",shutdown)
     start()

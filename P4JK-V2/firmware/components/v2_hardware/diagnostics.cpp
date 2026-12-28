@@ -129,12 +129,12 @@ void show_heap(Row &r, const HeapStats &h)
 esp_err_t read_touch(esp_lcd_touch_handle_t tp, esp_lcd_touch_point_data_t *points,
                      uint8_t *count, uint8_t capacity, void *)
 {
-    const auto start = esp_timer_get_time();
+    const auto start = monitoring_display() ? esp_timer_get_time() : 0;
     ++touch.reads;
     *count = 0;
     auto err = esp_lcd_touch_read_data(tp);
     if (err == ESP_OK) err = esp_lcd_touch_get_data(tp, points, count, capacity);
-    record_touch(uint32_t(esp_timer_get_time() - start));
+    if (start) record_touch(uint32_t(esp_timer_get_time() - start));
     touch.failed = err != ESP_OK;
     if (touch.failed) {
         *count = 0;

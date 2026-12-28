@@ -1,4 +1,4 @@
-"""Read-only COM telemetry. No commands, network sockets or credential handling."""
+"""COM telemetry with a bounded mode/receipt heartbeat. No network sockets."""
 from pathlib import Path
 import json
 import msvcrt
@@ -19,10 +19,15 @@ METRICS = ("cpu0", "cpu1", "ram", "dma", "psram", "flash")
 
 
 def check_sample(s):
-    if not isinstance(s, dict) or set(s) - {"display","timing"} != set(
+    if not isinstance(s, dict) or set(s) - {"display","timing","monitor"} != set(
         "v type device boot firmware image seq uptime rssi cpu ram dma psram flash cursor".split()
     ) or s["type"] != "sample" or s["v"] != 1:
         raise ValueError("sample")
+    if "monitor" in s:
+        info = s["monitor"]
+        if (type(info) is not list or len(info)!=3 or any(type(v)!=int for v in info)
+                or info[0] not in (1,2) or not 0<=info[1]<=3 or not 0<=info[2]<2**32):
+            raise ValueError("monitor")
     if "timing" in s:
         timing = s["timing"]
         if ("display" not in s or type(timing) is not list or len(timing)!=6 or
@@ -84,6 +89,8 @@ class Store:
                 device TEXT, boot TEXT, seq INTEGER, image TEXT, firmware TEXT, uptime INTEGER,
                 received INTEGER, latency REAL, payload TEXT, PRIMARY KEY(device,boot,seq));
             CREATE INDEX IF NOT EXISTS by_version ON samples(device,image,received);
+            CREATE TABLE IF NOT EXISTS confirmed(device TEXT, boot TEXT, seq INTEGER,
+                PRIMARY KEY(device,boot));
             CREATE TABLE IF NOT EXISTS receipts(device TEXT, boot TEXT, cursor INTEGER,
                 PRIMARY KEY(device,boot));
         """)
@@ -132,6 +139,37 @@ class Store:
                 result += (display_summary(samples) if len(samples)==10 else None,)
             yield result
 
+
+    def missing_events(self, identity, unavailable):
+        received = self.db.execute("""SELECT count(*) FROM operations
+            WHERE device=? AND boot=? AND seq<=?""",(*identity,unavailable)).fetchone()[0]
+        return unavailable-received
+
+    def control(self, mode, identity=None):
+        # Sample.cursor only says the device sent an event. Advance on durable
+        # operation rows, stopping at holes unless the ring reports eviction.
+        ack = missing = 0
+        boot = "0"*16
+        if identity:
+            boot = identity[1]
+            if mode:
+                row = self.db.execute("SELECT seq FROM confirmed WHERE device=? AND boot=?",identity).fetchone()
+                ack = prior = row[0] if row else 0
+                for seq,lost in self.db.execute(
+                        "SELECT seq,lost FROM operations WHERE device=? AND boot=? AND seq>? ORDER BY seq",
+                        (*identity,ack)):
+                    if seq-1-lost > ack:
+                        break
+                    ack = seq
+                if ack!=prior:
+                    with self.db:
+                        self.db.execute("INSERT OR REPLACE INTO confirmed VALUES(?,?,?)",(*identity,ack))
+                missing = (1<<len(STAGES))-1
+                for stage, in self.db.execute("SELECT stage FROM startup WHERE device=? AND boot=?",identity):
+                    missing &= ~(1<<stage)
+        if mode not in (0,1,2) or not re.fullmatch("[0-9a-f]{16}",boot) or not 0<=ack<2**32:
+            raise ValueError("invalid control")
+        return f"@M1{mode}{boot}{ack:08x}{missing:03x}\n".encode("ascii")
 
     def accept(self, raw):
         marker = b"@P4JK "
@@ -199,6 +237,7 @@ class Client:
         self.closing = threading.Event()
         self.cancel = threading.Event()
         self.worker = None
+        self.details = threading.Event()
 
     def send(self, kind, value):
         while not self.cancel.is_set() and not self.closing.is_set():
@@ -224,17 +263,30 @@ class Client:
         if flash_active(lock):
             return
         self.send("address",port)
-        link = serial.Serial(port=None,baudrate=115200,timeout=.15)
+        link = serial.Serial(port=None,baudrate=921600,timeout=.15,write_timeout=.25)
         link.dtr = link.rts = False
         link.port = port
         link.open()
+        identity = None
+        def transmit(mode):
+            packet = store.control(mode,identity)
+            if link.write(packet) != len(packet):
+                raise OSError("incomplete monitor command")
         try:
             self.send("state",port+" 已打开，等待 P4 数据")
             pending = bytearray()
             last = time.monotonic()
             verified = False
             errors = 0
+            deadline = previous_mode = 0
             while not self.cancel.is_set() and not flash_active(lock):
+                mode = 2 if self.details.is_set() else 1
+                now = time.monotonic()
+                if now>=deadline or mode!=previous_mode:
+                    if now-last > 3:
+                        identity = None
+                    transmit(mode)
+                    deadline,previous_mode = now+1,mode
                 pending.extend(link.read(min(2048,link.in_waiting or 1)))
                 while b"\n" in pending:
                     raw,_,rest = pending.partition(b"\n")
@@ -250,6 +302,9 @@ class Client:
                     kind,obj = result
                     if kind == "sample":
                         last = time.monotonic()
+                        if identity != (obj["device"],obj["boot"]):
+                            identity = obj["device"],obj["boot"]
+                            deadline = 0
                         if not verified:
                             usb = next((f"{e.vid}/{e.pid}/{e.serial_number}" for e in list_ports.comports()
                                         if e.device == port and e.serial_number), "")
@@ -268,7 +323,10 @@ class Client:
                 if time.monotonic()-last > 8:
                     raise TimeoutError("no sample")
         finally:
-            link.close()
+            try:
+                transmit(0)
+            finally:
+                link.close()
 
     def run(self, port):
         history = None

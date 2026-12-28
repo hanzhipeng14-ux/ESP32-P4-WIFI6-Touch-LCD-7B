@@ -6,6 +6,7 @@
 #include "esp_timer.h"
 #include <cstdio>
 #include <cstring>
+#include <new>
 
 namespace v2::monitor {
 namespace {
@@ -41,14 +42,20 @@ struct Batch {
     Failures errors;
 };
 // Reuse bounded external storage, so sampling does not allocate on the heap it observes.
-EXT_RAM_BSS_ATTR Snapshot scratch;
-EXT_RAM_BSS_ATTR Batch batch;
+struct Workspace {
+    Snapshot scratch;
+    Batch batch;
+    int64_t last_blocks;
+};
+Workspace *workspace;
 
 void capture(int64_t now)
 {
+    auto &batch = workspace->batch;
+    auto &scratch = workspace->scratch;
     memset(&batch, 0, sizeof(batch));
     batch.time = now;
-    static int64_t last_blocks;
+    auto &last_blocks = workspace->last_blocks;
     if (!watching) batch.flags |= 1;
     portENTER_CRITICAL(&guard);
     batch.errors = failures;
@@ -147,11 +154,28 @@ void capture(int64_t now)
 }
 }
 
+bool details(bool on)
+{
+    if (on && !workspace) {
+        void *mem = heap_caps_malloc(sizeof(Workspace), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!mem) return false;
+        workspace = new (mem) Workspace{};
+    } else if (!on && workspace) {
+        workspace->~Workspace();
+        heap_caps_free(workspace);
+        workspace = nullptr;
+    }
+    return true;
+}
+
 // Keep only snapshot-local row indices, region and size on the wire. Never
 // transmit addresses or payloads. Reuse scratch until the last part is sent.
 void block_record(const char *device, const char *boot, char *line, size_t size)
 {
     *line = 0;
+    if (!workspace) return;
+    auto &batch = workspace->batch;
+    auto &scratch = workspace->scratch;
     if (batch.block_pos >= batch.block_count) return;
     const int header = snprintf(line, size,
         "{\"v\":1,\"type\":\"blocks\",\"device\":\"%s\",\"boot\":\"%s\",\"us\":%lld,"
@@ -182,6 +206,8 @@ void watch_failures()
 void task_record(const char *device, const char *boot, char *line, size_t size)
 {
     *line = 0;
+    if (!workspace) return;
+    auto &batch = workspace->batch;
     if (batch.offset >= batch.count) {
         if (batch.block_pos < batch.block_count) return;
         const auto now = esp_timer_get_time();
@@ -193,7 +219,7 @@ void task_record(const char *device, const char *boot, char *line, size_t size)
         "\"total\":%u,\"offset\":%u,\"flags\":%u,\"cost\":%u,\"workspace\":%u,"
         "\"fail\":[%u,%u,%u],\"rows\":[",
         device, boot, (long long)batch.time, batch.count, batch.offset, batch.flags, batch.cost,
-        unsigned(sizeof(scratch)+sizeof(batch)), batch.errors.count, batch.errors.bytes, batch.errors.caps);
+        unsigned(sizeof(Workspace)), batch.errors.count, batch.errors.bytes, batch.errors.caps);
     if (used <= 0 || size_t(used)+4 >= size) { *line = 0; return; }
     for (unsigned k = 0; k < per_line && batch.offset < batch.count; ++k) {
         const auto &r = batch.rows[batch.offset];

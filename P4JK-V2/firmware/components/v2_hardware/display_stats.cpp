@@ -5,10 +5,13 @@
 #include "esp_attr.h"
 #include "freertos/FreeRTOS.h"
 #include "lvgl.h"
+#include <atomic>
 
 namespace {
 portMUX_TYPE gate = portMUX_INITIALIZER_UNLOCKED;
 uint32_t pulses;
+std::atomic<unsigned> active{0};
+static_assert(std::atomic<unsigned>::is_always_lock_free);
 bool connected;
 int64_t previous;
 v2::DisplayStats totals{};
@@ -20,6 +23,7 @@ Frame frame{};
 
 bool IRAM_ATTR sync_event(esp_lcd_panel_handle_t, esp_lcd_dpi_panel_event_data_t *, void *)
 {
+    if (!active.load(std::memory_order_relaxed)) return false;
     portENTER_CRITICAL_ISR(&gate);
     ++pulses;
     portEXIT_CRITICAL_ISR(&gate);
@@ -30,6 +34,7 @@ bool IRAM_ATTR sync_event(esp_lcd_panel_handle_t, esp_lcd_dpi_panel_event_data_t
 // the adapter flushes many strips. No frame is counted for an idle refresh.
 void observe(lv_event_t *e)
 {
+    if (!active.load(std::memory_order_relaxed)) { frame.start = 0; return; }
     const auto code = lv_event_get_code(e);
     if (code == LV_EVENT_RENDER_START) {
         frame = {};
@@ -98,6 +103,7 @@ extern "C" esp_err_t __wrap_esp_lcd_dpi_panel_register_event_callbacks(
 extern "C" uint32_t __real_lv_timer_handler(void);
 extern "C" uint32_t __wrap_lv_timer_handler(void)
 {
+    if (!active.load(std::memory_order_relaxed)) return __real_lv_timer_handler();
     const auto start = esp_timer_get_time();
     const auto delay = __real_lv_timer_handler();
     const auto elapsed = esp_timer_get_time() - start;
@@ -109,6 +115,15 @@ extern "C" uint32_t __wrap_lv_timer_handler(void)
 }
 
 namespace v2 {
+bool monitoring_display() { return active.load(std::memory_order_relaxed); }
+
+void monitor_display(bool on)
+{
+    active.store(0, std::memory_order_relaxed);
+    (void)display_stats();
+    active.store(on ? 1U : 0U, std::memory_order_relaxed);
+}
+
 void record_touch(uint32_t elapsed)
 {
     portENTER_CRITICAL(&gate);

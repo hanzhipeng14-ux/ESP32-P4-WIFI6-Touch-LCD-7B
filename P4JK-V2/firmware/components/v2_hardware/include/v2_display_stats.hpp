@@ -9,6 +9,8 @@ struct DisplayStats {
     int32_t external;
     uint32_t handlers, handler_us, touches, touch_us;
 };
+bool monitoring_display();
+void monitor_display(bool on);
 void record_touch(uint32_t elapsed);
 DisplayStats display_stats();
 }

@@ -45,6 +45,7 @@ class Live(unittest.TestCase):
             store.accept(b"@P4JK "+json.dumps(stage).encode())
             store.accept(b"@P4JK "+line().encode())
             self.assertEqual(store.accept(b"@P4JK "+json.dumps(obj).encode()),("sample",obj))
+        self.assertTrue(store.control(1,(obj["device"],obj["boot"])).endswith(b"000000011df\n"))
         for table in ("samples","operations","startup"):
             self.assertEqual(h.db.execute(f"SELECT count(*) FROM {table}").fetchone()[0],1)
         for invalid in (dict(stage,stage=100),dict(stage,extra="bad"),dict(obj,cpu=[9999,0])):
@@ -53,10 +54,41 @@ class Live(unittest.TestCase):
         with self.assertRaises(ValueError):
             store.save(obj,[json.loads(line(boot="2"*16))],5)
 
+    def test_heartbeat_and_durable_ack(self):
+        h = History(":memory:")
+        self.addCleanup(h.db.close)
+        store = live.Store(h)
+        s = sample()
+        key = s["device"],s["boot"]
+        self.assertEqual(store.control(1),b"@M11"+b"0"*27+b"\n")
+        store.save(dict(s,cursor=44,monitor=[1,0,44]),[],None)
+        self.assertEqual(store.control(2,key),b"@M12"+key[1].encode()+b"000000001ff\n")
+        h.ingest([line(2)])
+        self.assertTrue(store.control(1,key).endswith(b"000000001ff\n"))
+        h.ingest([line(1)])
+        self.assertTrue(store.control(1,key).endswith(b"000000021ff\n"))
+        self.assertEqual(store.missing_events(key,6),4)
+        h.ingest([line(7,lost=4)])
+        self.assertTrue(store.control(1,key).endswith(b"000000071ff\n"))
+        self.assertTrue(store.control(1,(key[0],"b"*16)).endswith(b"000000001ff\n"))
+        self.assertEqual(len(store.control(0,key)),32)
+        self.assertTrue(store.control(0,key).endswith(b"00000000000\n"))
+        for bad in ([3,0,1],[1,4,1],[2,0,-1],[True,1,1],[]):
+            with self.assertRaises(ValueError):
+                live.check_sample(dict(s,monitor=bad))
+
     def test_serial_release(self):
         opened,closed = threading.Event(),threading.Event()
+        sent = []
+        detail = threading.Event()
         class Fake:
+            def write(self,frame):
+                sent.append(frame)
+                if frame.startswith(b"@M12"):
+                    detail.set()
+                return len(frame)
             def __init__(self,**kw):
+                assert kw["baudrate"] == 921600
                 self.data = b"boot\r\n@P4JK "+json.dumps(sample()).encode()+b"\r\n"
                 self.in_waiting = 33
             def open(self):
@@ -79,11 +111,15 @@ class Live(unittest.TestCase):
                 self.assertEqual(client.notifications.get(timeout=2),("address","COM6"))
                 self.assertEqual(client.notifications.get(timeout=2)[0],"state")
                 self.assertEqual(client.notifications.get(timeout=2)[0],"sample")
+                self.assertTrue(sent[0].startswith(b"@M11"))
+                client.details.set()
+                self.assertTrue(detail.wait(2))
                 opened.clear()
                 with (Path(folder)/"flash-COM6.lock").open("a+b") as f:
                     f.seek(0)
                     live.msvcrt.locking(f.fileno(),live.msvcrt.LK_LOCK,1)
                     self.assertTrue(closed.wait(2))
+                    self.assertTrue(sent[-1].startswith(b"@M10"))
                     f.seek(1)
                     live.msvcrt.locking(f.fileno(),live.msvcrt.LK_LOCK,1)
                     self.assertFalse(opened.is_set())
@@ -171,7 +207,9 @@ class Live(unittest.TestCase):
         stage = dict(v=1,type="stage",device=obj["device"],boot=obj["boot"],stage=0,us=42,
                      used=[2,2,0],free=[8,6,16],largest=[5,5,16])
         store.accept(b"@P4JK "+json.dumps(stage).encode())
+        active = []
         def fake_start(client,port):
+            active.append(client)
             self.assertEqual(port,"COM6")
             client.send("sample",(obj,0))
             client.send("sample",(dict(obj,seq=2,uptime=obj["uptime"]+1000000),0))
@@ -194,6 +232,17 @@ class Live(unittest.TestCase):
         tables = [w for win in root.winfo_children() if isinstance(win,tk.Toplevel)
                   for w in win.winfo_children() if isinstance(w,ttk.Treeview)]
         self.assertEqual([len(t.get_children()) for t in tables],[1,1,1])
+        details = next(w for w in head.winfo_children() if isinstance(w,ttk.Button)
+                       and w.cget("text")=="内存明细")
+        with patch("static_memory.analyze",return_value=("test",{},[],{})):
+            details.invoke()
+            details.invoke()
+        windows = [w for w in root.winfo_children() if isinstance(w,tk.Toplevel) and "内存明细" in w.title()]
+        self.assertEqual(len(windows),2)
+        windows[0].destroy()
+        self.assertTrue(active[0].details.is_set())
+        windows[1].destroy()
+        self.assertFalse(active[0].details.is_set())
         self.assertFalse(errors,errors)
 
     def test_find_usb(self):

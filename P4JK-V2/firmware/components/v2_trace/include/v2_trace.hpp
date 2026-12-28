@@ -10,6 +10,7 @@ struct Operation {
     int64_t start;
     uint32_t id, parent;
     Snapshot before;
+    uint32_t generation;
 };
 Operation begin(Tag tag, uint32_t parent = 0);
 void finish(Operation &op, esp_err_t result, int32_t remaining = -1);
@@ -28,6 +29,9 @@ private:
 esp_err_t release_all(const char *app, Resources &owner, uint32_t parent);
 // Task context only. Cursor is the last acknowledged sequence; zero starts a session.
 // On success send one JSON line and advance the cursor only after durable receipt.
+bool enable(bool on);
+uint32_t head();
+uint32_t unavailable_through();
 uint64_t boot_id();
 esp_err_t next(uint32_t cursor, char *out, size_t capacity, uint32_t &sequence);
 }

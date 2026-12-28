@@ -7,6 +7,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include <cstdio>
+#include <new>
 #include <cinttypes>
 
 namespace v2::trace {
@@ -19,9 +20,9 @@ struct Event {
     int32_t result, remaining;
 };
 constexpr uint32_t capacity = 64;
-EXT_RAM_BSS_ATTR Event ring[capacity]{};
+Event *ring;
 portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
-uint32_t ids, written;
+uint32_t ids, written, floor_seq, generation;
 Snapshot snapshot()
 {
     return {int32_t(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
@@ -40,26 +41,65 @@ bool identifier(const char *s)
 }
 }
 
+// Only the main task changes mode. Writers use the same lock when
+// publishing so an in-flight operation cannot enter a later session.
+bool enable(bool on)
+{
+    if (on == (ring != nullptr)) return true;
+    Event *next_ring = nullptr;
+    if (on) {
+        void *storage = heap_caps_malloc(sizeof(Event)*capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!storage) return false;
+        next_ring = new (storage) Event[capacity]{};
+    }
+    portENTER_CRITICAL(&lock);
+    auto *previous = ring;
+    ring = next_ring;
+    floor_seq = written;
+    if (++generation == 0) ++generation;
+    portEXIT_CRITICAL(&lock);
+    heap_caps_free(previous);
+    return true;
+}
+
+uint32_t head()
+{
+    portENTER_CRITICAL(&lock);
+    const auto result = written;
+    portEXIT_CRITICAL(&lock);
+    return result;
+}
+
+uint32_t unavailable_through()
+{
+    portENTER_CRITICAL(&lock);
+    const auto result = written - floor_seq > capacity ? written - capacity : floor_seq;
+    portEXIT_CRITICAL(&lock);
+    return result;
+}
+
 Operation begin(Tag tag, uint32_t parent)
 {
     portENTER_CRITICAL(&lock);
     if (++ids == 0) ++ids;
     const auto id = ids;
+    const auto session = ring ? generation : 0;
     portEXIT_CRITICAL(&lock);
+    if (!session) return {tag, 0, id, parent, {}, 0};
     auto before = snapshot();
-    return {tag, esp_timer_get_time(), id, parent, before};
+    return {tag, esp_timer_get_time(), id, parent, before, session};
 }
 
 void finish(Operation &op, esp_err_t result, int32_t remaining)
 {
-    if (!op.id) return;
+    if (!op.id || !op.generation) { op.id = 0; return; }
     const auto end = esp_timer_get_time();
     const auto after = snapshot();
     Event event{op.tag, op.start, end, op.id, op.parent,
                 {op.before.ram - after.ram, op.before.dma - after.dma, op.before.psram - after.psram},
                 result, remaining};
     portENTER_CRITICAL(&lock);
-    ring[written++ % capacity] = event;
+    if (ring && op.generation == generation) ring[written++ % capacity] = event;
     portEXIT_CRITICAL(&lock);
     op.id = 0;
 }
@@ -85,11 +125,12 @@ esp_err_t next(uint32_t cursor, char *out, size_t size, uint32_t &sequence)
     *out = 0;
     portENTER_CRITICAL(&lock);
     const uint32_t head = written;
-    if (cursor >= head) {
+    if (!ring || cursor >= head || head == floor_seq) {
         portEXIT_CRITICAL(&lock);
-        return cursor == head ? ESP_ERR_NOT_FOUND : ESP_ERR_INVALID_STATE;
+        return cursor <= head ? ESP_ERR_NOT_FOUND : ESP_ERR_INVALID_STATE;
     }
-    const uint32_t pos = head - cursor > capacity ? head - capacity : cursor;
+    uint32_t pos = head - cursor > capacity ? head - capacity : cursor;
+    if (pos < floor_seq) pos = floor_seq;
     const Event e = ring[pos % capacity];
     portEXIT_CRITICAL(&lock);
     const auto version = esp_app_get_description()->version;
