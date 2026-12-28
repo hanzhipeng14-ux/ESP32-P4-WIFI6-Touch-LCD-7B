@@ -1,5 +1,5 @@
 """Incremental V2 build and application-only update for the factory layout."""
-from contextlib import redirect_stdout, redirect_stderr
+from contextlib import contextmanager, redirect_stdout, redirect_stderr
 from datetime import datetime
 from pathlib import Path
 import hashlib
@@ -51,6 +51,15 @@ def device_id(rom):
     return rom.read_mac()
 
 
+@contextmanager
+def timed(stage):
+    start = time.monotonic()
+    try:
+        yield
+    finally:
+        print(f"{stage}耗时 {time.monotonic() - start:.2f} 秒")
+
+
 def run(stamp):
     print(f"Checking ESP32-P4 on {PORT}")
     with esptool.detect_chip(PORT) as rom:
@@ -58,7 +67,7 @@ def run(stamp):
         esptool.reset_chip(rom)
     folder = ROOT / "output" / ("编译-" + stamp)
     print(f"Build stage: {folder}")
-    with subprocess.Popen(["python", "-B", "-u", "tools/build_v2.py", stamp],
+    with timed("编译"), subprocess.Popen(["python", "-B", "-u", "tools/build_v2.py", stamp],
                           cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           encoding="utf-8", errors="replace") as proc:
         for line in proc.stdout:
@@ -76,8 +85,10 @@ def run(stamp):
             raise RuntimeError("Device partition table differs. Flash cancelled.")
         images = [(APP, data)]
         print("Writing factory application only at 0x100000")
-        esptool.write_flash(esp, images)
-        esptool.verify_flash(esp, images)
+        with timed("刷写"):
+            esptool.write_flash(esp, images)
+        with timed("写后校验"):
+            esptool.verify_flash(esp, images)
         esptool.reset_chip(esp)
 
 
@@ -95,7 +106,14 @@ def main():
                 cache.mkdir(exist_ok=True)
                 with (cache / "flash-COM6.lock").open("a+b") as lock:
                     lock.seek(0)
-                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    try:
+                        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    except PermissionError:
+                        message = f"已有编译刷写任务正在运行（{PORT}）。本次未启动，请查看原窗口。"
+                        print(message)
+                        (out / "error.txt").write_text(message, encoding="utf-8")
+                        (out / "任务失败").touch(exist_ok=False)
+                        return 1
                     run(stamp)
                 print(f"Application verified, reset requested. Total {time.monotonic()-start:.1f}s")
                 stream.flush()
