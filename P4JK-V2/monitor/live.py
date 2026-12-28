@@ -16,13 +16,23 @@ CACHE = Path(__file__).resolve().parents[1] / ".cache"
 STAGES = ("app_main / PSRAM 就绪","LVGL 初始化","显示注册","触摸注册","面板就绪",
           "WiFi 启动前","WiFi 初始化后","首次获得 IP","开机 30 秒")
 METRICS = ("cpu0", "cpu1", "ram", "dma", "psram", "flash")
+RESET_NAMES = ("未知复位", "上电", "外部复位", "软件复位", "程序异常", "中断看门狗",
+               "任务看门狗", "其他看门狗", "深睡唤醒", "欠压", "SDIO 复位", "USB 复位",
+               "JTAG 复位", "eFuse 错误", "电源毛刺", "CPU 锁死")
+
+
+def reset_info(code):
+    name = RESET_NAMES[code] if code < len(RESET_NAMES) else "未知复位"
+    return f"{name} ({code})", code not in (1, 2, 3, 8, 10, 11, 12)
 
 
 def check_sample(s):
-    if not isinstance(s, dict) or set(s) - {"display","timing","monitor"} != set(
+    if not isinstance(s, dict) or set(s) - {"display","timing","monitor","reset"} != set(
         "v type device boot firmware image seq uptime rssi cpu ram dma psram flash cursor".split()
     ) or s["type"] != "sample" or s["v"] != 1:
         raise ValueError("sample")
+    if "reset" in s and (type(s["reset"]) != int or not 0 <= s["reset"] <= 255):
+        raise ValueError("reset")
     if "monitor" in s:
         info = s["monitor"]
         if (type(info) is not list or len(info)!=3 or any(type(v)!=int for v in info)
@@ -73,7 +83,13 @@ class Store:
         self.history = history
         history.db.execute("PRAGMA journal_mode=WAL")
         self.db = history.db
+        self.reset_capture()
         self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS faults(
+                device TEXT, boot TEXT, kind TEXT, received INTEGER, firmware TEXT, image TEXT,
+                reason TEXT, abnormal INTEGER, core INTEGER, registers TEXT, snapshot TEXT,
+                UNIQUE(device,boot,kind));
+            CREATE INDEX IF NOT EXISTS faults_time ON faults(received);
             CREATE INDEX IF NOT EXISTS op_filters ON operations(device,boot,app,module,action);
             CREATE TABLE IF NOT EXISTS monitor_settings(name TEXT PRIMARY KEY,value TEXT);
             CREATE TABLE IF NOT EXISTS block_parts(
@@ -95,6 +111,46 @@ class Store:
                 PRIMARY KEY(device,boot));
         """)
 
+    def reset_capture(self):
+        self.latest = self.panic_id = self.dump_core = None
+
+    def capture(self, raw):
+        # Keep only known panic categories and addresses, never raw console text.
+        header = re.search(rb"Guru Meditation Error:\s*Core\s+([01])\s+panic'ed\s*\(([^)\r\n]{1,160})\)", raw)
+        abort = re.search(rb"abort\(\) was called at PC (0x[0-9a-fA-F]{1,8}) on core ([01])\b", raw)
+        if header or abort:
+            core = int(header[1] if header else abort[2])
+            reason = "程序异常" if header else "abort " + abort[1].decode()
+            category = header[2].lower() if header else b""
+            for token, label in ((b"interrupt wdt", "中断看门狗"), (b"task wdt", "任务看门狗"),
+                                 (b"stack overflow", "栈溢出"), (b"illegal instruction", "非法指令"),
+                                 (b"load access fault", "读取异常"), (b"store access fault", "写入异常")):
+                if token in category:
+                    reason = label
+                    break
+            s = self.latest or {}
+            with self.db:
+                row = self.db.execute("""INSERT OR IGNORE INTO faults
+                    (device,boot,kind,received,firmware,image,reason,abnormal,core,snapshot)
+                    VALUES(?,?,'panic',?,?,?,?,1,?,?)""",
+                    (s.get("device"),s.get("boot"),time.time_ns(),s.get("firmware"),s.get("image"),
+                     reason,core,json.dumps(s) if s else None))
+                self.panic_id = row.lastrowid if row.rowcount else None
+            self.dump_core = core
+        elif b"Rebooting..." in raw or b"ESP-ROM:" in raw:
+            self.reset_capture()
+        elif self.panic_id is not None:
+            dump = re.search(rb"Core\s+([01]) register dump:", raw)
+            if dump:
+                self.dump_core = int(dump[1])
+            regs = re.search(rb"MEPC\s*:\s*(0x[\da-fA-F]{8})\s+RA\s*:\s*(0x[\da-fA-F]{8})"
+                             rb"\s+SP\s*:\s*(0x[\da-fA-F]{8})\b", raw)
+            if regs:
+                values = "  ".join(f"{k}={v.decode()}" for k,v in zip(("MEPC","RA","SP"),regs.groups()))
+                with self.db:
+                    self.db.execute("UPDATE faults SET registers=? WHERE rowid=? AND core=? AND registers IS NULL",
+                                    (values,self.panic_id,self.dump_core))
+
     def save(self, sample, events, latency):
         check_sample(sample)
         identity = sample["device"],sample["boot"]
@@ -106,10 +162,18 @@ class Store:
         if events:
             self.history.ingest(json.dumps(e) for e in events)
         with self.db:
+            if "reset" in sample and (not self.latest or self.latest["boot"] != sample["boot"]
+                                      or self.latest["device"] != sample["device"] or "reset" not in self.latest):
+                self.db.execute("""INSERT OR IGNORE INTO faults
+                    (device,boot,kind,received,firmware,image,reason,abnormal)
+                    VALUES(?,?,'reset',?,?,?,?,?)""",
+                    (*identity,time.time_ns(),sample["firmware"],sample["image"],*reset_info(sample["reset"])))
             self.db.execute("INSERT OR IGNORE INTO samples VALUES(?,?,?,?,?,?,?,?,?)",
                             (*identity,sample["seq"],sample["image"],sample["firmware"],sample["uptime"],
                              time.time_ns(),latency,json.dumps(sample)))
             self.db.execute("INSERT INTO receipts VALUES(?,?,?) ON CONFLICT(device,boot) DO UPDATE SET cursor=max(cursor,excluded.cursor)", (*identity,sample["cursor"]))
+        self.latest = sample
+        self.panic_id = None
 
     def cursor(self, device, boot):
         row = self.db.execute("SELECT cursor FROM receipts WHERE device=? AND boot=?", (device,boot)).fetchone()
@@ -174,6 +238,7 @@ class Store:
     def accept(self, raw):
         marker = b"@P4JK "
         if marker not in raw:
+            self.capture(raw)
             return None
         obj = json.loads(raw.split(marker,1)[1])
         if not isinstance(obj,dict):
@@ -267,6 +332,7 @@ class Client:
         link.dtr = link.rts = False
         link.port = port
         link.open()
+        store.reset_capture()
         identity = None
         def transmit(mode):
             packet = store.control(mode,identity)
@@ -285,6 +351,7 @@ class Client:
                 if now>=deadline or mode!=previous_mode:
                     if now-last > 3:
                         identity = None
+                        store.latest = None
                     transmit(mode)
                     deadline,previous_mode = now+1,mode
                 pending.extend(link.read(min(2048,link.in_waiting or 1)))

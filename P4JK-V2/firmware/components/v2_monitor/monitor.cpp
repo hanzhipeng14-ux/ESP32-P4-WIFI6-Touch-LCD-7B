@@ -5,6 +5,7 @@
 #include "esp_app_desc.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/task.h"
 #include "driver/uart.h"
@@ -219,11 +220,11 @@ void tick()
     for (int i = 0; i < 8; ++i) snprintf(image + 2*i, 3, "%02x", unsigned(app->app_elf_sha256[i]));
     const int n = snprintf(line, sizeof(line),
         "{\"v\":1,\"type\":\"sample\",\"device\":\"%s\",\"boot\":\"%s\",\"firmware\":\"%s\","
-        "\"image\":\"%s\",\"seq\":%u,\"uptime\":%lld,\"rssi\":%d,\"cpu\":[%d,%d],"
+        "\"image\":\"%s\",\"reset\":%u,\"seq\":%u,\"uptime\":%lld,\"rssi\":%d,\"cpu\":[%d,%d],"
         "\"ram\":[%zu,%zu,%zu],\"dma\":[%zu,%zu,%zu],\"psram\":[%zu,%zu,%zu],"
         "\"flash\":[%zu,%zu,%u],\"cursor\":%u,"
         "\"display\":[%u,%u,%d,%u,%u,%u,%u,%u,%d],\"timing\":[%u,%u,%u,%u,%u,%u],\"monitor\":[%u,%u,%u]}",
-        device, boot, app->version, image, unsigned(s.sequence), (long long)s.uptime_us,
+        device, boot, app->version, image, unsigned(esp_reset_reason()), unsigned(s.sequence), (long long)s.uptime_us,
         radio.signal, int(s.cpu[0]), int(s.cpu[1]),
         m.internal.usage.used, m.internal.usage.total, m.internal.largest,
         m.internal_dma.usage.used, m.internal_dma.usage.total, m.internal_dma.largest,

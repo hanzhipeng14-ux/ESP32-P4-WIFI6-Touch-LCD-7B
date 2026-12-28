@@ -73,6 +73,103 @@ def buffer_label(stats):
     return "未采集" if not stats or stats[7]<0 else f"{'PSRAM' if stats[7] else 'RAM'} {stats[6]/1024:g} KiB"
 
 
+def fault_window(root, db):
+    win = tk.Toplevel(root)
+    win.title("故障记录 · PC 本地时间")
+    bar = ttk.Frame(win, padding=8)
+    bar.pack(fill="x")
+    device = ttk.Combobox(bar, state="readonly", width=16)
+    version = ttk.Combobox(bar, state="readonly", width=35)
+    abnormal = tk.BooleanVar(win)
+    for title, box in (("设备",device), ("固件 / 镜像",version)):
+        ttk.Label(bar,text=title).pack(side="left")
+        box.pack(side="left",padx=5)
+    columns = (("接收时间",165),("设备",125),("固件",140),("事件",80),
+               ("原因",165),("核心",60),("末次采样秒",100))
+    detail = tk.StringVar(win)
+    ttk.Label(win,textvariable=detail,justify="left",padding=10).pack(side="bottom",fill="x")
+    table = ttk.Treeview(win, columns=list(range(len(columns))), show="headings",
+                         height=13, selectmode="browse")
+    for i,(title,width) in enumerate(columns):
+        table.heading(i,text=title)
+        table.column(i,width=width,anchor="center")
+    scroll = ttk.Scrollbar(win,command=table.yview)
+    table.configure(yscrollcommand=scroll.set)
+    scroll.pack(side="right",fill="y")
+    table.pack(fill="both",expand=True)
+    rows = {}
+    offset = 0
+
+    def describe(*_):
+        row = rows.get(table.focus())
+        if row is None:
+            return
+        lines = [f"启动编号 {row['boot'] or '未知'}    镜像 {row['image'] or '未知'}"]
+        if row["kind"] == "reset":
+            lines.append("本次启动报告的复位原因。接收时间为首次收到该启动采样的时间。")
+        else:
+            lines.append(row["registers"] or "未收到故障核心寄存器")
+            if row["snapshot"]:
+                s = json.loads(row["snapshot"])
+                cpu = ["缺测" if v < 0 else f"{v/10:.1f}%" for v in s["cpu"]]
+                lines.append(f"最近采样 #{s['seq']}    CPU0 {cpu[0]}    CPU1 {cpu[1]}    " +
+                             "    ".join(f"{k.upper()} {s[k][0]:,} B" for k in ("ram","dma","psram")))
+                perf = display_summary([s])
+                if perf:
+                    hz = "缺测" if perf[1] is None else f"{perf[1]:.1f} Hz"
+                    lines.append(f"LVGL {perf[0]:.1f} FPS    屏幕 {hz}    慢帧 {perf[5]}")
+                else:
+                    lines.append("显示指标缺测")
+            else:
+                lines.append("未收到同一连接的有效采样，无法确定设备及运行时长。")
+        detail.set("\n".join(lines))
+
+    def refresh(*_, delta=0):
+        nonlocal offset
+        offset = max(0,offset+delta) if delta else 0
+        for box,expr in ((device,"device"),(version,"firmware || ' / ' || image")):
+            options = ["全部"] + [r[0] for r in db.execute(
+                f"SELECT DISTINCT {expr} FROM faults WHERE device IS NOT NULL ORDER BY 1")]
+            box.configure(values=options)
+            if box.get() not in options:
+                box.current(0)
+        result = list(db.execute("""SELECT rowid,* FROM faults WHERE
+            (?='全部' OR device=?) AND (?='全部' OR firmware || ' / ' || image=?)
+            AND abnormal>=? ORDER BY received DESC,rowid DESC LIMIT 101 OFFSET ?""",
+            (device.get(),device.get(),version.get(),version.get(),int(abnormal.get()),offset)))
+        older.configure(state="normal" if len(result)>100 else "disabled")
+        newer.configure(state="normal" if offset else "disabled")
+        rows.clear()
+        table.delete(*table.get_children())
+        detail.set("暂无匹配记录")
+        for row in result[:100]:
+            key = str(row["rowid"])
+            rows[key] = row
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S",time.localtime(row["received"]/1e9))
+            uptime = json.loads(row["snapshot"])["uptime"]/1e6 if row["snapshot"] else None
+            table.insert("", "end", iid=key, values=(stamp,row["device"] or "未知",
+                row["firmware"] or "未知","崩溃" if row["kind"]=="panic" else "启动",
+                row["reason"],"—" if row["core"] is None else f"CPU{row['core']}",
+                "—" if uptime is None else f"{uptime:.3f}"))
+        if rows:
+            first = next(iter(rows))
+            table.focus(first)
+            table.selection_set(first)
+            describe()
+
+    table.bind("<<TreeviewSelect>>",describe)
+    for box in (device,version):
+        box.bind("<<ComboboxSelected>>",refresh)
+    ttk.Checkbutton(bar,text="仅异常",variable=abnormal,command=refresh).pack(side="left")
+    ttk.Button(bar,text="刷新",width=6,command=refresh).pack(side="left")
+    newer = ttk.Button(bar,text="上页",width=6,command=lambda:refresh(delta=-100))
+    older = ttk.Button(bar,text="下页",width=6,command=lambda:refresh(delta=100))
+    newer.pack(side="left")
+    older.pack(side="left")
+    refresh()
+    return win
+
+
 def install(root, parent, history, path, on_events):
     store = Store(history)
     client = Client(path, type(history))
@@ -244,6 +341,7 @@ def install(root, parent, history, path, on_events):
         win.bind("<Destroy>",closed,add="+")
     ttk.Button(head, text="内存明细", command=open_details).pack(side="left", padx=5)
     ttk.Button(head,text="开机内存",command=startup).pack(side="left",padx=5)
+    ttk.Button(head,text="故障记录",command=lambda:fault_window(root,history.db)).pack(side="left",padx=5)
 
     def draw(s,errors):
         nonlocal session,last,received

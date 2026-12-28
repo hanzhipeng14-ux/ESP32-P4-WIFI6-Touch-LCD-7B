@@ -18,6 +18,52 @@ def sample(seq=1, image="1"*16, boot="0"*15+"1"):
 
 
 class Live(unittest.TestCase):
+    def test_reset_history(self):
+        h = History(":memory:")
+        self.addCleanup(h.db.close)
+        store = live.Store(h)
+        store.save(sample(),[],None)
+        self.assertEqual(h.db.execute("SELECT count(*) FROM faults").fetchone()[0],0)
+        for code in (-1,256,True,None,"5"):
+            with self.assertRaises(ValueError):
+                store.save(dict(sample(),reset=code),[],None)
+        for code in (1,3,5,6,9,255):
+            for seq in (1,2):
+                s = dict(sample(seq,boot=f"{code:016x}"),reset=code)
+                live.Store(h).accept(b"@P4JK "+json.dumps(s).encode())
+        rows = list(h.db.execute("SELECT reason,abnormal FROM faults ORDER BY rowid"))
+        self.assertEqual([r[1] for r in rows],[0,0,1,1,1,1])
+        self.assertEqual(rows[2][0],"中断看门狗 (5)")
+
+    def test_panic_summary(self):
+        h = History(":memory:")
+        self.addCleanup(h.db.close)
+        store = live.Store(h)
+        panic = b"Guru Meditation Error: Core  1 panic'ed (Interrupt wdt timeout on CPU1)."
+        for seq in (1,2):
+            store.save(sample(seq),[],None)
+        store.accept(b"\xff"+panic)
+        store.accept(b"Core  0 register dump:")
+        store.accept(b"MEPC : 0x00000000 RA : 0x00000000 SP : 0x00000000")
+        store.accept(b"Core  1 register dump:")
+        store.accept(b"MEPC : 0x4ff274d2 RA : 0x4ff274c0 SP : 0x4ff3f7e0")
+        store.accept(panic)
+        row, = h.db.execute("SELECT * FROM faults")
+        self.assertEqual((row["reason"],row["core"]),("中断看门狗",1))
+        self.assertIn("SP=0x4ff3f7e0",row["registers"])
+        self.assertEqual(json.loads(row["snapshot"]),sample(2))
+        store.accept(b"Rebooting...")
+        store.accept(b"Guru Meditation Error: Core 0 panic'ed (private text).")
+        orphan, = h.db.execute("SELECT * FROM faults WHERE device IS NULL")
+        self.assertIsNone(orphan["snapshot"])
+        self.assertEqual(orphan["reason"],"程序异常")
+        store.reset_capture()
+        store.accept(b"MEPC : 0x00000000 RA : 0x00000000 SP : 0x00000000")
+        self.assertIsNone(h.db.execute("SELECT registers FROM faults WHERE device IS NULL").fetchone()[0])
+        store.accept(b"abort() was called at PC 0x40012345 on core 0")
+        abort = h.db.execute("SELECT core,reason FROM faults ORDER BY rowid DESC LIMIT 1").fetchone()
+        self.assertEqual(tuple(abort),(0,"abort 0x40012345"))
+
     def test_baseline_and_resume(self):
         history = History(":memory:")
         self.addCleanup(history.db.close)
@@ -232,6 +278,19 @@ class Live(unittest.TestCase):
         tables = [w for win in root.winfo_children() if isinstance(win,tk.Toplevel)
                   for w in win.winfo_children() if isinstance(w,ttk.Treeview)]
         self.assertEqual([len(t.get_children()) for t in tables],[1,1,1])
+        store.save(dict(obj,seq=2,reset=1),[],None)
+        store.accept(b"Guru Meditation Error: Core  1 panic'ed (Interrupt wdt timeout on CPU1).")
+        next(w for w in head.winfo_children() if isinstance(w,ttk.Button)
+             and w.cget("text")=="故障记录").invoke()
+        faults = next(w for w in root.winfo_children() if isinstance(w,tk.Toplevel)
+                      and w.title().startswith("故障记录"))
+        table = next(w for w in faults.winfo_children() if isinstance(w,ttk.Treeview))
+        self.assertEqual(len(table.get_children()),2)
+        next(w for w in faults.winfo_children()[0].winfo_children()
+             if isinstance(w,ttk.Checkbutton)).invoke()
+        self.assertEqual(len(table.get_children()),1)
+        self.assertIn("CPU1",table.item(table.focus(),"values"))
+        faults.destroy()
         details = next(w for w in head.winfo_children() if isinstance(w,ttk.Button)
                        and w.cget("text")=="内存明细")
         with patch("static_memory.analyze",return_value=("test",{},[],{})):
