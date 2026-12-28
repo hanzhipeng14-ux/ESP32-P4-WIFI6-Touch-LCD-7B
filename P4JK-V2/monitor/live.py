@@ -21,6 +21,8 @@ RESET_NAMES = ("未知复位", "上电", "外部复位", "软件复位", "程序
                "任务看门狗", "其他看门狗", "深睡唤醒", "欠压", "SDIO 复位", "USB 复位",
                "JTAG 复位", "eFuse 错误", "电源毛刺", "CPU 锁死")
 PANIC_WINDOW = 3.0
+WDT_WINDOW = 30.0
+LINK_WINDOW = 60.0
 
 
 def reset_info(code):
@@ -189,8 +191,10 @@ class Store:
         # Existing databases keep their original rows and reset uniqueness.
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            if not any(r[1]=="event_id" for r in self.db.execute("PRAGMA table_info(faults)")):
-                self.db.execute("ALTER TABLE faults ADD COLUMN event_id TEXT")
+            columns = {r[1] for r in self.db.execute("PRAGMA table_info(faults)")}
+            for name in ("event_id","detail","link_boot"):
+                if name not in columns:
+                    self.db.execute(f"ALTER TABLE faults ADD COLUMN {name} TEXT")
             self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS panic_event ON faults(event_id)")
 
     def reset_capture(self):
@@ -198,7 +202,8 @@ class Store:
         self.window = []
         self.progress = "等待采样"
         self.panic_key = None
-        self.sample_time = self.panic_time = 0
+        self.sample_time = self.panic_time = self.wdt_time = 0
+        self.wdt_id = None
 
     def capture(self, raw):
         # Keep only known panic categories and addresses, never raw console text.
@@ -212,8 +217,10 @@ class Store:
             reason = "程序异常" if header else "abort " + abort[1].decode()
             category = header[2].lower() if header else b""
             for token, label in ((b"interrupt wdt", "中断看门狗"), (b"task wdt", "任务看门狗"),
-                                 (b"stack overflow", "栈溢出"), (b"illegal instruction", "非法指令"),
-                                 (b"load access fault", "读取异常"), (b"store access fault", "写入异常")):
+                                 (b"stack overflow", "栈溢出"), (b"stack protection", "栈溢出"),
+                                 (b"illegal instruction", "非法指令"), (b"load access fault", "读取异常"),
+                                 (b"store access fault", "写入异常"), (b"double exception", "CPU 锁死"),
+                                 (b"unhandled debug", "调试异常"), (b"cache error", "缓存异常")):
                 if token in category:
                     reason = label
                     break
@@ -232,7 +239,36 @@ class Store:
             self.panic_id, self.panic_key, self.panic_time = event_id, key, now
             self.latest = None
             self.dump_core = core
-        elif self.panic_id is not None and now-self.panic_time < PANIC_WINDOW:
+            self.wdt_id = None
+            return
+        wdt_header = re.search(rb"Task watchdog got triggered\.", raw)
+        wdt_task = re.search(rb" - ([\w.-]{1,32}) \(CPU ([01](?:/1)?)\)", raw)
+        if wdt_header:
+            # Non-fatal TWDT warning. No boot ID in this line either.
+            if self.wdt_id and now-self.wdt_time < WDT_WINDOW:
+                self.wdt_time = now
+                return
+            event_id = uuid.uuid4().hex
+            s = self.latest if now-self.sample_time < PANIC_WINDOW else None
+            with self.db:
+                self.db.execute("""INSERT INTO faults
+                    (event_id,kind,received,reason,abnormal,snapshot)
+                    VALUES(?,'wdt',?,'任务看门狗告警',1,?)""",
+                    (event_id,time.time_ns(),json.dumps(s) if s else None))
+            self.wdt_id, self.wdt_time = event_id, now
+            self.panic_id = None
+            return
+        if wdt_task and self.wdt_id and now-self.wdt_time < WDT_WINDOW:
+            self.wdt_time = now
+            item = f"{wdt_task[1].decode()} (CPU {wdt_task[2].decode()})"
+            with self.db:
+                row = self.db.execute("SELECT detail FROM faults WHERE event_id=?", (self.wdt_id,)).fetchone()
+                old = row[0] if row and row[0] else ""
+                if item not in old.split(", "):
+                    self.db.execute("UPDATE faults SET detail=? WHERE event_id=?",
+                                    (", ".join(x for x in (old, item) if x), self.wdt_id))
+            return
+        if self.panic_id is not None and now-self.panic_time < PANIC_WINDOW:
             dump = re.search(rb"Core\s+([01]) register dump:", raw)
             if dump:
                 self.dump_core = int(dump[1])
@@ -301,12 +337,21 @@ class Store:
         if events:
             self.history.ingest(json.dumps(e) for e in events)
         with self.db:
+            reset_reason, reset_abnormal = reset_info(sample["reset"]) if "reset" in sample else (None, False)
             if "reset" in sample and (not self.latest or self.latest["boot"] != sample["boot"]
                                       or self.latest["device"] != sample["device"] or "reset" not in self.latest):
                 self.db.execute("""INSERT OR IGNORE INTO faults
                     (device,boot,kind,received,firmware,image,reason,abnormal)
                     VALUES(?,?,'reset',?,?,?,?,?)""",
-                    (*identity,time.time_ns(),sample["firmware"],sample["image"],*reset_info(sample["reset"])))
+                    (*identity,time.time_ns(),sample["firmware"],sample["image"],reset_reason,reset_abnormal))
+            if reset_abnormal:
+                # Later evidence only: attach the most recent unlinked crash/warning event to this boot.
+                recent = self.db.execute("""SELECT rowid FROM faults
+                    WHERE kind IN ('panic','wdt') AND link_boot IS NULL AND received>=?
+                    AND (device IS NULL OR device=?) ORDER BY received DESC,rowid DESC LIMIT 1""",
+                    (time.time_ns()-int(LINK_WINDOW*1e9),sample["device"])).fetchone()
+                if recent:
+                    self.db.execute("UPDATE faults SET link_boot=? WHERE rowid=?", (sample["boot"],recent[0]))
             received = time.time_ns()
             inserted = self.db.execute("INSERT OR IGNORE INTO samples VALUES(?,?,?,?,?,?,?,?,?)",
                             (*identity,sample["seq"],sample["image"],sample["firmware"],sample["uptime"],

@@ -3,6 +3,32 @@ import json
 import re
 import queue
 import threading
+import time
+import uuid
+
+
+def record_alloc(db, obj):
+    count, size, caps = obj["fail"]
+    if not count or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='faults'").fetchone():
+        return
+    row = db.execute("""SELECT rowid,reason FROM faults WHERE kind='alloc' AND device=? AND boot=?
+        ORDER BY received DESC LIMIT 1""", (obj["device"], obj["boot"])).fetchone()
+    old = 0
+    if row and row[1]:
+        match = re.search(r"(\d+) 次", row[1])
+        old = int(match[1]) if match else 0
+    if count <= old:
+        return
+    detail = f"累计 {count} 次 · 最近 {size} B / 0x{caps:x}"
+    reason = f"分配失败 {count} 次"
+    if row:
+        db.execute("UPDATE faults SET received=?,reason=?,detail=? WHERE rowid=?",
+                   (time.time_ns(), reason, detail, row[0]))
+    else:
+        db.execute("""INSERT INTO faults
+            (event_id,device,boot,kind,received,reason,abnormal,detail)
+            VALUES(?,?,?,?,?,?,1,?)""",
+            (uuid.uuid4().hex, obj["device"], obj["boot"], "alloc", time.time_ns(), reason, detail))
 
 
 def accept(db, obj):
@@ -40,6 +66,7 @@ def accept(db, obj):
                     or start == pos or start < pos + len(rows) and pos < start + len(part["rows"])):
                 raise ValueError("conflicting task packet")
         db.execute("INSERT INTO task_parts VALUES(?,?,?,?,?)", (*key, pos, json.dumps(obj)))
+        record_alloc(db, obj)
 
 
 def accept_blocks(db, obj):

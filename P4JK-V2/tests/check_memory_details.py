@@ -47,6 +47,26 @@ class Details(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.send(dict(self.packet,**bad))
 
+    def test_alloc_fault(self):
+        self.send(self.packet)
+        self.assertFalse(self.db.execute("SELECT 1 FROM faults WHERE kind='alloc'").fetchone())
+        self.send(dict(self.packet,us=2000,fail=[1,64,0x20]))
+        row, = self.db.execute("SELECT device,boot,reason,detail,abnormal FROM faults WHERE kind='alloc'")
+        self.assertEqual((row["device"],row["boot"],row["abnormal"]),(self.key[0],self.key[1],1))
+        self.assertIn("1 次",row["reason"])
+        self.assertIn("64 B",row["detail"])
+        self.send(dict(self.packet,us=3000,fail=[1,64,0x20]))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM faults WHERE kind='alloc'").fetchone()[0],1)
+        self.send(dict(self.packet,us=4000,fail=[2,128,0x8]))
+        row, = self.db.execute("SELECT reason,detail FROM faults WHERE kind='alloc'")
+        self.assertIn("2 次",row["reason"])
+        self.assertIn("128 B",row["detail"])
+
+    def test_alloc_invalid(self):
+        self.send(self.packet)
+        self.send(dict(self.packet,us=2000,fail=[0,0,0]))
+        self.assertFalse(self.db.execute("SELECT 1 FROM faults WHERE kind='alloc'").fetchone())
+
     def test_blocks(self):
         self.assertFalse(md.block_rows(self.db,self.key)[1])
         pkt = dict(v=1,type="blocks",device=self.key[0],boot=self.key[1],us=1000,

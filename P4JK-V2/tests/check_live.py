@@ -234,6 +234,49 @@ class Live(unittest.TestCase):
         store.accept(b"abort() was called at PC 0x40012345 on core 0")
         self.assertEqual(tuple(h.db.execute("SELECT count(*),count(event_id) FROM faults").fetchone()),(3,1))
 
+    def test_task_wdt_and_link(self):
+        h = History(":memory:")
+        self.addCleanup(h.db.close)
+        store = live.Store(h)
+        store.save(sample(1),[],None)
+        line1 = b"E (1234) task_wdt: Task watchdog got triggered. The following tasks/users did not reset the watchdog in time:"
+        with patch("live.time.monotonic",return_value=100) as clock:
+            store.accept(line1)
+            store.accept(b"E (1234) task_wdt:  - main (CPU 0)")
+            store.accept(b"E (1234) task_wdt:  - idle1 (CPU 1)")
+            clock.return_value = 110
+            store.accept(line1)
+        row, = h.db.execute("SELECT * FROM faults WHERE kind='wdt'")
+        self.assertEqual(row["reason"],"任务看门狗告警")
+        self.assertIn("main (CPU 0)",row["detail"])
+        self.assertIn("idle1 (CPU 1)",row["detail"])
+        self.assertEqual(json.loads(row["snapshot"]),sample(1))
+        self.assertIsNone(row["core"])
+        self.assertIsNone(row["boot"])
+        store.save(dict(sample(2,boot="a"*16),reset=5),[],None)
+        linked = h.db.execute("SELECT link_boot FROM faults WHERE kind='wdt'").fetchone()[0]
+        self.assertEqual(linked,"a"*16)
+        store.save(dict(sample(1,boot="b"*16),reset=1),[],None)
+        self.assertEqual(h.db.execute("SELECT count(*) FROM faults WHERE link_boot IS NOT NULL").fetchone()[0],1)
+
+    def test_panic_link_and_types(self):
+        h = History(":memory:")
+        self.addCleanup(h.db.close)
+        store = live.Store(h)
+        store.save(sample(1),[],None)
+        with patch("live.time.monotonic",return_value=100):
+            store.accept(b"Guru Meditation Error: Core  0 panic'ed (Unhandled debug exception).")
+            store.accept(b"Rebooting...")
+            store.accept(b"Guru Meditation Error: Core  0 panic'ed (Double exception).")
+            store.accept(b"Rebooting...")
+            store.accept(b"Guru Meditation Error: Core  0 panic'ed (Cache error).")
+        rows = list(h.db.execute("SELECT reason FROM faults WHERE kind='panic' ORDER BY rowid"))
+        self.assertEqual([r[0] for r in rows],["调试异常","CPU 锁死","缓存异常"])
+        store.save(dict(sample(2,boot="c"*16),reset=4),[],None)
+        link = h.db.execute("SELECT link_boot FROM faults WHERE reason='缓存异常'").fetchone()[0]
+        self.assertEqual(link,"c"*16)
+        self.assertEqual(h.db.execute("SELECT count(*) FROM faults WHERE link_boot IS NOT NULL").fetchone()[0],1)
+
     def test_baseline_and_resume(self):
         history = History(":memory:")
         self.addCleanup(history.db.close)
