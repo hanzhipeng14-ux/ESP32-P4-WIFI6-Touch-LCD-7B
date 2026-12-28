@@ -25,7 +25,6 @@ hardware = components / "v2_hardware"
 check(manifest(main) == {
     "idf": ">=6.0,<6.1",
     "espressif/brookesia_lib_utils": "0.8.5",
-    "espressif/brookesia_gui_lvgl": "0.8.5",
 }, "Review IDF/Brookesia versions")
 check(manifest(hardware) == {
     "waveshare/esp32_p4_wifi6_touch_lcd_7b": "3.0.1",
@@ -65,4 +64,15 @@ check("bsp_display_start_with_config(&config)" in page and
 check(page.index("owner.track(page_lease") < page.index("owner.track(timer_lease"),
       "Timer must unwind before page")
 check("lv_timer_delete(" in page and "lv_obj_delete(" in page, "Missing page cleanup")
+wifi = read(components/"v2_wifi/wifi.cpp")
+boot = wifi.split("esp_err_t start(Resources &)",1)[1].split("esp_err_t acquire(",1)[0]
+check("xTaskCreate" not in boot and "esp_hosted_init" not in boot and "esp_wifi_start" not in boot,
+      "Radio must remain off during boot")
+check(wifi.index("esp_hosted_init()") < wifi.index("esp_wifi_init(&cfg)") <
+      wifi.index("esp_wifi_stop()") < wifi.index("esp_wifi_deinit()") <
+      wifi.index("esp_hosted_deinit()"), "Review transport ownership order")
+check("if (--users == 0)" in wifi and "if (client.session != session) return;" in wifi,
+      "Review last-user stop and stale lease protection")
+check("include(components/v2_wifi/hosted.cmake)" in read(root/"CMakeLists.txt"),
+      "Hosted must not start from its constructor")
 print("PASS: manifest declarations, target, display defaults, sources, local headers, entry and cleanup markers")

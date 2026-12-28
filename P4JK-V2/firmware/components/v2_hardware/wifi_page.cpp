@@ -12,6 +12,7 @@ lv_timer_t *timer;
 char digits[65];
 unsigned index_ap, generation;
 bool first_scan;
+wifi::Demand settings;
 uint32_t instance, scan_parent;
 trace::Operation lifetime{};
 Resources owner;
@@ -134,6 +135,11 @@ void key(lv_event_t *)
             return message("WiFi busy or unavailable");
         }
         clear_digits();
+        // An explicit Connect/Retry keeps the association after leaving settings.
+        if (action == Action::join || action == Action::reconnect) {
+            event.result = wifi::set_manual(true);
+            if (event.result != ESP_OK) return message("Cannot keep WiFi on");
+        }
         message("Request sent");
     }
 }
@@ -164,6 +170,7 @@ void close_wifi()
     timer = nullptr;
     panel = password = nullptr;
     selected = {};
+    wifi::release(settings);
     trace::finish(lifetime, ESP_OK);
 }
 
@@ -220,6 +227,11 @@ void open_wifi(lv_event_t *)
         timer = nullptr;
         close_wifi();
         return;
+    }
+    open.result = wifi::acquire(settings);
+    if (open.result != ESP_OK) {
+        first_scan = false;
+        message("WiFi unavailable - go back and retry");
     }
     refresh(nullptr);
 }

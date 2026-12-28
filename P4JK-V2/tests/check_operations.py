@@ -66,7 +66,14 @@ class Operations(unittest.TestCase):
         self.assertEqual(len(keys), len(actions))
         self.assertEqual([event for k,event in zip(keys,actions) if k.isdigit()], ["input"]*10)
         self.assertIn("trace::release_all", page)
-        self.assertIn("*count && !wifi_visible()", (components / "v2_hardware/diagnostics.cpp").read_text("utf-8"))
+        diagnostics = (components / "v2_hardware/diagnostics.cpp").read_text("utf-8")
+        for token in ("Touch test","lv_indev_get_point","touch_text","show_touch","touch.presses"):
+            self.assertNotIn(token,diagnostics)
+        self.assertIn("esp_lcd_touch_get_data",diagnostics)
+        self.assertIn("record_touch",diagnostics)
+        self.assertIn("wifi::acquire(settings)",page)
+        self.assertIn("wifi::release(settings)",page)
+        self.assertIn("wifi::set_manual(enable)",diagnostics)
 
 
 if __name__ == "__main__":

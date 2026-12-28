@@ -25,20 +25,14 @@ struct Row {
     unsigned last;
 };
 EXT_RAM_BSS_ATTR Row rows[5]{};
-lv_obj_t *touch_info = nullptr, *dot = nullptr;
 lv_indev_t *input = nullptr;
-EXT_RAM_BSS_ATTR char touch_text[128];
-struct TouchStats {
-    unsigned reads, errors, presses;
-    uint16_t x, y;
-    bool seen, failed, hooked;
-} touch{};
 lv_obj_t *clock_label = nullptr;
 lv_obj_t *cores[2]{}, *com_label = nullptr;
 EXT_RAM_BSS_ATTR char core_text[2][20], com_text[16];
-lv_obj_t *status = nullptr, *radio_status = nullptr;
+lv_obj_t *status = nullptr, *radio_status = nullptr, *power_label = nullptr;
+bool manual_shown;
 EXT_RAM_BSS_ATTR char radio_text[72];
-EXT_RAM_BSS_ATTR char clock_text[96], status_text[64];
+EXT_RAM_BSS_ATTR char clock_text[96];
 lv_timer_t *refresh = nullptr;
 Lease page_lease{}, timer_lease{};
 bool attempted = false;
@@ -132,44 +126,12 @@ esp_err_t read_touch(esp_lcd_touch_handle_t tp, esp_lcd_touch_point_data_t *poin
                      uint8_t *count, uint8_t capacity, void *)
 {
     const auto start = monitoring_display() ? esp_timer_get_time() : 0;
-    ++touch.reads;
     *count = 0;
     auto err = esp_lcd_touch_read_data(tp);
     if (err == ESP_OK) err = esp_lcd_touch_get_data(tp, points, count, capacity);
     if (start) record_touch(uint32_t(esp_timer_get_time() - start));
-    touch.failed = err != ESP_OK;
-    if (touch.failed) {
-        *count = 0;
-        if (++touch.errors == 1) ESP_LOGE("page", "GT911: %s", esp_err_to_name(err));
-    } else if (*count && !wifi_visible()) {
-        touch.seen = true;
-        touch.x = points[0].x;
-        touch.y = points[0].y;
-    }
+    if (err != ESP_OK) *count = 0;
     return err;
-}
-
-void show_touch()
-{
-    const char *state = !input ? "NO INPUT" : !touch.hooked ? "NO PROBE" :
-                        !touch.reads ? "WAIT" : touch.failed ? "ERROR" : "OK";
-    if (touch.seen)
-        update(touch_info, touch_text, "GT911 %s   Reads %u   Errors %u   XY %u,%u   LVGL taps %u",
-               state, touch.reads, touch.errors, unsigned(touch.x), unsigned(touch.y), touch.presses);
-    else
-        update(touch_info, touch_text, "GT911 %s   Reads %u   Errors %u   XY --   LVGL taps %u",
-               state, touch.reads, touch.errors, touch.presses);
-}
-
-void pressed(lv_event_t *)
-{
-    if (wifi_visible()) return;
-    ++touch.presses;
-    lv_point_t point{};
-    lv_indev_get_point(input, &point);
-    lv_obj_set_pos(dot, point.x - 8, point.y - 8);
-    lv_obj_remove_flag(dot, LV_OBJ_FLAG_HIDDEN);
-    show_touch();
 }
 
 void draw(lv_timer_t *)
@@ -177,7 +139,6 @@ void draw(lv_timer_t *)
     if (wifi_visible()) return;
     const auto s = channel.read();
     if (!s.sequence || s.sequence == rendered) return;
-    show_touch();
     if (!rendered) {
         Row &chip = rows[3], &r = rows[4];
         const auto &f = s.memory.flash;
@@ -200,9 +161,13 @@ void draw(lv_timer_t *)
         }
     }
     const auto radio = wifi::view(0);
+    if (radio.manual != manual_shown) {
+        manual_shown = radio.manual;
+        lv_label_set_text_static(power_label, manual_shown ? "WiFi OFF" : "WiFi ON");
+    }
     if (radio.ip[0])
         update(radio_status, radio_text, "%s  %d dBm", radio.ip, radio.signal);
-    else lv_label_set_text_static(radio_status, radio.state ? radio.state : "WiFi starting");
+    else update(radio_status, radio_text, "%s", radio.state ? radio.state : "WiFi OFF");
     rendered = s.sequence;
     for (unsigned i = 0; i < 2; ++i) {
         const int load = s.cpu[i];
@@ -225,20 +190,22 @@ void sample_click(lv_event_t *)
     lv_label_set_text_static(status, err == ESP_OK ? "Sample requested" : "Sample request failed");
 }
 
-void touch_test(lv_event_t *event)
+void power_click(lv_event_t *)
 {
-    auto *device = lv_event_get_indev(event);
-    if (!device) {
-        lv_label_set_text_static(status, "No touch input");
+    const bool enable = !wifi::view(0).manual;
+    const auto err = wifi::set_manual(enable);
+    if (err != ESP_OK) {
+        lv_label_set_text_static(status, "WiFi unavailable - check state");
         return;
     }
-    lv_point_t point{};
-    lv_indev_get_point(device, &point);
-    update(status, status_text, "Touch   X %ld    Y %ld",
-           static_cast<long>(point.x), static_cast<long>(point.y));
+    manual_shown = enable;
+    lv_label_set_text_static(power_label, enable ? "WiFi OFF" : "WiFi ON");
+    lv_label_set_text_static(status, enable ? "Manual WiFi enabled" :
+                             wifi::view(0).shared ? "WiFi in use by app" : "Manual WiFi disabled");
 }
 
-bool make_button(int x, const char *text, lv_event_cb_t cb, lv_event_code_t code)
+bool make_button(int x, const char *text, lv_event_cb_t cb, lv_event_code_t code,
+                 lv_obj_t **out = nullptr)
 {
     auto *button = lv_button_create(page);
     if (!button) return false;
@@ -250,6 +217,7 @@ bool make_button(int x, const char *text, lv_event_cb_t cb, lv_event_code_t code
     lv_obj_set_style_text_font(caption, &lv_font_montserrat_20, 0);
     lv_label_set_text_static(caption, text);
     lv_obj_center(caption);
+    if (out) *out = caption;
     return lv_obj_add_event_cb(button, cb, code, nullptr) != nullptr;
 }
 
@@ -267,17 +235,13 @@ esp_err_t delete_page(void *root)
     DisplayLock guard;
     if (!guard.locked) return ESP_ERR_TIMEOUT;
     close_wifi();
-    if (input) {
-        lv_indev_remove_event_cb_with_user_data(input, pressed, page);
-        if (touch.hooked) esp_lv_adapter_set_touch_callbacks(input, nullptr);
-    }
+    if (input) esp_lv_adapter_set_touch_callbacks(input, nullptr);
     input = nullptr;
-    touch = {};
-    dot = touch_info = nullptr;
     lv_obj_delete(static_cast<lv_obj_t *>(root));
     for (auto &row : rows) row = {};
     clock_label = status = radio_status = page = nullptr;
-    cores[0] = cores[1] = com_label = nullptr;
+    cores[0] = cores[1] = com_label = power_label = nullptr;
+    manual_shown = false;
     rendered = 0;
     return ESP_OK;
 }
@@ -293,7 +257,7 @@ esp_err_t start_panel(Resources &)
     if (attempted) return ESP_ERR_INVALID_STATE;
     attempted = true;
     // Keep the 7B display defaults, but undo the BSP's two touch mirrors
-    // for this panel. LVGL hit testing and the marker share the same input.
+    // for this panel.
     bsp_display_cfg_t config{
         // The adapter's C default macro omits callbacks, rejected by C++ -Werror.
         .lv_adapter_cfg = {
@@ -358,42 +322,32 @@ esp_err_t start_page(Resources &owner)
     if (!cores[0] || !cores[1] || !com_label) return ESP_ERR_NO_MEM;
     lv_obj_set_style_text_color(cores[0], lv_color_hex(0x62D5FF), 0);
     lv_obj_set_style_text_color(cores[1], lv_color_hex(0xFFCD70), 0);
-    touch_info = label_at(0, 0, "");
     clock_label = label_at(0, 0, "");
     radio_status = label_at(32, 552, "");
     status = label_at(32, 515, "1024 x 600    RGB888");
-    if (!title || !touch_info || !clock_label || !status || !radio_status) return ESP_ERR_NO_MEM;
+    if (!title || !clock_label || !status || !radio_status) return ESP_ERR_NO_MEM;
     lv_obj_set_style_text_color(title, lv_color_hex(0x5CD8BB), 0);
     lv_obj_set_size(clock_label, 360, 26);
     lv_label_set_long_mode(clock_label, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_style_text_align(clock_label, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_align(clock_label, LV_ALIGN_TOP_RIGHT, -32, 6);
-    lv_obj_align(touch_info, LV_ALIGN_TOP_RIGHT, -32, 37);
     if (!make_row(rows[0], 73, "Internal RAM") ||
         !make_row(rows[1], 159, "DMA   /   subset of internal RAM") ||
         !make_row(rows[2], 245, "PSRAM") ||
         !make_row(rows[3], 331, "Flash layout   /   partitions + reserved space") ||
         !make_row(rows[4], 417, "Firmware   /   running app partition") ||
-        !make_button(524, "WiFi", open_wifi, LV_EVENT_CLICKED) ||
+        !make_button(524, "Networks", open_wifi, LV_EVENT_CLICKED) ||
         !make_button(684, "Refresh", sample_click, LV_EVENT_CLICKED) ||
-        !make_button(844, "Touch test", touch_test, LV_EVENT_PRESSING))
+        !make_button(844, "WiFi ON", power_click, LV_EVENT_CLICKED, &power_label))
         return ESP_ERR_NO_MEM;
-    dot = lv_obj_create(page);
-    if (!dot) return ESP_ERR_NO_MEM;
-    lv_obj_remove_style_all(dot);
-    lv_obj_remove_flag(dot, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_remove_flag(dot, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(dot, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_set_size(dot, 16, 16);
-    lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(dot, lv_color_hex(0xFF3636), 0);
-    lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
     input = bsp_display_get_input_dev();
     if (input) {
         esp_lv_adapter_touch_callbacks_t callbacks{};
         callbacks.custom_touch_read = read_touch;
-        touch.hooked = esp_lv_adapter_set_touch_callbacks(input, &callbacks) == ESP_OK;
-        lv_indev_add_event_cb(input, pressed, LV_EVENT_PRESSED, page);
+        if (esp_lv_adapter_set_touch_callbacks(input, &callbacks) != ESP_OK) {
+            ESP_LOGW("page", "Touch timing unavailable");
+            input = nullptr;
+        }
     }
     draw(nullptr);
     refresh = lv_timer_create(draw, 250, nullptr);

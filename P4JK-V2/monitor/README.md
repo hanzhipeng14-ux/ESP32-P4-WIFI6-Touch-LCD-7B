@@ -45,6 +45,10 @@ PC 和固件需一起升级。应用启动时切换 UART0 至 921600，保留引
 
 ## 当前 WiFi 接入示例与边界
 
+- 冷启动默认关闭。Networks 为临时使用，打开扫描，返回时释放。选择 Connect 或 Retry 会申请手动保持，返回后继续联网；Drop 只断开，Forget 删除保存的网络。右下角 WiFi ON/OFF 显示按下后的动作。取消手动保持时，其他 APP 仍可持有网络。
+- radio 增加 manual_on、manual_off、power_down。手动请求成功仅表示已接收。等 init 和 connect 结果及 IP 确认联网。power_down 结束时管理任务尚在退出，下一次稳定采样再比较内存。首次创建的 TCP/IP、默认事件循环、NVS 系统资源可能保留。关闭失败会阻止再次启动。
+- 新 APP 或 OTA 客户端各自持有一个 wifi::Demand，调用 wifi::acquire 后检查返回值并等待 wifi::view(0).ip。最后一次网络操作结束，先关连接再 wifi::release。初始化失败重试须重新申请。关闭过程中申请返回忙，等停稳再试。未使用 WiFi 的开机阶段没有网络节点，PC 仍可走 COM。
+
 - page 记录 open、close 和 lifetime（从创建前到成功回收或创建失败），resources 记录 close_audit。登记页面树与刷新定时器。扫描结果另由 WiFi 服务按代次释放，需实机核查扫描中退出。后台联网服务不属于页面私有资源。
 - ui 记录 prev、next、rescan、input、clear、delete、join、retry、drop、forget、back。十个数字共用 input，不记录按键编号、输入值、SSID 或触点位置。
 - radio 记录 init、scan、join、connect、link_lost、disconnect、reconnect、forget，storage 记录 save_profile。UI 请求成功与实际连接成功分开看。连接超时和取消保留错误码。

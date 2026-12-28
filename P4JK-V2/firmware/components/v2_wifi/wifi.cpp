@@ -5,6 +5,7 @@
 #include "esp_netif.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
+#include "esp_hosted.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
@@ -34,7 +35,16 @@ struct Command {
 Command pending{};
 View info{};
 Network *list = nullptr;
-bool running, stopping, ready;
+bool running, stopping, ready, enabled, hosted;
+esp_err_t shutdown_result = ESP_OK;
+Demand manual;
+uint32_t session = 1;
+unsigned users;
+void invalidate_clients()
+{
+    users = 0;
+    if (!++session) ++session;
+}
 unsigned epoch;
 esp_netif_t *netif;
 bool initialized, started;
@@ -277,6 +287,9 @@ esp_err_t init()
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return err;
     err = esp_event_loop_create_default();
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return err;
+    err = esp_hosted_init();
+    if (err != ESP_OK) return err;
+    hosted = true;
     netif = esp_netif_create_default_wifi_sta();
     if (!netif) return ESP_ERR_NO_MEM;
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
@@ -297,12 +310,12 @@ void worker(void *)
     if (result == ESP_OK) checkpoint(Stage::WifiInit);
     trace::finish(boot, result);
     if (result == ESP_OK) {
-        state(storage ? "Ready" : "Ready - no storage");
+        state(storage ? "WiFi ON" : "WiFi ON - no storage");
         target = saved;
         want = valid(target);
         {
             Guard guard;
-            ready = true;
+            ready = !stopping;
         }
         for (;;) {
             Command cmd{};
@@ -315,6 +328,10 @@ void worker(void *)
             }
             if (cmd.action != Action::idle) execute(cmd);
             if (cmd.action == Action::join) wipe(cmd.profile);
+            {
+                Guard guard;
+                if (stopping) break;
+            }
             poll_link();
             vTaskDelay(pdMS_TO_TICKS(150));
         }
@@ -322,17 +339,38 @@ void worker(void *)
         ESP_LOGE("v2_wifi", "Initialization failed: %s", esp_err_to_name(result));
         state("C6 init failed - offline");
     }
+    {
+        Guard guard;
+        ready = false;
+        stopping = true;
+    }
+    auto off = trace::begin({"wifi", "radio", "power_down"});
+    close_list();
     trace::finish(attempt, ESP_ERR_INVALID_STATE);
-    if (started) esp_wifi_stop();
-    if (initialized) esp_wifi_deinit();
+    // No new commands or scan results can be published during teardown.
+    esp_err_t cleanup = ESP_OK;
+    if (started) {
+        const auto stopped = esp_wifi_stop();
+        if (stopped != ESP_OK) ESP_LOGW("v2_wifi", "Stop: %s", esp_err_to_name(stopped));
+    }
+    if (initialized) cleanup = esp_wifi_deinit();
     if (netif) esp_netif_destroy_default_wifi(netif);
+    if (hosted && cleanup == ESP_OK) cleanup = esp_hosted_deinit();
     if (storage) nvs_close(storage);
     wipe(saved);
     wipe(target);
+    trace::finish(off, cleanup);
     {
         Guard guard;
-        ready = running = false;
+        invalidate_clients();
         wipe(pending.profile);
+        pending = {};
+        info = {};
+        info.state = cleanup != ESP_OK ? "WiFi stop failed - reset required" :
+                     result == ESP_OK ? "WiFi OFF" : "WiFi init failed - retry";
+        shutdown_result = cleanup;
+        if (cleanup != ESP_OK) enabled = false;
+        stopping = running = false;
     }
     vTaskDelete(nullptr);
 }
@@ -340,41 +378,81 @@ void worker(void *)
 
 esp_err_t start(Resources &)
 {
+    Guard guard;
+    if (running || shutdown_result != ESP_OK) return ESP_ERR_INVALID_STATE;
+    enabled = true;
+    info.state = "WiFi OFF";
+    return ESP_OK;
+}
+
+esp_err_t acquire(Demand &client)
+{
     {
         Guard guard;
-        if (running) return ESP_ERR_INVALID_STATE;
-        stopping = started = initialized = online = trying = save_pending = false;
+        if (!enabled || stopping) return ESP_ERR_INVALID_STATE;
+        if (client.session == session) return ESP_OK;
+        client.session = session;
+        ++users;
+        if (running) return ESP_OK;
+        hosted = started = initialized = online = trying = save_pending = want = false;
         netif = nullptr;
         storage = 0;
-        deadline = 0;
+        deadline = check_signal = 0;
         delay_s = 1;
+        origin = 0;
         pending = {};
         info = {};
         info.state = "Starting C6...";
         running = true;
     }
-    log_memory("before WiFi task");
     checkpoint(Stage::WifiBefore);
+    // NVS writes need an internal stack. SDIO/RPC stacks are managed separately.
     if (xTaskCreate(worker, "v2_wifi", 6144, nullptr, 3, nullptr) != pdPASS) {
         Guard guard;
-        running = false;
+        invalidate_clients();
+        stopping = running = false;
         info.state = "WiFi task unavailable";
+        return ESP_ERR_NO_MEM;
     }
-    return ESP_OK; // radio failure must not take down the local dashboard
+    return ESP_OK;
+}
+
+void release(Demand &client)
+{
+    Guard guard;
+    if (client.session != session) return;
+    client.session = 0;
+    if (--users == 0) {
+        stopping = true;
+        ready = false;
+        info.state = "Stopping WiFi...";
+        info.ip[0] = 0;
+    }
+}
+
+esp_err_t set_manual(bool on)
+{
+    trace::Scope event({"wifi", "radio", on ? "manual_on" : "manual_off"});
+    if (on) event.result = acquire(manual);
+    else release(manual);
+    return event.result;
 }
 
 esp_err_t stop()
 {
     {
         Guard guard;
-        stopping = true;
+        enabled = false;
+        invalidate_clients();
+        stopping = running;
+        ready = false;
     }
     close_list();
     const auto until = esp_timer_get_time() + 15000000;
     for (;;) {
         {
             Guard guard;
-            if (!running) return ESP_OK;
+            if (!running) return shutdown_result;
         }
         if (esp_timer_get_time() >= until) return ESP_ERR_TIMEOUT;
         vTaskDelay(pdMS_TO_TICKS(50));
@@ -385,6 +463,8 @@ View view(unsigned index)
 {
     Guard guard;
     View result = info;
+    result.manual = manual.session == session;
+    result.shared = users > unsigned(result.manual);
     if (index < info.count) result.selected = list[index];
     return result;
 }

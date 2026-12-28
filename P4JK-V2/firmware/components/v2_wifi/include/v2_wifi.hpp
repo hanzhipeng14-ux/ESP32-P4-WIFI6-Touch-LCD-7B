@@ -15,7 +15,23 @@ struct View {
     int signal;
     unsigned count, generation;
     Network selected;
+    bool manual, shared;
 };
+// One non-copyable token per APP/OTA client. Acquire schedules startup;
+// wait for view().ip before network I/O. Release only after closing sockets.
+struct Demand {
+    Demand() = default;
+    Demand(const Demand &) = delete;
+    Demand &operator=(const Demand &) = delete;
+private:
+    uint32_t session = 0;
+    friend esp_err_t acquire(Demand &);
+    friend void release(Demand &);
+    friend View view(unsigned);
+};
+esp_err_t acquire(Demand &client);
+void release(Demand &client);
+esp_err_t set_manual(bool on);
 esp_err_t start(Resources &);
 esp_err_t stop();
 View view(unsigned index);
