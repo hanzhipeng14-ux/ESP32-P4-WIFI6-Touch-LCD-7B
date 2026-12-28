@@ -72,6 +72,12 @@ esp_err_t release_all(const char *app, Resources &owner, uint32_t parent)
     return err;
 }
 
+uint64_t boot_id()
+{
+    static const uint64_t boot = (uint64_t(esp_random()) << 32) | esp_random();
+    return boot;
+}
+
 esp_err_t next(uint32_t cursor, char *out, size_t size, uint32_t &sequence)
 {
     if (!out || !size) return ESP_ERR_INVALID_ARG;
@@ -90,7 +96,7 @@ esp_err_t next(uint32_t cursor, char *out, size_t size, uint32_t &sequence)
         !identifier(version)) return ESP_ERR_INVALID_ARG;
     uint8_t mac[6]{};
     if (esp_efuse_mac_get_default(mac) != ESP_OK) return ESP_FAIL;
-    static const uint64_t boot = (uint64_t(esp_random()) << 32) | esp_random();
+    const uint64_t boot = boot_id();
     const int n = snprintf(out, size,
         R"({"v":1,"device":"%02x%02x%02x%02x%02x%02x","boot":"%016)" PRIx64
         R"(","firmware":"%s","seq":%u,"lost":%u,"id":%u,"parent":%u,)"

@@ -1,0 +1,190 @@
+"""Tk controls for the monitor. All network and write operations run off the UI thread."""
+from collections import deque
+import queue
+import sqlite3
+import time
+import tkinter as tk
+from tkinter import ttk, messagebox
+
+from live import Client, Store
+
+
+def install(root, parent, history, path, on_events):
+    store = Store(history)
+    client = Client(path, type(history))
+    devices = {}
+    session = None
+    last = None
+    received = 0
+    samples = deque(maxlen=90)
+    head = tk.Frame(parent, bg="#101f30")
+    head.pack(fill="x", padx=18, pady=(10,5))
+    tk.Label(head, text="P4 实时监控", bg="#101f30", fg="white",
+             font=("Microsoft YaHei UI",14,"bold")).pack(side="left",padx=(0,14))
+    address = ttk.Combobox(head, width=19)
+    address.pack(side="left")
+    ip = history.db.execute("SELECT value FROM monitor_settings WHERE name='ip'").fetchone()
+    if ip:
+        address.set(ip[0])
+    state = tk.StringVar(value="自动发现中，也可以直接输入 P4 的 IP")
+    tk.Label(head, textvariable=state,bg="#101f30",fg="#80e7ca",anchor="w").pack(side="right",padx=6)
+    body = tk.Frame(parent,bg="#101f30")
+    body.pack(fill="x",padx=18)
+    graph = tk.Canvas(body,width=300,height=110,bg="#17334b",highlightthickness=0)
+    graph.pack(side="left",fill="both",expand=True,padx=(0,12))
+    numbers = tk.StringVar(value="等待设备数据")
+    tk.Label(body,textvariable=numbers,width=55,justify="left",anchor="w",
+             font=("Consolas",10),bg="#17334b",fg="white",padx=12).pack(side="right",fill="y")
+    details = tk.StringVar(value="CPU0 绿色   CPU1 蓝色   ·   内存单位 KiB   ·   DMA 已包含在 RAM 中")
+    tk.Label(parent,textvariable=details,bg="#101f30",fg="#c5d7e6",anchor="w").pack(fill="x",padx=18,pady=(4,0))
+
+    def show_versions():
+        win = tk.Toplevel(root)
+        win.title("固件资源对比")
+        win.geometry("1130x410")
+        ids = [r[0] for r in history.db.execute("SELECT DISTINCT device FROM samples")]
+        select = ttk.Combobox(win,values=ids,state="readonly")
+        select.pack(anchor="w",padx=12,pady=8)
+        if ids:
+            select.set(session[0] if session else ids[0])
+        labels = ("固件 / 镜像","首次接收","样本","CPU0","CPU1","RAM","DMA","PSRAM","Flash")
+        grid = ttk.Treeview(win,columns=labels,show="headings")
+        for title,width in zip(labels,(245,150,60,90,90,95,95,110,110)):
+            grid.heading(title,text=title)
+            grid.column(title,width=width,anchor="center")
+        grid.pack(fill="both",expand=True,padx=10)
+        note = tk.StringVar()
+        ttk.Label(win,text="开机 30～90 秒内最早 10 条的均值。CPU 为百分比，存储为 KiB。请在相同负载下比较。").pack(pady=6)
+        ttk.Label(win,textvariable=note).pack(pady=6)
+        entries = {}
+        def compare(*_):
+            selected = grid.selection()
+            if len(selected) != 2:
+                note.set("按 Ctrl 选两个版本，查看新版本相对旧版本的变化")
+                return
+            new,old = sorted((entries[i] for i in selected), key=lambda x:x[2],reverse=True)
+            changes = []
+            for i,(a,b) in enumerate(zip(new[4],old[4])):
+                value = "缺测" if a is None or b is None else f"{(a-b)/(1 if i<2 else 1024):+.2f}"
+                changes.append(labels[i+3]+" "+value)
+            note.set("新减旧    "+"    ".join(changes))
+        def populate(*_):
+            grid.delete(*grid.get_children())
+            entries.clear()
+            for row in store.versions(select.get()):
+                fw,image,ts,n,values = row
+                cells = ["—" if v is None else f"{v/(1 if i<2 else 1024):.2f}" for i,v in enumerate(values)]
+                item = grid.insert("", "end",values=(fw+" / "+image[:10],time.strftime("%Y-%m-%d %H:%M",time.localtime(ts/1e9)),n,*cells))
+                entries[item] = row
+            if len(entries)>=2:
+                grid.selection_set(list(entries)[:2])
+            compare()
+        select.bind("<<ComboboxSelected>>",populate)
+        grid.bind("<<TreeviewSelect>>",compare)
+        populate()
+
+    def start():
+        if not address.get().strip():
+            return messagebox.showinfo("连接设备","请先选择设备或输入 P4 的 IP 地址")
+        try:
+            client.start(address.get())
+        except ValueError as error:
+            return messagebox.showerror("无法连接", str(error))
+        connect_btn.configure(state="disabled")
+        address.configure(state="disabled")
+        state.set("连接中")
+
+    def disconnect():
+        client.cancel.set()
+        state.set("已断开，保留上次读数")
+
+    connect_btn = ttk.Button(head,text="连接",command=start,width=6)
+    connect_btn.pack(side="left",padx=5)
+    ttk.Button(head,text="断开",command=disconnect,width=6).pack(side="left")
+    ttk.Button(head,text="版本对比",command=show_versions).pack(side="left",padx=5)
+
+    def draw(s,ms):
+        nonlocal session,last,received
+        key = s["device"],s["boot"]
+        if session != key or not received or time.monotonic()-received>3:
+            samples.clear()
+        session = key
+        received = time.monotonic()
+        last = s
+        samples.append(s["cpu"])
+        state.set(f"在线  {s['rssi']} dBm   往返 {ms:.0f} ms")
+        graph.delete("all")
+        w,h = max(graph.winfo_width(),180),max(graph.winfo_height(),100)
+        for y in (28,(h+28)/2,h-5):
+            graph.create_line(0,y,w,y,fill="#35556d")
+        for core,color in enumerate(("#50e1ac","#66b5ff")):
+            value = s["cpu"][core]
+            text = "—" if value<0 else f"{value/10:.1f}%"
+            graph.create_text(12+core*w/2,13,text=f"CPU{core}   {text}",anchor="w",fill=color)
+            points = []
+            for i,pair in enumerate(samples):
+                if pair[core]>=0:
+                    points.extend([w*(90-len(samples)+i)/89,h-5-pair[core]*(h-33)/1000])
+            if len(points)>2:
+                graph.create_line(*points,fill=color,width=2)
+        lines = ["             Used / Total (KiB)     Usage     Largest"]
+        for k in ("ram","dma","psram","flash"):
+            used,total,extra = s[k]
+            tail = f"{extra/1024:9.1f}" if k!="flash" else f"{extra/1048576:.0f} MiB chip"
+            lines.append(f"{k.upper():6} {used/1024:9.1f} / {total/1024:8.1f}   {used/total:7.1%}   {tail}" if total else k.upper()+"   N/A")
+        numbers.set("\n".join(lines))
+        details.set(f"{s['device']}   ·   {s['firmware']}   ·   开机 {s['uptime']//1000000} 秒   ·   采样 #{s['seq']}   ·   DMA 属于 RAM，Flash 按应用分区计算")
+
+    def poll():
+        nonlocal received
+        try:
+            for _ in range(32):
+                kind,value = client.notifications.get_nowait()
+                if kind in ("found","gone"):
+                    if kind=="found":
+                        name,ip=value
+                        devices[name]=ip
+                    else:
+                        devices.pop(value,None)
+                    address["values"]=sorted(set(devices.values()))
+                    if devices and not address.get():
+                        address.set(next(iter(devices.values())))
+                elif kind=="state" or kind=="discovery" and not last:
+                    state.set(value)
+                    received = 0
+                elif kind=="stopped":
+                    connect_btn.configure(state="normal")
+                    address.configure(state="normal")
+                    received = 0
+                elif kind=="pair":
+                    state.set(f"核对 {value} 后在 P4 点 Pair PC" if value else "另一台电脑正在配对")
+                elif kind=="confirm" and not client.cancel.is_set():
+                    if messagebox.askyesno("确认绑定",f"是否已在自己的 P4 上核对并点击 Pair PC {value}？"):
+                        client.trust.set()
+                    else:
+                        disconnect()
+                elif kind=="sample":
+                    s,latency,count=value
+                    changed = session != (s["device"],s["boot"])
+                    if changed:
+                        with history.db:
+                            history.db.execute("INSERT OR REPLACE INTO monitor_settings VALUES('ip',?)",(address.get(),))
+                    draw(s,latency)
+                    if changed or count:
+                        on_events(*session)
+        except queue.Empty:
+            pass
+        except sqlite3.Error as error:
+            disconnect()
+            messagebox.showerror("历史记录错误",str(error))
+        if received and time.monotonic()-received>3:
+            state.set("数据过期，等待重连")
+        root.after(150,poll)
+
+    def shutdown():
+        client.closing.set()
+        client.cancel.set()
+        root.destroy()
+    root.protocol("WM_DELETE_WINDOW",shutdown)
+    client.discover()
+    poll()

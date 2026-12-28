@@ -72,7 +72,7 @@ class History:
         return self.db.execute("""SELECT device,boot,firmware,count(*) AS total,max(seq)-count(*) AS missing
             FROM operations GROUP BY device,boot ORDER BY max(rowid) DESC""").fetchall()
 
-    def events(self, session, app="", module="", action="", failed=False):
+    def events(self, session, app="", module="", action="", failed=False, recent=False):
         sql = "SELECT * FROM operations WHERE device=? AND boot=?"
         params = [session["device"], session["boot"]]
         for key, value in (("app", app), ("module", module), ("action", action)):
@@ -81,6 +81,8 @@ class History:
                 params.append(value)
         if failed:
             sql += " AND (result<>0 OR remaining>0)"
+        if recent:
+            sql = "SELECT * FROM (" + sql + " ORDER BY seq DESC LIMIT 200)"
         return self.db.execute(sql + " ORDER BY start,seq", params)
 
 
@@ -97,8 +99,8 @@ def launch():
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
     root = tk.Tk()
-    root.title("P4JK V2   ·   APP 操作记录")
-    root.geometry("1220x700")
+    root.title("P4JK V2   ·   实时监控及操作记录")
+    root.geometry("1280x860")
     root.minsize(880, 480)
     root.configure(bg="#101f30")
     style = ttk.Style()
@@ -113,6 +115,8 @@ def launch():
         messagebox.showerror("历史数据库无法打开", str(error))
         root.destroy()
         return
+    live_area = tk.Frame(root,bg="#101f30")
+    live_area.pack(fill="x")
     top = tk.Frame(root, bg="#101f30")
     top.pack(fill="x", padx=18, pady=16)
     tk.Label(top, text="操作时间线", font=("Microsoft YaHei UI", 17, "bold"),
@@ -158,18 +162,21 @@ def launch():
             root.after_cancel(job)
             job = None
 
-    def show(play=False):
-        nonlocal job
+    playing = False
+
+    def show(play=False, live=False):
+        nonlocal job, playing
+        playing = play
         stop()
         if not sessions:
             return
         table.delete(*table.get_children())
         session = sessions[session_box.current()]
-        rows = history.events(session, *[b.get() if b.current()>0 else "" for b in filters], failed.get())
+        rows = history.events(session, *[b.get() if b.current()>0 else "" for b in filters], failed.get(),recent=live)
         count = 0
         current = next(rows, None)
         def step():
-            nonlocal count, job, current
+            nonlocal count, job, current, playing
             job = None
             for _ in range(1 if play else 150):
                 if current is None:
@@ -181,13 +188,15 @@ def launch():
                     "%.3f"%(r["start"]/1e6), r["id"], r["parent"] or "—", r["app"], r["module"],
                     NAMES.get(r["action"],r["action"]), "%.3f"%((r["end"]-r["start"])/1000),
                     result_label(r), *[f"{r[k]:+d}" for k in ("ram","dma","psram")]))
-                if play:
+                if play or live:
                     table.see(last)
                 current = next(rows,None)
             if current is not None:
                 delay = max(1, min(2000, (current["start"]-r["start"])//1000)) if play else 1
                 job = root.after(delay, step)
-            mode = "回放中（长间隔压缩至 2 秒）" if play and current else "离线历史"
+            if not current:
+                playing = False
+            mode = "回放中（长间隔压缩至 2 秒）" if play and current else "实时操作（最近 200 条）" if live else "操作记录"
             status.set(f"{mode}    ·    已显示 {count} 条    ·    本次启动已收 {session['total']} 条    ·    序号缺失 {session['missing']} 条")
         step()
 
@@ -228,7 +237,33 @@ def launch():
     ttk.Button(bar, text="回放", command=lambda:show(True)).pack(side="right")
     ttk.Button(bar, text="显示全部匹配", command=show).pack(side="right",padx=8)
     ttk.Button(top, text="导入记录", command=load).pack(side="right")
+    follow = tk.BooleanVar(value=True)
+    ttk.Checkbutton(top,text="跟随实时操作",variable=follow).pack(side="right",padx=10)
+
+    def live_events(device,boot):
+        if playing or not follow.get():
+            return
+        saved = [b.get() for b in filters]
+        sessions[:] = history.sessions()
+        session_box["values"] = [f"{s['device']}   /   {s['firmware']}   /   {s['boot']}" for s in sessions]
+        for i,s in enumerate(sessions):
+            if (s["device"],s["boot"]) == (device,boot):
+                session_box.current(i)
+                for box,key,old in zip(filters,("app","module","action"),saved):
+                    values = history.db.execute(f"SELECT DISTINCT {key} FROM operations WHERE device=? AND boot=? ORDER BY 1",
+                                                (device,boot))
+                    options = ["全部"]+[r[0] for r in values]
+                    box["values"] = options
+                    box.current(options.index(old) if old in options else 0)
+                show(live=True)
+                break
+
     reload_sessions()
+    try:
+        import dashboard
+        dashboard.install(root,live_area,history,folder/"operations.sqlite3",live_events)
+    except (ImportError,sqlite3.Error) as error:
+        ttk.Label(live_area,text=f"实时监控未启动 {error}  请参阅 monitor/README.md").pack()
     root.mainloop()
     history.db.close()
 

@@ -28,5 +28,6 @@ private:
 esp_err_t release_all(const char *app, Resources &owner, uint32_t parent);
 // Task context only. Cursor is the last acknowledged sequence; zero starts a session.
 // On success send one JSON line and advance the cursor only after durable receipt.
+uint64_t boot_id();
 esp_err_t next(uint32_t cursor, char *out, size_t capacity, uint32_t &sequence);
 }

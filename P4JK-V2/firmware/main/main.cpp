@@ -4,6 +4,7 @@
 #include "v2_diagnostics.hpp"
 #include "v2_runtime.hpp"
 #include "v2_wifi.hpp"
+#include "v2_monitor.hpp"
 
 namespace {
 using namespace v2;
@@ -26,6 +27,7 @@ esp_err_t start_metrics(Resources &)
 Runtime runtime;
 Module panel{"panel", start_panel, ready};
 Module metrics{"memory", start_metrics, ready};
+Module telemetry{"monitor", monitor::start, monitor::stop};
 Module radio{"wifi", wifi::start, wifi::stop};
 Module diagnostics{"diagnostics", start_page, pause_page};
 
@@ -33,11 +35,15 @@ esp_err_t boot()
 {
     metrics.tick = sample;
     metrics.period_us = 1000000;
+    monitor::bind(events());
+    telemetry.tick = monitor::tick;
+    telemetry.period_us = 1000000;
     auto err = events().bind();
     if (err == ESP_OK) err = runtime.add(panel);
     if (err == ESP_OK) err = runtime.add(metrics, &panel);
     if (err == ESP_OK) err = runtime.add(diagnostics, &metrics);
     if (err == ESP_OK) err = runtime.add(radio, &diagnostics);
+    if (err == ESP_OK) err = runtime.add(telemetry, &radio);
     return err == ESP_OK ? runtime.start() : err;
 }
 } // namespace
