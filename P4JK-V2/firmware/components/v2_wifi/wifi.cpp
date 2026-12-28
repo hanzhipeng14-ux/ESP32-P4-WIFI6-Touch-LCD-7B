@@ -52,6 +52,11 @@ Profile saved{}, target{};
 bool want, trying, online, save_pending;
 int64_t deadline, check_signal;
 unsigned delay_s = 1;
+constexpr unsigned max_retry_s = 5;
+constexpr int64_t connect_timeout_us = 10000000;
+constexpr int64_t online_check_us = 2000000, connecting_check_us = 500000;
+esp_event_handler_instance_t disconnect_handler;
+wifi_event_sta_disconnected_t disconnected{};
 uint32_t origin;
 trace::Operation attempt{};
 
@@ -135,11 +140,27 @@ void scan(unsigned token, uint32_t parent)
     heap_caps_free(next);
 }
 
+// The event loop only posts a hint. The worker owns the connection and trace.
+void on_disconnect(void *, esp_event_base_t, int32_t, void *data)
+{
+    if (!data) return;
+    const auto &event = *static_cast<const wifi_event_sta_disconnected_t *>(data);
+    if (event.ssid_len > sizeof(event.ssid) || !event.reason) return;
+    Guard guard;
+    if (!stopping) disconnected = event;
+}
+
+void clear_disconnect()
+{
+    Guard guard;
+    disconnected = {};
+}
+
 void retry(const char *why)
 {
     online = trying = false;
     deadline = esp_timer_get_time() + delay_s * 1000000LL;
-    if (delay_s < 32) delay_s *= 2;
+    delay_s = delay_s * 2 < max_retry_s ? delay_s * 2 : max_retry_s;
     state(why);
 }
 
@@ -155,6 +176,7 @@ void connect_target()
     auto err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
     volatile uint8_t *bytes = cfg.sta.password;
     for (size_t i = 0; i < sizeof(cfg.sta.password); ++i) bytes[i] = 0;
+    clear_disconnect();
     if (err == ESP_OK) err = esp_wifi_connect();
     if (err != ESP_OK) {
         trace::finish(attempt, err);
@@ -162,7 +184,7 @@ void connect_target()
         return;
     }
     trying = true;
-    deadline = esp_timer_get_time() + 20000000;
+    deadline = esp_timer_get_time() + connect_timeout_us;
     check_signal = 0;
     state("Connecting...");
 }
@@ -183,20 +205,36 @@ void poll_link()
         if (now >= deadline) connect_target();
         return;
     }
-    if (now < check_signal) return;
-    check_signal = now + (online ? 5000000 : 1000000);
+    unsigned reason = 0;
+    {
+        Guard guard;
+        if (disconnected.reason && disconnected.ssid_len == strlen(target.name) &&
+            !memcmp(disconnected.ssid, target.name, disconnected.ssid_len))
+            reason = disconnected.reason;
+        disconnected = {};
+    }
+    if (!reason && now < check_signal && (online || now < deadline)) return;
+    check_signal = now + (online ? online_check_us : connecting_check_us);
     wifi_ap_record_t ap{};
     esp_netif_ip_info_t addr{};
-    if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK ||
+    const auto ap_status = esp_wifi_sta_get_ap_info(&ap);
+    // Ignore deliberate leave events and late failures after association (DHCP pending).
+    const bool failed = ap_status == ESP_ERR_WIFI_NOT_CONNECT &&
+        (reason == WIFI_REASON_NO_AP_FOUND || reason == WIFI_REASON_AUTH_FAIL ||
+         reason == WIFI_REASON_ASSOC_FAIL || reason == WIFI_REASON_HANDSHAKE_TIMEOUT ||
+         reason == WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY ||
+         reason == WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD ||
+         reason == WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD);
+    if (ap_status != ESP_OK ||
         strncmp(reinterpret_cast<const char *>(ap.ssid), target.name, 32) ||
         !esp_netif_is_netif_up(netif) || esp_netif_get_ip_info(netif, &addr) != ESP_OK ||
         !addr.ip.addr) {
-        if (online || now >= deadline) {
+        if (online || failed || now >= deadline) {
             esp_wifi_disconnect();
             if (online) {
                 trace::Scope lost({"wifi", "radio", "link_lost"}, origin);
                 lost.result = ESP_FAIL;
-            } else trace::finish(attempt, ESP_ERR_TIMEOUT);
+            } else trace::finish(attempt, failed ? ESP_ERR_WIFI_NOT_CONNECT : ESP_ERR_TIMEOUT);
             retry(online ? "Link lost - retrying" : "Check password / signal");
         }
         return;
@@ -297,6 +335,12 @@ esp_err_t init()
         (err = esp_wifi_set_mode(WIFI_MODE_STA)) != ESP_OK ||
         (err = esp_wifi_start()) != ESP_OK) return err;
     started = true;
+    const auto registered = esp_event_handler_instance_register(
+        WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, on_disconnect, nullptr, &disconnect_handler);
+    if (registered != ESP_OK) {
+        disconnect_handler = nullptr;
+        ESP_LOGW("v2_wifi", "Disconnect events unavailable (%s), using polling", esp_err_to_name(registered));
+    }
     return ESP_OK;
 }
 
@@ -346,11 +390,21 @@ void worker(void *)
     trace::finish(attempt, ESP_ERR_INVALID_STATE);
     // No new commands or scan results can be published during teardown.
     esp_err_t cleanup = ESP_OK;
+    if (disconnect_handler) {
+        cleanup = esp_event_handler_instance_unregister(
+            WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, disconnect_handler);
+        if (cleanup == ESP_OK) disconnect_handler = nullptr;
+        else ESP_LOGE("v2_wifi", "Disconnect handler cleanup: %s", esp_err_to_name(cleanup));
+    }
+    clear_disconnect();
     if (started) {
         const auto stopped = esp_wifi_stop();
         if (stopped != ESP_OK) ESP_LOGW("v2_wifi", "Stop: %s", esp_err_to_name(stopped));
     }
-    if (initialized) cleanup = esp_wifi_deinit();
+    if (initialized) {
+        const auto deinit = esp_wifi_deinit();
+        if (deinit != ESP_OK) cleanup = deinit;
+    }
     if (netif) esp_netif_destroy_default_wifi(netif);
     if (storage) nvs_close(storage);
     wipe(saved);
