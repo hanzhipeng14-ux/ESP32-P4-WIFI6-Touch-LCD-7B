@@ -275,7 +275,22 @@ esp_err_t start_panel(Resources &)
     // Keep the 7B display defaults, but undo the BSP's two touch mirrors
     // for this panel. LVGL hit testing and the marker share the same input.
     bsp_display_cfg_t config{
-        .lv_adapter_cfg = ESP_LV_ADAPTER_DEFAULT_CONFIG(),
+        // The adapter's C default macro omits callbacks, rejected by C++ -Werror.
+        .lv_adapter_cfg = {
+            .task_stack_size = ESP_LV_ADAPTER_DEFAULT_STACK_SIZE,
+            .task_priority = ESP_LV_ADAPTER_DEFAULT_TASK_PRIORITY,
+            .task_core_id = ESP_LV_ADAPTER_DEFAULT_TASK_CORE_ID,
+            .tick_period_ms = ESP_LV_ADAPTER_DEFAULT_TICK_PERIOD_MS,
+            .task_min_delay_ms = ESP_LV_ADAPTER_DEFAULT_TASK_MIN_DELAY_MS,
+            .task_max_delay_ms = ESP_LV_ADAPTER_DEFAULT_TASK_MAX_DELAY_MS,
+            .stack_in_psram = false,
+            .auto_sleep = {
+                .enable = false,
+                .mode = ESP_LV_ADAPTER_AUTO_SLEEP_MODE_DISABLED,
+                .idle_timeout_ms = ESP_LV_ADAPTER_DEFAULT_AUTO_SLEEP_TIMEOUT_MS,
+                .callbacks = {},
+            },
+        },
         .rotation = ESP_LV_ADAPTER_ROTATE_180,
         .tear_avoid_mode = ESP_LV_ADAPTER_TEAR_AVOID_MODE_TRIPLE_PARTIAL,
         .touch_flags = {.swap_xy = 0, .mirror_x = 0, .mirror_y = 0},
