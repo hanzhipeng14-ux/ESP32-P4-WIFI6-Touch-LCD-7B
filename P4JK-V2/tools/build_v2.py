@@ -42,6 +42,19 @@ def config_key(firmware, idf):
     return key.hexdigest()
 
 
+def sdk_version(idf):
+    # Match idf_tools.get_idf_version(): Kconfig expects major.minor.
+    version = idf / "version.txt"
+    if version.is_file():
+        match = re.match(r"v(\d+\.\d+)", version.read_text("utf-8"))
+        if match:
+            return match.group(1)
+    header = idf / "components/esp_common/include/esp_idf_version.h"
+    parts = dict(re.findall(r"^#define\s+ESP_IDF_VERSION_(MAJOR|MINOR)\s+(\d+)",
+                            header.read_text("utf-8"), re.M))
+    return parts["MAJOR"] + "." + parts["MINOR"]
+
+
 def cached_ninja(build, idf, python, env):
     try:
         desc = json.loads((build / "project_description.json").read_text("utf-8"))
@@ -60,6 +73,8 @@ def cached_ninja(build, idf, python, env):
                 or not (build / "CMakeFiles/rules.ninja").is_file()
                 or any(not Path(p).is_dir() for p in desc["build_component_paths"] if "managed_components" in p)):
             return None
+        # Ninja can regenerate CMake without running export.bat.
+        env["ESP_IDF_VERSION"] = sdk_version(idf)
         env["PATH"] = os.pathsep.join([str(t.parent) for t in tools] + [env["PATH"]])
         env["IDF_COMPONENT_CHECK_NEW_VERSION"] = "0"
         return ninja
