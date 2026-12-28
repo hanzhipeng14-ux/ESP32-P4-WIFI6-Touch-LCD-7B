@@ -20,6 +20,6 @@ esp_err_t start(Resources &);
 esp_err_t stop();
 View view(unsigned index);
 const char *security(uint8_t auth);
-bool request(Action action, const Network &network = {}, const char *digits = "");
+bool request(Action action, const Network &network = {}, const char *digits = "", uint32_t parent = 0);
 void close_list();
 }

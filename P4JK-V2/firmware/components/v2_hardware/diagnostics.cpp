@@ -128,7 +128,7 @@ esp_err_t read_touch(esp_lcd_touch_handle_t tp, esp_lcd_touch_point_data_t *poin
     if (touch.failed) {
         *count = 0;
         if (++touch.errors == 1) ESP_LOGE("page", "GT911: %s", esp_err_to_name(err));
-    } else if (*count) {
+    } else if (*count && !wifi_visible()) {
         touch.seen = true;
         touch.x = points[0].x;
         touch.y = points[0].y;

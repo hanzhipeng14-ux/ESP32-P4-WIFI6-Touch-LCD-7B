@@ -1,0 +1,73 @@
+"""Offline checks: no serial access, network, build or on-disk device history."""
+import json
+from pathlib import Path
+import re
+import sys
+import unittest
+
+root = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(root / "monitor"))
+from operations import History, result_label, FIELDS
+
+components = root / "firmware/components"
+
+
+def line(seq=1, **changes):
+    row = dict(v=1, device="000000000001", boot="0000000000000001", firmware="test",
+               seq=seq, lost=0, id=seq, parent=0, app="wifi", module="ui", action="input",
+               start=seq*10, end=seq*10+5, result=0, ram=42, dma=8, psram=-4, remaining=-1)
+    row.update(changes)
+    return json.dumps(row)
+
+
+class Operations(unittest.TestCase):
+    def setUp(self):
+        self.h = History(":memory:")
+        self.addCleanup(self.h.db.close)
+
+    def test_gap_backfill_replay(self):
+        self.assertEqual(self.h.ingest([line(),line(3,lost=1)]), 2)
+        self.assertEqual(self.h.sessions()[0]["missing"], 1)
+        self.assertEqual(self.h.ingest([line(2),line(3)]), 1)
+        session = self.h.sessions()[0]
+        self.assertEqual(session["missing"], 0)
+        self.assertEqual([r["seq"] for r in self.h.events(session)], [1,2,3])
+
+    def test_filter_and_audit(self):
+        self.h.ingest([line(), line(2, action="close_audit", module="resources", remaining=1),
+                       line(3, action="close_audit", remaining=0),
+                       line(4, action="connect", result=263, parent=1)])
+        session = self.h.sessions()[0]
+        self.assertEqual(len(list(self.h.events(session,failed=True))),2)
+        audit = list(self.h.events(session,"wifi","resources","close_audit"))
+        self.assertEqual(len(audit),1)
+        self.assertIn("残留",result_label(audit[0]))
+        self.assertEqual(list(self.h.events(session,app="other")), [])
+
+    def test_reboot_and_conflict(self):
+        self.h.ingest([line(), line(boot="0000000000000002"), line(device="000000000002")])
+        self.assertEqual(len(self.h.sessions()),3)
+        with self.assertRaises(ValueError):
+            self.h.ingest([line(result=-1)])
+
+    def test_atomic_rejection(self):
+        for bad in (line(2,password="redacted"),line(2,end=1),line(2,v=2),
+                    line(2,action="close_audit"),line(2,id=True),"bad"):
+            with self.assertRaises(ValueError):
+                self.h.ingest([line(),bad])
+            self.assertFalse(self.h.sessions())
+
+    def test_protocol_and_privacy(self):
+        source = (components / "v2_trace/trace.cpp").read_text("utf-8")
+        self.assertEqual(re.findall(r'"(\w+)":',source), FIELDS)
+        page = (components / "v2_hardware/wifi_page.cpp").read_text("utf-8")
+        actions = re.findall(r'"(\w+)"', page.split("actions[] = {")[1].split("};")[0])
+        keys = re.findall(r'"(\w+)"', page.split("map[] = {")[1].split("};")[0])
+        self.assertEqual(len(keys), len(actions))
+        self.assertEqual([event for k,event in zip(keys,actions) if k.isdigit()], ["input"]*10)
+        self.assertIn("trace::release_all", page)
+        self.assertIn("*count && !wifi_visible()", (components / "v2_hardware/diagnostics.cpp").read_text("utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()

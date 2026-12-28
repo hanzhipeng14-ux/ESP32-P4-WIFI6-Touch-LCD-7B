@@ -1,4 +1,5 @@
 #include "wifi_page.hpp"
+#include "v2_trace.hpp"
 #include "v2_wifi.hpp"
 #include <cstdio>
 #include <cstring>
@@ -11,6 +12,19 @@ lv_timer_t *timer;
 char digits[65];
 unsigned index_ap, generation;
 bool first_scan;
+uint32_t instance, scan_parent;
+Resources owner;
+Lease panel_lease, timer_lease;
+esp_err_t remove_panel(void *handle)
+{
+    lv_obj_delete(static_cast<lv_obj_t *>(handle));
+    return ESP_OK;
+}
+esp_err_t remove_timer(void *handle)
+{
+    lv_timer_delete(static_cast<lv_timer_t *>(handle));
+    return ESP_OK;
+}
 wifi::Network selected{};
 const char *const map[] = {
     "Prev", "Next", "Scan", "\n",
@@ -30,7 +44,7 @@ void message(const char *text) { lv_label_set_text_static(notice, text); }
 
 void refresh(lv_timer_t *)
 {
-    if (first_scan && wifi::request(Action::scan)) first_scan = false;
+    if (first_scan && wifi::request(Action::scan, {}, "", scan_parent)) first_scan = false;
     auto v = wifi::view(index_ap);
     if (generation != v.generation || index_ap >= v.count) {
         if (generation != v.generation) clear_digits();
@@ -54,6 +68,18 @@ void key(lv_event_t *)
     if (id == LV_BUTTONMATRIX_BUTTON_NONE) return;
     const char *text = lv_buttonmatrix_get_button_text(keys, id);
     if (!text) return;
+    // Never record a key ID, key label, network name or touch position.
+    static const char *const actions[] = {
+        "prev", "next", "rescan", "input", "input", "input",
+        "input", "input", "input", "input", "input", "input",
+        "clear", "input", "delete", "join", "retry", "drop", "forget", "back"
+    };
+    if (id >= sizeof(actions) / sizeof(actions[0])) return;
+    trace::Scope event({"wifi", "ui", actions[id]}, instance);
+    const auto reject = [&](const char *reason) {
+        event.result = ESP_ERR_INVALID_ARG;
+        message(reason);
+    };
     if (!strcmp(text, "Back")) {
         close_wifi();
         return;
@@ -62,6 +88,7 @@ void key(lv_event_t *)
     if (!strcmp(text, "Scan")) {
         wifi::close_list();
         first_scan = true;
+        scan_parent = event.id();
         index_ap = 0;
         clear_digits();
         refresh(nullptr);
@@ -69,7 +96,7 @@ void key(lv_event_t *)
     }
     if (!strcmp(text, "Next") || !strcmp(text, "Prev")) {
         const unsigned n = wifi::view(0).count;
-        if (!n) return;
+        if (!n) return reject("No networks");
         index_ap = (index_ap + (text[0] == 'N' ? 1 : n - 1)) % n;
         clear_digits();
         refresh(nullptr);
@@ -77,8 +104,8 @@ void key(lv_event_t *)
     }
     const size_t n = strlen(digits);
     if (text[0] >= '0' && text[0] <= '9') {
-        if (!selected.name[0]) return message("Select a network first");
-        if (n == 64) return message("Maximum 64 digits");
+        if (!selected.name[0]) return reject("Select a network first");
+        if (n == 64) return reject("Maximum 64 digits");
         digits[n] = text[0];
         digits[n + 1] = 0;
         lv_label_set_text_static(password, digits);
@@ -90,18 +117,21 @@ void key(lv_event_t *)
     } else {
         Action action;
         if (!strcmp(text, "Connect")) {
-            if (!selected.name[0]) return message("Select a network first");
-            if (!strcmp(wifi::security(selected.auth), "Unsupported")) return message("Unsupported security");
-            if (!selected.auth && n) return message("Open network - clear password");
-            if (selected.auth && n < 8) return message("Enter at least 8 digits");
+            if (!selected.name[0]) return reject("Select a network first");
+            if (!strcmp(wifi::security(selected.auth), "Unsupported")) return reject("Unsupported security");
+            if (!selected.auth && n) return reject("Open network - clear password");
+            if (selected.auth && n < 8) return reject("Enter at least 8 digits");
             if (n == 64 && !strcmp(wifi::security(selected.auth), "WPA3"))
-                return message("WPA3 maximum 63 digits");
+                return reject("WPA3 maximum 63 digits");
             action = Action::join;
         } else if (!strcmp(text, "Retry")) action = Action::reconnect;
         else if (!strcmp(text, "Drop")) action = Action::disconnect;
         else if (!strcmp(text, "Forget")) action = Action::forget;
         else return;
-        if (!wifi::request(action, selected, digits)) return message("WiFi busy or unavailable");
+        if (!wifi::request(action, selected, digits, event.id())) {
+            event.result = ESP_ERR_INVALID_STATE;
+            return message("WiFi busy or unavailable");
+        }
         clear_digits();
         message("Request sent");
     }
@@ -125,20 +155,29 @@ bool wifi_visible() { return panel != nullptr; }
 void close_wifi()
 {
     if (!panel) return;
-    if (timer) lv_timer_delete(timer);
-    timer = nullptr;
+    trace::Scope close({"wifi", "page", "close"}, instance);
     clear_digits();
     wifi::close_list();
-    lv_obj_delete(panel);
+    close.result = trace::release_all("wifi", owner, close.id());
+    if (close.result != ESP_OK) return;
+    timer = nullptr;
     panel = password = nullptr;
     selected = {};
 }
 
 void open_wifi(lv_event_t *)
 {
-    if (panel) return;
+    trace::Scope open({"wifi", "page", "open"});
+    if (panel) { open.result = ESP_ERR_INVALID_STATE; return; }
+    instance = scan_parent = open.id();
     panel = lv_obj_create(lv_screen_active());
-    if (!panel) return;
+    if (!panel) { open.result = ESP_ERR_NO_MEM; return; }
+    open.result = owner.track(panel_lease, panel, remove_panel);
+    if (open.result != ESP_OK) {
+        lv_obj_delete(panel);
+        panel = nullptr;
+        return;
+    }
     lv_obj_remove_style_all(panel);
     lv_obj_set_size(panel, 1024, 600);
     lv_obj_remove_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
@@ -154,6 +193,7 @@ void open_wifi(lv_event_t *)
     if (!keys || !networks || !link || !password || !notice ||
         !label(20, "WiFi   /   networks by signal") || !label(172, "Password   /   digits") ||
         !label(360, "Connection")) {
+        open.result = ESP_ERR_NO_MEM;
         close_wifi();
         return;
     }
@@ -166,6 +206,14 @@ void open_wifi(lv_event_t *)
     first_scan = true;
     if (!lv_obj_add_event_cb(keys, key, LV_EVENT_VALUE_CHANGED, nullptr) ||
         !(timer = lv_timer_create(refresh, 500, nullptr))) {
+        open.result = ESP_ERR_NO_MEM;
+        close_wifi();
+        return;
+    }
+    open.result = owner.track(timer_lease, timer, remove_timer);
+    if (open.result != ESP_OK) {
+        lv_timer_delete(timer);
+        timer = nullptr;
         close_wifi();
         return;
     }

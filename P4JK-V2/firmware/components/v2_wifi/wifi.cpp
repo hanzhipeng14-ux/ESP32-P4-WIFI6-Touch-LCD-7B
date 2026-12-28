@@ -1,4 +1,5 @@
 #include "v2_wifi.hpp"
+#include "v2_trace.hpp"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
@@ -27,6 +28,7 @@ struct Profile {
 struct Command {
     Action action;
     unsigned token;
+    uint32_t parent;
     Profile profile;
 };
 Command pending{};
@@ -41,6 +43,8 @@ Profile saved{}, target{};
 bool want, trying, online, save_pending;
 int64_t deadline, check_signal;
 unsigned delay_s = 1;
+uint32_t origin;
+trace::Operation attempt{};
 
 void wipe(Profile &p)
 {
@@ -75,11 +79,12 @@ bool valid(const Profile &p)
            strspn(p.digits, "0123456789") == n;
 }
 
-void scan(unsigned token)
+void scan(unsigned token, uint32_t parent)
 {
+    trace::Scope event({"wifi", "radio", "scan"}, parent);
     {
         Guard guard;
-        if (token != epoch) return;
+        if (token != epoch) { event.result = ESP_ERR_INVALID_STATE; return; }
         info.scan_status = "Scanning...";
     }
     uint16_t n = 0;
@@ -116,6 +121,7 @@ void scan(unsigned token)
             ++info.generation;
         }
     }
+    event.result = err;
     delete[] next;
 }
 
@@ -129,6 +135,7 @@ void retry(const char *why)
 
 void connect_target()
 {
+    attempt = trace::begin({"wifi", "radio", "connect"}, origin);
     wifi_config_t cfg{};
     memcpy(cfg.sta.ssid, target.name, sizeof(cfg.sta.ssid));
     memcpy(cfg.sta.password, target.digits, sizeof(cfg.sta.password));
@@ -140,6 +147,7 @@ void connect_target()
     for (size_t i = 0; i < sizeof(cfg.sta.password); ++i) bytes[i] = 0;
     if (err == ESP_OK) err = esp_wifi_connect();
     if (err != ESP_OK) {
+        trace::finish(attempt, err);
         retry("Connect failed - retrying");
         return;
     }
@@ -175,19 +183,30 @@ void poll_link()
         !addr.ip.addr) {
         if (online || now >= deadline) {
             esp_wifi_disconnect();
+            if (online) {
+                trace::Scope lost({"wifi", "radio", "link_lost"}, origin);
+                lost.result = ESP_FAIL;
+            } else trace::finish(attempt, ESP_ERR_TIMEOUT);
             retry(online ? "Link lost - retrying" : "Check password / signal");
         }
         return;
     }
     const bool just_connected = !online;
-    if (just_connected) log_memory("got IP");
+    if (just_connected) {
+        trace::finish(attempt, ESP_OK);
+        log_memory("got IP");
+    }
     online = true;
     trying = false;
     delay_s = 1;
-    if (just_connected && save_pending && storage && nvs_set_blob(storage, "profile", &target, sizeof(target)) == ESP_OK &&
-        nvs_commit(storage) == ESP_OK) {
-        saved = target;
-        save_pending = false;
+    if (just_connected && save_pending) {
+        trace::Scope save({"wifi", "storage", "save_profile"}, origin);
+        save.result = storage ? nvs_set_blob(storage, "profile", &target, sizeof(target)) : ESP_ERR_INVALID_STATE;
+        if (save.result == ESP_OK) save.result = nvs_commit(storage);
+        if (save.result == ESP_OK) {
+            saved = target;
+            save_pending = false;
+        }
     }
     char ip[16]{};
     snprintf(ip, sizeof(ip), IPSTR, IP2STR(&addr.ip));
@@ -200,16 +219,21 @@ void poll_link()
 
 void execute(const Command &cmd)
 {
+    trace::finish(attempt, ESP_ERR_INVALID_STATE);
     if (cmd.action == Action::scan) {
         if (trying) {
             esp_wifi_disconnect();
             trying = false;
             deadline = 0;
         }
-        scan(cmd.token);
+        scan(cmd.token, cmd.parent);
         return;
     }
-    esp_wifi_disconnect();
+    origin = cmd.parent;
+    trace::Scope event({"wifi", "radio", cmd.action == Action::forget ? "forget" :
+                        cmd.action == Action::disconnect ? "disconnect" :
+                        cmd.action == Action::join ? "join" : "reconnect"}, origin);
+    const auto disconnect_result = esp_wifi_disconnect();
     want = trying = online = save_pending = false;
     wipe(target);
     if (cmd.action == Action::forget) {
@@ -218,12 +242,17 @@ void execute(const Command &cmd)
         if (err == ESP_OK) err = nvs_commit(storage);
         wifi_config_t blank{};
         auto cleared = esp_wifi_set_config(WIFI_IF_STA, &blank);
+        event.result = err != ESP_OK ? err : cleared;
         if (err == ESP_OK) wipe(saved);
         state(err != ESP_OK ? "Forget failed" : cleared == ESP_OK ? "Forgotten" : "Saved removed; reset WiFi");
-    } else if (cmd.action == Action::disconnect) state("Disconnected");
+    } else if (cmd.action == Action::disconnect) {
+        event.result = disconnect_result;
+        state(disconnect_result == ESP_OK ? "Disconnected" : "Disconnect failed");
+    }
     else {
         target = cmd.action == Action::join ? cmd.profile : saved;
         if (!valid(target)) {
+            event.result = ESP_ERR_NOT_FOUND;
             state("No saved network");
             return;
         }
@@ -261,7 +290,9 @@ esp_err_t init()
 
 void worker(void *)
 {
+    auto boot = trace::begin({"wifi", "radio", "init"});
     const auto result = init();
+    trace::finish(boot, result);
     if (result == ESP_OK) {
         state(storage ? "Ready" : "Ready - no storage");
         target = saved;
@@ -288,6 +319,7 @@ void worker(void *)
         ESP_LOGE("v2_wifi", "Initialization failed: %s", esp_err_to_name(result));
         state("C6 init failed - offline");
     }
+    trace::finish(attempt, ESP_ERR_INVALID_STATE);
     if (started) esp_wifi_stop();
     if (initialized) esp_wifi_deinit();
     if (netif) esp_netif_destroy_default_wifi(netif);
@@ -365,10 +397,11 @@ const char *security(uint8_t auth)
     }
 }
 
-bool request(Action action, const Network &network, const char *digits)
+bool request(Action action, const Network &network, const char *digits, uint32_t parent)
 {
     Command cmd{};
     cmd.action = action;
+    cmd.parent = parent;
     if (action == Action::join) {
         if (strlen(digits) > 64) return false;
         memcpy(cmd.profile.name, network.name, sizeof(network.name));

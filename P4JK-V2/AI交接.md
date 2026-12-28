@@ -28,6 +28,11 @@
 已写 firmware/components/v2_wifi、v2_hardware/wifi_page.cpp 和 wifi_page.hpp，修改监测页、组件依赖、main、sdkconfig.defaults 及项目规则。按本机 ESP-IDF 6.0.3 fast_scan 示例声明 ESP-Hosted 2.x 和 Wi-Fi Remote，选择 C6。只做源码检查，未解析新组件、未编译或刷写。首次构建需确认依赖锁、SDIO 引脚及 C6 固件兼容性，未授权更新 C6。
 下一步先获准预编译，再单独确认刷写。实机验证触摸后，用右侧 WiFi、Prev/Next 和数字键盘配网。只显示本次输入，设备 NVS 保存成功配置，未额外加密。核对错误密码、断开、重连、忘记、无网启动及扫描中退出。比较 v2_wifi 启动前、获得 IP 后、退出页面后的内存。
 
+## 2026-12-28 APP 操作监控（02.01、02.09、02.14～16、02.22～23）
+
+项目规则 20～21 对所有新 APP 强制执行。新增 firmware/components/v2_trace，接入 v2_wifi、v2_hardware/wifi_page.cpp 与触摸隐私保护。monitor/操作监控.cmd 启动 PC 离线历史界面，见 [使用与验收](monitor/README.md)。tests/check_operations.py 五组通过，tests/check_source.py 通过，内存 SQLite 测试数据验证隐藏窗口、异常筛选和回放。没有实机记录或后台任务。
+P4 未编译。下一步先验证 WiFi、触摸和监控开销。trace::next 目前无发送端，后续通过 02.02～04 配对加密通道对接，不能用明文端口替代。TF 暂存、全量资源核对和真实端到端回放未完成。
+
 ## 下次接手的判断顺序
 
 1. 新版 output/编译-20261228-110110/ 已核实标记、日志及四项产物，应用 1,883,376 字节。首版成功构建为 075828，应用 1,835,312 字节。

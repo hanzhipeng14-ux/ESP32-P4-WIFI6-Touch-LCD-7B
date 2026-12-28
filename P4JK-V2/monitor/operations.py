@@ -1,0 +1,237 @@
+"""V2 operation history. Only accept the typed telemetry schema, never arbitrary payloads."""
+import json
+from pathlib import Path
+import re
+import sqlite3
+
+FIELDS = "v device boot firmware seq lost id parent app module action start end result ram dma psram remaining".split()
+TEXT = {"device", "boot", "firmware", "app", "module", "action"}
+NAMES = dict(open="打开", close="关闭", close_audit="回收检查", scan="扫描", rescan="重新扫描",
+             input="数字输入", prev="上一网络", next="下一网络", delete="删除", clear="清空",
+             join="加入", retry="重试", drop="断开", back="返回", connect="连接",
+             reconnect="重新连接", disconnect="断开连接", link_lost="连接丢失",
+             save_profile="保存配置", forget="忘记网络", init="初始化")
+
+
+def validate(row):
+    if type(row) is not dict or set(row) != set(FIELDS):
+        raise ValueError("字段缺失或含额外数据")
+    for field in FIELDS:
+        value = row[field]
+        if field in TEXT:
+            if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", value):
+                raise ValueError("标识格式错误")
+        elif type(value) is not int or not -(2**31) <= value < 2**63:
+            raise ValueError("数值格式错误")
+    if (row["v"] != 1 or not re.fullmatch("[a-f0-9]{12}", row["device"])
+            or not re.fullmatch("[a-f0-9]{16}", row["boot"])
+            or not 0 <= row["start"] <= row["end"] or row["remaining"] < -1
+            or not 0 <= row["lost"] < row["seq"] or row["id"] <= 0 or row["parent"] < 0):
+        raise ValueError("版本、设备、序号或时间无效")
+    if row["action"] == "close_audit" and row["remaining"] < 0:
+        raise ValueError("回收检查缺少资源数")
+
+
+class History:
+    def __init__(self, path):
+        self.db = sqlite3.connect(path)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("""CREATE TABLE IF NOT EXISTS operations(
+            v INTEGER, device TEXT, boot TEXT, firmware TEXT, seq INTEGER, lost INTEGER,
+            id INTEGER, parent INTEGER, app TEXT, module TEXT, action TEXT, start INTEGER,
+            end INTEGER, result INTEGER, ram INTEGER, dma INTEGER, psram INTEGER, remaining INTEGER,
+            PRIMARY KEY(device,boot,seq))""")
+
+    def ingest(self, lines):
+        count = 0
+        seen = False
+        with self.db:
+            for number, line in enumerate(lines, 1):
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                    validate(row)
+                except (ValueError, RecursionError) as error:
+                    raise ValueError(f"第 {number} 行格式不符，已取消整批导入") from error
+                seen = True
+                values = tuple(row[k] for k in FIELDS)
+                cursor = self.db.execute("INSERT OR IGNORE INTO operations VALUES(" +
+                                         ",".join("?" for _ in FIELDS) + ")", values)
+                if not cursor.rowcount:
+                    old = self.db.execute("SELECT * FROM operations WHERE device=? AND boot=? AND seq=?",
+                                          (row["device"], row["boot"], row["seq"])).fetchone()
+                    if any(old[k] != row[k] for k in FIELDS if k != "lost"):
+                        raise ValueError(f"第 {number} 行序号冲突，已取消整批导入")
+                count += cursor.rowcount
+            if not seen:
+                raise ValueError("没有事件记录")
+        return count
+
+    def sessions(self):
+        return self.db.execute("""SELECT device,boot,firmware,count(*) AS total,max(seq)-count(*) AS missing
+            FROM operations GROUP BY device,boot ORDER BY max(rowid) DESC""").fetchall()
+
+    def events(self, session, app="", module="", action="", failed=False):
+        sql = "SELECT * FROM operations WHERE device=? AND boot=?"
+        params = [session["device"], session["boot"]]
+        for key, value in (("app", app), ("module", module), ("action", action)):
+            if value:
+                sql += f" AND {key}=?"
+                params.append(value)
+        if failed:
+            sql += " AND (result<>0 OR remaining>0)"
+        return self.db.execute(sql + " ORDER BY start,seq", params)
+
+
+def result_label(row):
+    if row["remaining"] > 0:
+        return f"残留 {row['remaining']} 项 / {row['result']}"
+    if row["result"]:
+        return {257:"内存不足", 258:"参数无效", 259:"状态冲突", 261:"未找到",
+                263:"超时"}.get(row["result"], f"失败 {row['result']}")
+    return "登记项归零" if row["remaining"] == 0 else "成功"
+
+
+def launch():
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+    root = tk.Tk()
+    root.title("P4JK V2   ·   APP 操作记录")
+    root.geometry("1220x700")
+    root.minsize(880, 480)
+    root.configure(bg="#101f30")
+    style = ttk.Style()
+    style.theme_use("clam")
+    style.configure("Treeview", rowheight=30, font=("Microsoft YaHei UI", 10))
+    style.configure("Treeview.Heading", background="#dce8f0", font=("Microsoft YaHei UI", 10, "bold"))
+    folder = Path(__file__).resolve().parents[1] / "output" / "monitor"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        history = History(folder / "operations.sqlite3")
+    except (sqlite3.Error, OSError) as error:
+        messagebox.showerror("历史数据库无法打开", str(error))
+        root.destroy()
+        return
+    top = tk.Frame(root, bg="#101f30")
+    top.pack(fill="x", padx=18, pady=16)
+    tk.Label(top, text="操作时间线", font=("Microsoft YaHei UI", 17, "bold"),
+             bg="#101f30", fg="white").pack(side="left")
+    session_box = ttk.Combobox(top, width=61, state="readonly")
+    session_box.pack(side="left", padx=16)
+    bar = ttk.Frame(root, padding=10)
+    bar.pack(fill="x", padx=18)
+    filters = []
+    for title in ("APP", "模块", "操作"):
+        ttk.Label(bar, text=title).pack(side="left")
+        box = ttk.Combobox(bar, width=15, state="readonly")
+        box.pack(side="left", padx=(6,12))
+        filters.append(box)
+    failed = tk.BooleanVar()
+    frame = ttk.Frame(root)
+    frame.pack(fill="both", expand=True, padx=18, pady=10)
+    headings = ["开机秒", "编号", "上级", "APP", "模块", "操作", "耗时 ms", "结果", "RAM Δ", "DMA Δ", "PSRAM Δ"]
+    table = ttk.Treeview(frame, columns=headings, show="headings")
+    for name, width in zip(headings, (100,60,60,95,90,132,95,140,90,90,100)):
+        table.heading(name, text=name)
+        table.column(name, width=width, minwidth=50, anchor="center")
+    table.tag_configure("fail", foreground="#ad3030", background="#ffeded")
+    table.tag_configure("audit", foreground="#086950", background="#e2f8ef")
+    scroll = ttk.Scrollbar(frame, command=table.yview)
+    slide = ttk.Scrollbar(frame, orient="horizontal", command=table.xview)
+    table.configure(yscrollcommand=scroll.set, xscrollcommand=slide.set)
+    frame.rowconfigure(0, weight=1)
+    frame.columnconfigure(0, weight=1)
+    table.grid(row=0,column=0,sticky="nsew")
+    scroll.grid(row=0,column=1,sticky="ns")
+    slide.grid(row=1,column=0,sticky="ew")
+    status = tk.StringVar(value="离线历史  ·  导入操作 JSONL 文件开始查看")
+    tk.Label(root, textvariable=status, anchor="w", bg="#101f30", fg="#81e6c5").pack(fill="x", padx=18, pady=(0,6))
+    tk.Label(root, text="Δ 为操作期间系统已用字节变化，DMA 与内部 RAM 重叠。回收检查仅覆盖已登记资源。",
+             anchor="w", bg="#101f30", fg="#c5d7e6").pack(fill="x", padx=18, pady=(0,14))
+    sessions = []
+    job = None
+
+    def stop():
+        nonlocal job
+        if job is not None:
+            root.after_cancel(job)
+            job = None
+
+    def show(play=False):
+        nonlocal job
+        stop()
+        if not sessions:
+            return
+        table.delete(*table.get_children())
+        session = sessions[session_box.current()]
+        rows = history.events(session, *[b.get() if b.current()>0 else "" for b in filters], failed.get())
+        count = 0
+        current = next(rows, None)
+        def step():
+            nonlocal count, job, current
+            job = None
+            for _ in range(1 if play else 150):
+                if current is None:
+                    break
+                r = current
+                count += 1
+                tag = "fail" if r["result"] or r["remaining"]>0 else "audit" if r["remaining"]==0 else ""
+                last = table.insert("", "end", tags=(tag,), values=(
+                    "%.3f"%(r["start"]/1e6), r["id"], r["parent"] or "—", r["app"], r["module"],
+                    NAMES.get(r["action"],r["action"]), "%.3f"%((r["end"]-r["start"])/1000),
+                    result_label(r), *[f"{r[k]:+d}" for k in ("ram","dma","psram")]))
+                if play:
+                    table.see(last)
+                current = next(rows,None)
+            if current is not None:
+                delay = max(1, min(2000, (current["start"]-r["start"])//1000)) if play else 1
+                job = root.after(delay, step)
+            mode = "回放中（长间隔压缩至 2 秒）" if play and current else "离线历史"
+            status.set(f"{mode}    ·    已显示 {count} 条    ·    本次启动已收 {session['total']} 条    ·    序号缺失 {session['missing']} 条")
+        step()
+
+    def select(event=None):
+        if not sessions:
+            return
+        session = sessions[session_box.current()]
+        for box, key in zip(filters, ("app","module","action")):
+            options = history.db.execute(f"SELECT DISTINCT {key} FROM operations WHERE device=? AND boot=? ORDER BY 1",
+                                         (session["device"],session["boot"]))
+            box["values"] = ["全部"]+[r[0] for r in options]
+            box.current(0)
+        show()
+
+    def reload_sessions():
+        sessions[:] = history.sessions()
+        session_box["values"] = [f"{s['device']}   /   {s['firmware']}   /   {s['boot']}" for s in sessions]
+        if sessions:
+            session_box.current(0)
+            select()
+
+    def load():
+        path = filedialog.askopenfilename(filetypes=[("操作事件","*.jsonl"),("全部文件","*.*")])
+        if not path:
+            return
+        try:
+            with open(path, encoding="utf-8-sig") as src:
+                count = history.ingest(src)
+            reload_sessions()
+            messagebox.showinfo("导入完成", f"新增 {count} 条，重复记录已跳过")
+        except (sqlite3.Error, ValueError, OSError) as error:
+            messagebox.showerror("导入失败", str(error))
+
+    for box in filters:
+        box.bind("<<ComboboxSelected>>", lambda _: show())
+    session_box.bind("<<ComboboxSelected>>", select)
+    ttk.Checkbutton(bar, text="仅异常", variable=failed, command=show).pack(side="left")
+    ttk.Button(bar, text="回放", command=lambda:show(True)).pack(side="right")
+    ttk.Button(bar, text="显示全部匹配", command=show).pack(side="right",padx=8)
+    ttk.Button(top, text="导入记录", command=load).pack(side="right")
+    reload_sessions()
+    root.mainloop()
+    history.db.close()
+
+
+if __name__ == "__main__":
+    launch()
