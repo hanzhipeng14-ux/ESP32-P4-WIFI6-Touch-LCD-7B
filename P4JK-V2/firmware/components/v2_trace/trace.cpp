@@ -1,6 +1,7 @@
 #include "v2_trace.hpp"
 #include "esp_app_desc.h"
 #include "esp_heap_caps.h"
+#include "esp_attr.h"
 #include "esp_mac.h"
 #include "esp_random.h"
 #include "esp_timer.h"
@@ -18,7 +19,7 @@ struct Event {
     int32_t result, remaining;
 };
 constexpr uint32_t capacity = 64;
-Event ring[capacity]{};
+EXT_RAM_BSS_ATTR Event ring[capacity]{};
 portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
 uint32_t ids, written;
 Snapshot snapshot()

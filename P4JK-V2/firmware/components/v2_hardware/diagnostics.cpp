@@ -6,6 +6,7 @@
 #include "lvgl.h"
 #include "esp_lv_adapter.h"
 #include "esp_log.h"
+#include "esp_attr.h"
 #include <cstdio>
 
 namespace v2 {
@@ -19,10 +20,10 @@ struct Row {
     char percent_text[16], value_text[96], detail_text[80];
     unsigned last;
 };
-Row rows[5]{};
+EXT_RAM_BSS_ATTR Row rows[5]{};
 lv_obj_t *touch_info = nullptr, *dot = nullptr;
 lv_indev_t *input = nullptr;
-char touch_text[128];
+EXT_RAM_BSS_ATTR char touch_text[128];
 struct TouchStats {
     unsigned reads, errors, presses;
     uint16_t x, y;
@@ -30,8 +31,8 @@ struct TouchStats {
 } touch{};
 lv_obj_t *clock_label = nullptr;
 lv_obj_t *status = nullptr, *radio_status = nullptr;
-char radio_text[72];
-char clock_text[96], status_text[64];
+EXT_RAM_BSS_ATTR char radio_text[72];
+EXT_RAM_BSS_ATTR char clock_text[96], status_text[64];
 lv_timer_t *refresh = nullptr;
 Lease page_lease{}, timer_lease{};
 bool attempted = false;
@@ -284,7 +285,7 @@ esp_err_t start_panel(Resources &)
             .tick_period_ms = ESP_LV_ADAPTER_DEFAULT_TICK_PERIOD_MS,
             .task_min_delay_ms = ESP_LV_ADAPTER_DEFAULT_TASK_MIN_DELAY_MS,
             .task_max_delay_ms = ESP_LV_ADAPTER_DEFAULT_TASK_MAX_DELAY_MS,
-            .stack_in_psram = false,
+            .stack_in_psram = true,
             .auto_sleep = {
                 .enable = false,
                 .mode = ESP_LV_ADAPTER_AUTO_SLEEP_MODE_DISABLED,
@@ -404,7 +405,11 @@ esp_err_t __wrap_esp_lv_adapter_init(const esp_lv_adapter_config_t *cfg)
 
 lv_display_t *__wrap_esp_lv_adapter_register_display(const esp_lv_adapter_display_config_t *cfg)
 {
-    auto *result = __real_esp_lv_adapter_register_display(cfg);
+    if (!cfg) return __real_esp_lv_adapter_register_display(cfg);
+    auto options = *cfg;
+    if (options.tear_avoid_mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_TRIPLE_PARTIAL)
+        options.profile.use_psram = true;
+    auto *result = __real_esp_lv_adapter_register_display(&options);
     if (result) {
         v2::observe_display(result);
         v2::checkpoint(v2::Stage::Display);

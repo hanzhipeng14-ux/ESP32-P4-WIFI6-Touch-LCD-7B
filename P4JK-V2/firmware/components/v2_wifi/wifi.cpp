@@ -11,7 +11,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
-#include <new>
+#include "esp_heap_caps.h"
 
 namespace v2::wifi {
 namespace {
@@ -93,8 +93,9 @@ void scan(unsigned token, uint32_t parent)
     Network *next = nullptr;
     unsigned used = 0;
     if (err == ESP_OK && n) {
-        auto *aps = new(std::nothrow) wifi_ap_record_t[n];
-        next = new(std::nothrow) Network[n]{};
+        constexpr unsigned caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+        auto *aps = static_cast<wifi_ap_record_t *>(heap_caps_calloc(n, sizeof(wifi_ap_record_t), caps));
+        next = static_cast<Network *>(heap_caps_calloc(n, sizeof(Network), caps));
         if (!aps || !next) err = ESP_ERR_NO_MEM;
         // ESP-IDF returns records in descending RSSI order.
         else err = esp_wifi_scan_get_ap_records(&n, aps);
@@ -105,7 +106,7 @@ void scan(unsigned token, uint32_t parent)
             item.signal = aps[i].rssi;
             item.auth = aps[i].authmode;
         }
-        delete[] aps;
+        heap_caps_free(aps);
     }
     if (err != ESP_OK || !n) esp_wifi_clear_ap_list();
     {
@@ -122,7 +123,7 @@ void scan(unsigned token, uint32_t parent)
         }
     }
     event.result = err;
-    delete[] next;
+    heap_caps_free(next);
 }
 
 void retry(const char *why)
@@ -439,6 +440,6 @@ void close_list()
         info.scan_status = nullptr;
         if (pending.action == Action::scan) pending.action = Action::idle;
     }
-    delete[] old;
+    heap_caps_free(old);
 }
 }
