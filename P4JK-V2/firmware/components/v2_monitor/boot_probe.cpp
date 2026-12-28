@@ -1,0 +1,131 @@
+#include "boot_probe.hpp"
+#include "v2_trace.hpp"
+#include "freertos/FreeRTOS.h"
+#include "esp_freertos_hooks.h"
+#include "esp_app_desc.h"
+#include "esp_system.h"
+#include "esp_attr.h"
+#include "esp_log.h"
+#include <cstdio>
+#include <cstring>
+#include <cinttypes>
+
+namespace v2::monitor::probe {
+namespace {
+constexpr unsigned limit = 6;
+struct Point {
+    uint32_t us, ticks[2], visits[2], idle[2];
+};
+struct Record {
+    uint64_t id;
+    uint32_t mask, count;
+    Point points[limit];
+    uint32_t seal;
+};
+static_assert(sizeof(Record) <= 200);
+// Best effort across a warm panic reset only. Never trust RAM after power-on.
+__NOINIT_ATTR Record retained;
+Record previous{};
+unsigned sent, replayed;
+bool initialized, watching;
+DRAM_ATTR uint32_t ticks[2], visits[2];
+static_assert(__atomic_always_lock_free(sizeof(uint32_t), nullptr));
+
+// Each counter has one writer. No locks, allocation, time calls or logging here.
+inline __attribute__((always_inline)) void bump(uint32_t *p)
+{
+    __atomic_store_n(p,__atomic_load_n(p,__ATOMIC_RELAXED)+1,__ATOMIC_RELAXED);
+}
+void IRAM_ATTR tick0() { bump(&ticks[0]); }
+void IRAM_ATTR tick1() { bump(&ticks[1]); }
+bool IRAM_ATTR idle0() { bump(&visits[0]); return true; }
+bool IRAM_ATTR idle1() { bump(&visits[1]); return true; }
+constexpr esp_freertos_tick_cb_t tick_fn[] = {tick0,tick1};
+constexpr esp_freertos_idle_cb_t idle_fn[] = {idle0,idle1};
+
+uint32_t checksum(const Record &record)
+{
+    uint32_t hash = 2166136261u;
+    const auto *image = esp_app_get_description()->app_elf_sha256;
+    for (unsigned i = 0; i < 32; ++i) hash = (hash ^ image[i])*16777619u;
+    const auto *data = reinterpret_cast<const unsigned char *>(&record);
+    for (size_t i = 0; i < offsetof(Record,seal); ++i) hash = (hash ^ data[i])*16777619u;
+    return hash;
+}
+
+void begin()
+{
+    const auto reason = esp_reset_reason();
+    const auto id = trace::boot_id();
+    if ((reason == ESP_RST_INT_WDT || reason == ESP_RST_PANIC || reason == ESP_RST_WDT ||
+         reason == ESP_RST_TASK_WDT) && retained.count && retained.count <= limit &&
+        retained.id && retained.id != id && retained.mask <= 15 && retained.seal == checksum(retained))
+        previous = retained;
+    memset(&retained,0,sizeof(retained));
+    retained.id = id;
+    for (unsigned core = 0; core < 2; ++core) {
+        if (esp_register_freertos_tick_hook_for_cpu(tick_fn[core],core) == ESP_OK)
+            retained.mask |= 1u << core;
+        if (esp_register_freertos_idle_hook_for_cpu(idle_fn[core],core) == ESP_OK)
+            retained.mask |= 4u << core;
+    }
+    if (retained.mask != 15) ESP_LOGW("probe","Incomplete hook mask %u",unsigned(retained.mask));
+    watching = initialized = true;
+}
+}
+
+void stop()
+{
+    if (!watching) return;
+    for (unsigned core = 0; core < 2; ++core) {
+        if (retained.mask & (1u << core))
+            esp_deregister_freertos_tick_hook_for_cpu(tick_fn[core],core);
+        if (retained.mask & (4u << core))
+            esp_deregister_freertos_idle_hook_for_cpu(idle_fn[core],core);
+    }
+    watching = false;
+}
+
+void sample(int64_t now, const uint32_t *idle)
+{
+    if (!initialized) begin();
+    if (!watching) return;
+    if (now < 0 || now > UINT32_MAX) { stop(); return; }
+    Point &p = retained.points[retained.count];
+    p.us = uint32_t(now);
+    for (unsigned i = 0; i < 2; ++i) {
+        p.ticks[i] = __atomic_load_n(&ticks[i],__ATOMIC_RELAXED);
+        p.visits[i] = __atomic_load_n(&visits[i],__ATOMIC_RELAXED);
+        p.idle[i] = idle[i];
+    }
+    ++retained.count;
+    __atomic_store_n(&retained.seal,checksum(retained),__ATOMIC_RELEASE);
+    if (retained.count == limit) stop();
+}
+
+void disconnect() { sent = replayed = 0; }
+
+void transmit(const char *device, const char *boot, const char *image,
+              char *line, size_t size, bool (*emit)(const char *))
+{
+    if (!initialized) return;
+    // Bounded catch-up, no new UART buffer. Keep origin separate from reporting boot.
+    for (unsigned budget = 0; budget < 4; ++budget) {
+        const bool old = sent >= retained.count;
+        const auto &r = old ? previous : retained;
+        auto &index = old ? replayed : sent;
+        if (index >= r.count) break;
+        const auto &p = r.points[index];
+        const int n = snprintf(line,size,
+            "{\"v\":1,\"type\":\"boot_cpu\",\"device\":\"%s\",\"boot\":\"%s\","
+            "\"image\":\"%s\",\"origin\":\"%016" PRIx64 "\",\"idx\":%u,\"mask\":%u,"
+            "\"us\":%u,\"ticks\":[%u,%u],\"visits\":[%u,%u],\"idle\":[%u,%u]}",
+            device,boot,image,r.id,index,unsigned(r.mask),unsigned(p.us),
+            unsigned(p.ticks[0]),unsigned(p.ticks[1]),unsigned(p.visits[0]),unsigned(p.visits[1]),
+            unsigned(p.idle[0]),unsigned(p.idle[1]));
+        if (n <= 0 || size_t(n) >= size) { ESP_LOGE("probe","Frame overflow"); break; }
+        if (!emit(line)) break;
+        ++index;
+    }
+}
+}

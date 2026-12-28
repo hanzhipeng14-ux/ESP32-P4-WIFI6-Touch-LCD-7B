@@ -80,6 +80,35 @@ def buffer_label(stats):
     return "未采集" if not stats or stats[7]<0 else f"{'PSRAM' if stats[7] else 'RAM'} {stats[6]/1024:g} KiB"
 
 
+def boot_cpu_lines(db,device,image,boot):
+    records = db.execute("""SELECT origin,payload FROM boot_cpu
+        WHERE device=? AND image=? AND reporter=? ORDER BY origin=reporter,origin,idx""",
+        (device,image,boot))
+    lines = []
+    previous = None
+    for origin,payload in records:
+        point = json.loads(payload)
+        if previous is None or previous["origin"] != origin:
+            previous = None
+            lines.append(("本次启动 " if origin == boot else "上次启动补传 ")+origin+
+                         "    CPU0 / CPU1    增量按相邻测量计算")
+        prefix = f"#{point['idx']+1}  {point['us']/1e6:.3f} 秒"
+        if previous is None or previous["idx"]+1 != point["idx"] or point["us"] <= previous["us"]:
+            lines.append(prefix+("    起点" if not point["idx"] else "    前一条缺失或时间异常"))
+        else:
+            def pair(field,bit):
+                values = []
+                for core in range(2):
+                    valid = not bit or previous["mask"] & point["mask"] & (bit << core)
+                    delta = (point[field][core]-previous[field][core]) & 0xffffffff
+                    values.append(str(delta) if valid else "缺测")
+                return " / ".join(values)
+            lines.append(prefix+f"    Tick {pair('ticks',1)}    空闲循环 {pair('visits',4)}"
+                         f"    空闲计时 μs {pair('idle',0)}")
+        previous = point
+    return lines or ["无启动双核诊断数据（旧固件、未收到或未保留）"]
+
+
 def fault_window(root, db):
     win = tk.Toplevel(root)
     win.title("故障记录 · PC 本地时间")
@@ -115,6 +144,7 @@ def fault_window(root, db):
         lines = [f"启动编号 {row['boot'] or '未知'}    镜像 {row['image'] or '未知'}"]
         if row["kind"] == "reset":
             lines.append("本次启动报告的复位原因。接收时间为首次收到该启动采样的时间。")
+            lines.extend(boot_cpu_lines(db,row["device"],row["image"],row["boot"]))
         else:
             lines = [f"启动归属{'已知' if row['boot'] else '未知'}    事件编号 " +
                      (row["event_id"] or f"旧记录 #{row['rowid']}")]
