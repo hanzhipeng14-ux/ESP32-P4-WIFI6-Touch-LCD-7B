@@ -42,6 +42,73 @@ def accept(db, obj):
         db.execute("INSERT INTO task_parts VALUES(?,?,?,?,?)", (*key, pos, json.dumps(obj)))
 
 
+def accept_blocks(db, obj):
+    if (set(obj) != set("v type device boot us total offset data".split())
+            or type(obj["v"]) is not int or obj["v"] != 1 or obj["type"] != "blocks"
+            or not re.fullmatch("[0-9a-f]{12}",obj["device"])
+            or not re.fullmatch("[0-9a-f]{16}",obj["boot"])
+            or type(obj["us"]) is not int or not 0 < obj["us"] < 2**63
+            or type(obj["total"]) is not int or not 1 <= obj["total"] <= 2048
+            or type(obj["offset"]) is not int or not 0 <= obj["offset"] < obj["total"]
+            or not re.fullmatch("(?:[0-9a-f]{12}){1,60}",obj["data"])):
+        raise ValueError("block header")
+    key = obj["device"], obj["boot"], obj["us"]
+    start,total,data = obj["offset"],obj["total"],obj["data"]
+    if start % 60 or len(data)!=12*min(60,total-start):
+        raise ValueError("block range")
+    for i in range(0,len(data),12):
+        owner,stack = int(data[i:i+2],16),int(data[i+2:i+4],16)
+        if owner>=192 or 48 <= (owner&63) < 63 or stack>=48 and stack!=63:
+            raise ValueError("block index")
+    with db:
+        for pos,n,old in db.execute("SELECT part,total,data FROM block_parts WHERE device=? AND boot=? AND us=?",key):
+            if n!=total or pos==start and old!=data:
+                raise ValueError("conflicting block packet")
+        db.execute("INSERT OR IGNORE INTO block_parts VALUES(?,?,?,?,?,?)",(*key,start,total,data))
+
+
+def block_rows(db,key):
+    from collections import Counter
+    pending = ""
+    for us,total in db.execute("SELECT DISTINCT us,total FROM block_parts WHERE device=? AND boot=? ORDER BY us DESC LIMIT 3",key):
+        args = (*key,us)
+        data = "".join(x[0] for x in db.execute(
+            "SELECT data FROM block_parts WHERE device=? AND boot=? AND us=? ORDER BY part",args))
+        parts = [json.loads(x[0]) for x in db.execute(
+            "SELECT payload FROM task_parts WHERE device=? AND boot=? AND us=? ORDER BY part",args)]
+        rows = [r for p in parts for r in p["rows"]]
+        if len(data)!=total*12 or not parts or len(rows)!=parts[0]["total"]:
+            pending = "新快照等待分包或缺包  "
+            continue
+        def name(index):
+            if index==63:
+                return "未归属"
+            r = rows[index]
+            return (r[0] or "未知") + (f" #{r[1]}" if r[1] else "")
+        counts = Counter()
+        for i in range(0,len(data),12):
+            owner,stack = int(data[i:i+2],16),int(data[i+2:i+4],16)
+            if any(j!=63 and j>=len(rows) for j in (owner&63,stack)):
+                return "块索引不匹配",[]
+            region = ("RAM","其他","PSRAM")[owner>>6]
+            usage = "任务栈 · "+name(stack) if stack!=63 else "普通堆 · 用途未知"
+            counts[name(owner&63),region,usage,int(data[i+4:i+12],16)] += 1
+        entries = [(*k,n,k[-1]*n) for k,n in counts.items()]
+        status = " · 统计受限" if parts[0]["flags"]&14 else ""
+        return pending+f"开机 {us/1e6:.1f} 秒 · {total} 块"+status, sorted(entries,key=lambda r:-r[-1])
+    return pending or "无分块数据，等待新固件或下次采样",[]
+
+
+def timing_rows(samples):
+    for s in samples:
+        if "timing" not in s:
+            continue
+        calls,handler,reads,touch,sends,serial = s["timing"]
+        dt,frames,_,draw,flush = s["display"][:5]
+        yield (round(s["uptime"]/1e6,2),round(dt/1000,2),calls,handler/1000,reads,
+               touch/1000,frames,draw/1000,flush/1000,sends or None,serial/1000 if sends else None)
+
+
 def batches(db, key):
     result, pending = [], ""
     for us, in db.execute("SELECT DISTINCT us FROM task_parts WHERE device=? AND boot=? ORDER BY us DESC LIMIT 4", key):
@@ -134,6 +201,13 @@ def open_window(root, db, current, stages, startup, versions):
 
     tasks = table("任务排行","任务 ID 当前堆 峰值 RAM DMA PSRAM 块数 净变化 栈块 栈最低余 栈区 CPU% 绑核 状态",
                   "按分配任务统计，DMA 属于 RAM。栈块含分配对齐，可能记在创建者名下，不能重复相加。CPU 按单核计算。— 表示未采集。")
+    blocks = table("内存分块","分配任务 区域 用途 单块字节 数量 合计字节",
+                   "每分钟采集，按任务、区域、用途和大小合并。栈按地址匹配快照，普通堆无法从分配任务推断调用函数。")
+    blocks.column("用途",width=240)
+    block_note = ttk.Label(blocks.master)
+    block_note.pack(before=blocks,side="top",anchor="w")
+    timing = table("分段耗时","开机秒 周期ms LVGL次数 LVGL毫秒 触摸次数 触摸毫秒 帧数 绘制毫秒 刷屏毫秒 发送次数 串口毫秒",
+                   "各周期累计墙钟时间，含等待。LVGL 包含触摸及绘制等，不可相加或直接当作 CPU 占用。串口列对应上一发送周期。")
     modules = table("模块与开机","初始化阶段 开机秒 RAM变化 DMA变化 PSRAM变化 RAM占用 DMA占用 PSRAM占用",
                     "相邻阶段的全局变化，含并发活动。缺失前一阶段时不推算。")
     apps = table("应用回收","应用 模块 操作 编号 上级 RAM变化 DMA变化 PSRAM变化 剩余资源 结果",
@@ -211,6 +285,12 @@ def open_window(root, db, current, stages, startup, versions):
             if ticket==generation:
                 show_static(data)
         snaps,pending = batches(db,key)
+        note,details = block_rows(db,key)
+        if getattr(blocks,"stamp",None)!=(key,note):
+            blocks.stamp = key,note
+            block_note.config(text=note)
+            fill(blocks,details)
+        fill(timing,timing_rows(samples))
         lines = [f"{key[0]} / {key[1]} · {active} · 最后采样 {s['uptime']/1e6:.1f} 秒   "+
                  "   ".join(f"{k.upper()} {s[k][0]:,} / {s[k][1]:,}" for k in ("ram","dma","psram","flash"))]
         if snaps:

@@ -30,12 +30,13 @@ struct Snapshot {
 };
 struct Row {
     char name[configMAX_TASK_NAME_LEN];
+    TaskHandle_t handle;
     unsigned id, runtime, state, low, stack, ext;
     int core, used, peak, ram, dma, psram, blocks;
 };
 struct Batch {
     Row rows[limit];
-    unsigned count, offset, flags, cost;
+    unsigned count, offset, flags, cost, block_count, block_pos, live_count;
     int64_t time;
     Failures errors;
 };
@@ -47,6 +48,7 @@ void capture(int64_t now)
 {
     memset(&batch, 0, sizeof(batch));
     batch.time = now;
+    static int64_t last_blocks;
     if (!watching) batch.flags |= 1;
     portENTER_CRITICAL(&guard);
     batch.errors = failures;
@@ -63,6 +65,11 @@ void capture(int64_t now)
     if (heap_caps_get_all_task_stat(&info) != ESP_OK) {
         batch.flags |= 4;
         info.task_count = info.heap_count = info.alloc_count = 0;
+    }
+    batch.live_count = unsigned(n);
+    if (!last_blocks || now - last_blocks >= 60000000) {
+        batch.block_count = unsigned(info.alloc_count);
+        last_blocks = now;
     }
     if (info.task_count >= limit) batch.flags |= 4;
     for (size_t i = 0; i < info.heap_count; ++i) {
@@ -86,6 +93,7 @@ void capture(int64_t now)
         auto &r = batch.rows[batch.count++];
         r.core = r.used = r.peak = r.ram = r.dma = r.psram = r.blocks = -1;
         r.state = 5;
+        r.handle = task ? task->xHandle : stat->handle;
         if (task) {
             r.id = task->xTaskNumber;
             r.state = unsigned(task->eCurrentState);
@@ -120,8 +128,50 @@ void capture(int64_t now)
             }
         }
     }
+    // Tasks without tracked allocations have no heap name. Match live handles
+    // using the kernel lookup, never a potentially expired pcTaskName pointer.
+    static const char *const known[] = {"IDLE0", "IDLE1", "lvgl", "esp_timer", "Tmr Svc",
+        "sdio_write", "sdio_read", "sdio_process_rx", "sdio_rx_buf", "rpc_rx", "rpc_tx",
+        "main", "ipc0", "ipc1", "v2_wifi", "tcpip", "sys_evt"};
+    for (const char *name : known) {
+        if (strlen(name) >= configMAX_TASK_NAME_LEN) continue;
+        const auto handle = xTaskGetHandle(name);
+        if (!handle) continue;
+        for (unsigned i = 0; i < n; ++i) {
+            auto &r = batch.rows[i];
+            if (r.handle != handle || r.name[0]) continue;
+            for (unsigned k = 0; name[k]; ++k) r.name[k] = name[k] == ' ' ? '_' : name[k];
+        }
+    }
     batch.cost = unsigned(esp_timer_get_time() - now);
 }
+}
+
+// Keep only snapshot-local row indices, region and size on the wire. Never
+// transmit addresses or payloads. Reuse scratch until the last part is sent.
+void block_record(const char *device, const char *boot, char *line, size_t size)
+{
+    *line = 0;
+    if (batch.block_pos >= batch.block_count) return;
+    const int header = snprintf(line, size,
+        "{\"v\":1,\"type\":\"blocks\",\"device\":\"%s\",\"boot\":\"%s\",\"us\":%lld,"
+        "\"total\":%u,\"offset\":%u,\"data\":\"",
+        device, boot, (long long)batch.time, batch.block_count, batch.block_pos);
+    if (header < 0 || size_t(header) + 15 > size) { *line = 0; return; }
+    size_t used = size_t(header);
+    for (unsigned i = 0; i < 60 && batch.block_pos < batch.block_count && used + 15 <= size; ++i) {
+        const auto &b = scratch.blocks[batch.block_pos++];
+        unsigned owner = 63, stack = 63;
+        for (unsigned j = 0; j < batch.count; ++j) {
+            if (batch.rows[j].handle == b.task) owner = j;
+            if (j < batch.live_count && scratch.tasks[j].pxStackBase == b.address) stack = j;
+        }
+        if (esp_ptr_external_ram(b.address)) owner |= 0x80;
+        else if (!esp_ptr_internal(b.address)) owner |= 0x40;
+        snprintf(line + used, size - used, "%02x%02x%08x", owner, stack, unsigned(b.size));
+        used += 12;
+    }
+    memcpy(line + used, "\"}", 3);
 }
 
 void watch_failures()
@@ -133,6 +183,7 @@ void task_record(const char *device, const char *boot, char *line, size_t size)
 {
     *line = 0;
     if (batch.offset >= batch.count) {
+        if (batch.block_pos < batch.block_count) return;
         const auto now = esp_timer_get_time();
         if (batch.time && now - batch.time < 10000000) return;
         capture(now);

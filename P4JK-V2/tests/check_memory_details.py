@@ -47,6 +47,36 @@ class Details(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.send(dict(self.packet,**bad))
 
+    def test_blocks(self):
+        self.assertFalse(md.block_rows(self.db,self.key)[1])
+        pkt = dict(v=1,type="blocks",device=self.key[0],boot=self.key[1],us=1000,
+                   total=61,offset=60,data="800000001000")
+        self.send(pkt)
+        self.send(pkt)
+        self.assertFalse(md.block_rows(self.db,self.key)[1])
+        self.send(dict(pkt,offset=0,data="003f00000010"*60))
+        self.assertFalse(md.block_rows(self.db,self.key)[1])
+        self.send(self.packet)
+        note,rows = md.block_rows(self.db,self.key)
+        self.assertIn("61",note)
+        self.assertEqual(rows[0],("main #1","PSRAM","任务栈 · main #1",4096,1,4096))
+        self.assertEqual(rows[1][-3:],(16,60,960))
+        for bad in (dict(extra=0),dict(offset=20),dict(data="ff"*6),dict(data="80"*6),
+                    dict(data="a"),dict(data="803f00000100"),dict(total=62)):
+            with self.assertRaises(ValueError):
+                self.send(dict(pkt,**bad))
+
+    def test_timing(self):
+        old = sample()
+        self.assertEqual(list(md.timing_rows([old])),[])
+        new = dict(sample(2),display=[1000000,1,60,4000,3000,123,0,153600,1],
+                   timing=[60,15000,30,7000,4,52000])
+        self.send(new)
+        self.assertEqual(next(md.timing_rows([new]))[2:],(60,15,30,7,1,4,3,4,52))
+        for bad in ([],[0]*7,[0]*5+[-1],[0]*5+[True]):
+            with self.assertRaises(ValueError):
+                self.send(dict(new,timing=bad))
+
     def test_trend(self):
         samples = [dict(sample(i),ram=[100*i,10000,0]) for i in range(60,0,-1)]
         self.assertIn("持续增长",md.growth(samples))
@@ -77,7 +107,7 @@ class Details(unittest.TestCase):
                 win.withdraw()
                 root.update()
                 book = next(w for w in win.winfo_children() if w.winfo_class()=="TNotebook")
-                self.assertEqual(len(book.tabs()),5)
+                self.assertEqual(len(book.tabs()),7)
         finally:
             root.destroy()
 

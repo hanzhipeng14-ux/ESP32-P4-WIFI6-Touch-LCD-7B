@@ -19,10 +19,15 @@ METRICS = ("cpu0", "cpu1", "ram", "dma", "psram", "flash")
 
 
 def check_sample(s):
-    if not isinstance(s, dict) or set(s) - {"display"} != set(
+    if not isinstance(s, dict) or set(s) - {"display","timing"} != set(
         "v type device boot firmware image seq uptime rssi cpu ram dma psram flash cursor".split()
     ) or s["type"] != "sample" or s["v"] != 1:
         raise ValueError("sample")
+    if "timing" in s:
+        timing = s["timing"]
+        if ("display" not in s or type(timing) is not list or len(timing)!=6 or
+                any(type(x)!=int or not 0 <= x < 2**32 for x in timing)):
+            raise ValueError("timing")
     if "display" in s:
         p = s["display"]
         if (type(p) is not list or len(p)!=9 or
@@ -66,6 +71,9 @@ class Store:
         self.db.executescript("""
             CREATE INDEX IF NOT EXISTS op_filters ON operations(device,boot,app,module,action);
             CREATE TABLE IF NOT EXISTS monitor_settings(name TEXT PRIMARY KEY,value TEXT);
+            CREATE TABLE IF NOT EXISTS block_parts(
+                device TEXT, boot TEXT, us INTEGER, part INTEGER, total INTEGER, data TEXT,
+                PRIMARY KEY(device,boot,us,part));
             CREATE TABLE IF NOT EXISTS task_parts(
                 device TEXT, boot TEXT, us INTEGER, part INTEGER, payload TEXT,
                 PRIMARY KEY(device,boot,us,part));
@@ -135,6 +143,8 @@ class Store:
         if obj.get("type") == "sample":
             self.save(obj,[],None)
             return ("sample",obj)
+        if obj.get("type") == "blocks":
+            return memory_details.accept_blocks(self.db, obj)
         if obj.get("type") == "tasks":
             return memory_details.accept(self.db, obj)
         if obj.get("type") == "stage":

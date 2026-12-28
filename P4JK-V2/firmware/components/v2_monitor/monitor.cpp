@@ -20,10 +20,15 @@ unsigned next_stage;
 int cpu[2]{-1,-1};
 
 // One writer on the existing main task. Ordinary IDF log lines are ignored by the PC.
+unsigned send_us, send_calls;
 bool emit(const char *line)
 {
+    const auto start = esp_timer_get_time();
     const int n = printf("@P4JK %s\n", line);
-    if (n < 0 || fflush(stdout) != 0) {
+    const auto status = fflush(stdout);
+    send_us += unsigned(esp_timer_get_time() - start);
+    ++send_calls;
+    if (n < 0 || status != 0) {
         ESP_LOGE("monitor", "Console write failed");
         return false;
     }
@@ -95,6 +100,9 @@ void tick()
     }
     last = now;
     if (now >= 30000000) checkpoint(Stage::Baseline);
+    // Report the preceding complete send cycle, including its sample line.
+    const unsigned previous_calls = send_calls, previous_us = send_us;
+    send_calls = send_us = 0;
     char line[896];
     // Bound console work. Replay buffered operations for late readers when idle.
     if (event_record(cursor, line, sizeof(line))) {
@@ -105,6 +113,8 @@ void tick()
     }
     stage_record(line, sizeof(line));
     task_record(device, boot, line, sizeof(line));
+    if (line[0]) emit(line);
+    block_record(device, boot, line, sizeof(line));
     if (line[0]) emit(line);
     auto s = source->read();
     auto radio = wifi::view(0);
@@ -118,7 +128,7 @@ void tick()
         "\"image\":\"%s\",\"seq\":%u,\"uptime\":%lld,\"rssi\":%d,\"cpu\":[%d,%d],"
         "\"ram\":[%zu,%zu,%zu],\"dma\":[%zu,%zu,%zu],\"psram\":[%zu,%zu,%zu],"
         "\"flash\":[%zu,%zu,%u],\"cursor\":%u,"
-        "\"display\":[%u,%u,%d,%u,%u,%u,%u,%u,%d]}",
+        "\"display\":[%u,%u,%d,%u,%u,%u,%u,%u,%d],\"timing\":[%u,%u,%u,%u,%u,%u]}",
         device, boot, app->version, image, unsigned(s.sequence), (long long)s.uptime_us,
         radio.signal, cpu[0], cpu[1],
         m.internal.usage.used, m.internal.usage.total, m.internal.largest,
@@ -127,7 +137,8 @@ void tick()
         m.flash.app.used, m.flash.app.total, unsigned(m.flash.chip_bytes), unsigned(cursor),
         unsigned(perf.elapsed_us), unsigned(perf.frames), int(perf.syncs), unsigned(perf.draw_us),
         unsigned(perf.flush_us), unsigned(perf.pixels), unsigned(perf.slow), unsigned(perf.bytes),
-        int(perf.external));
+        int(perf.external), unsigned(perf.handlers), unsigned(perf.handler_us),
+        unsigned(perf.touches), unsigned(perf.touch_us), previous_calls, previous_us);
     if (n > 0 && size_t(n) < sizeof(line)) emit(line);
     else ESP_LOGE("monitor", "Sample too long");
 }

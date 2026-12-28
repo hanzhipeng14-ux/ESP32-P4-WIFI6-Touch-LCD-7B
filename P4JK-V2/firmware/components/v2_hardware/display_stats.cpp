@@ -94,7 +94,29 @@ extern "C" esp_err_t __wrap_esp_lcd_dpi_panel_register_event_callbacks(
     return err;
 }
 
+// Inclusive wall time. Touch and render can be nested in the handler.
+extern "C" uint32_t __real_lv_timer_handler(void);
+extern "C" uint32_t __wrap_lv_timer_handler(void)
+{
+    const auto start = esp_timer_get_time();
+    const auto delay = __real_lv_timer_handler();
+    const auto elapsed = esp_timer_get_time() - start;
+    portENTER_CRITICAL(&gate);
+    ++totals.handlers;
+    totals.handler_us += uint32_t(elapsed);
+    portEXIT_CRITICAL(&gate);
+    return delay;
+}
+
 namespace v2 {
+void record_touch(uint32_t elapsed)
+{
+    portENTER_CRITICAL(&gate);
+    ++totals.touches;
+    totals.touch_us += elapsed;
+    portEXIT_CRITICAL(&gate);
+}
+
 void observe_display(lv_display_t *display)
 {
     lv_display_add_event_cb(display, observe, LV_EVENT_ALL, nullptr);

@@ -8,6 +8,10 @@
 #include "esp_log.h"
 #include "esp_attr.h"
 #include <cstdio>
+#include <cstring>
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "v2_display_stats.hpp"
 
 namespace v2 {
 void observe_display(lv_display_t *display);
@@ -50,12 +54,15 @@ public:
 template<size_t N, typename... Args>
 void update(lv_obj_t *label, char (&buffer)[N], const char *format, Args... args)
 {
-    const int n = std::snprintf(buffer, N, format, args...);
+    char next[N];
+    const int n = std::snprintf(next, N, format, args...);
     if (n < 0 || static_cast<size_t>(n) >= N) {
         ESP_LOGE("page", "Label formatting failed or truncated");
         lv_label_set_text_static(label, "Format error");
         return;
     }
+    if (lv_label_get_text(label) == buffer && std::strcmp(buffer, next) == 0) return;
+    std::memcpy(buffer, next, size_t(n) + 1);
     lv_label_set_text_static(label, buffer);
 }
 
@@ -122,10 +129,12 @@ void show_heap(Row &r, const HeapStats &h)
 esp_err_t read_touch(esp_lcd_touch_handle_t tp, esp_lcd_touch_point_data_t *points,
                      uint8_t *count, uint8_t capacity, void *)
 {
+    const auto start = esp_timer_get_time();
     ++touch.reads;
     *count = 0;
     auto err = esp_lcd_touch_read_data(tp);
     if (err == ESP_OK) err = esp_lcd_touch_get_data(tp, points, count, capacity);
+    record_touch(uint32_t(esp_timer_get_time() - start));
     touch.failed = err != ESP_OK;
     if (touch.failed) {
         *count = 0;
@@ -164,9 +173,9 @@ void pressed(lv_event_t *)
 void draw(lv_timer_t *)
 {
     if (wifi_visible()) return;
-    show_touch();
     const auto s = channel.read();
     if (!s.sequence || s.sequence == rendered) return;
+    show_touch();
     if (!rendered) {
         Row &chip = rows[3], &r = rows[4];
         const auto &f = s.memory.flash;
@@ -398,7 +407,14 @@ lv_indev_t *__real_esp_lv_adapter_register_touch(const esp_lv_adapter_touch_conf
 
 esp_err_t __wrap_esp_lv_adapter_init(const esp_lv_adapter_config_t *cfg)
 {
-    const auto err = __real_esp_lv_adapter_init(cfg);
+    if (!cfg) return __real_esp_lv_adapter_init(cfg);
+    auto options = *cfg;
+    // The adapter rounds milliseconds down to ticks. Avoid a zero-tick spin.
+    constexpr uint32_t tick_ms = (1000U + configTICK_RATE_HZ - 1) / configTICK_RATE_HZ;
+    if (options.task_min_delay_ms < tick_ms) options.task_min_delay_ms = tick_ms;
+    if (options.task_max_delay_ms < options.task_min_delay_ms)
+        options.task_max_delay_ms = options.task_min_delay_ms;
+    const auto err = __real_esp_lv_adapter_init(&options);
     if (err == ESP_OK) v2::checkpoint(v2::Stage::Lvgl);
     return err;
 }
