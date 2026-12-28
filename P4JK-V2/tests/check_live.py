@@ -84,6 +84,13 @@ class Baselines(unittest.TestCase):
         self.feed([104])
         self.assertEqual(self.records()[0]["first_seq"],75)
 
+    def test_resident_app_excluded_until_all_ended(self):
+        self.feed(range(1,41),scene=[3,2])
+        self.feed(range(41,81),scene=[2,2])
+        self.assertFalse(self.records())
+        self.feed(range(81,116),scene=[1,2])
+        self.assertEqual(self.records()[0]["first_seq"],86)
+
     def test_unknown(self):
         for i in range(1,40):
             self.store.save(sample(i),[],None)

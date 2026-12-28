@@ -50,6 +50,16 @@ class Operations(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.h.ingest([line(result=-1)])
 
+    def test_test_app_replay(self):
+        actions = ["app_start","test_alloc","increment","app_suspend","app_resume","close","close_audit"]
+        self.h.ingest([line(i,app="test1",action=action,remaining=0 if action=="close_audit" else -1,
+                            parent=6 if i==7 else 0) for i,action in enumerate(actions,1)])
+        session = self.h.sessions()[0]
+        events = list(self.h.events(session,app="test1"))
+        self.assertEqual([e["action"] for e in events],actions)
+        self.assertEqual(events[-1]["parent"],events[-2]["id"])
+        self.assertEqual(list(self.h.events(session,failed=True)),[])
+
     def test_atomic_rejection(self):
         for bad in (line(2,password="redacted"),line(2,end=1),line(2,v=2),
                     line(2,action="close_audit"),line(2,id=True),"bad"):

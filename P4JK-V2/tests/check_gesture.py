@@ -28,17 +28,31 @@ assert not re.search(r"\b(?:xTaskCreate\w*|malloc|calloc|new|vTaskDelay|lv_snaps
 assert "lv_display_get_layer_top" in gesture and "LV_OBJ_FLAG_PRESS_LOCK" in gesture
 assert "!first_point" in gesture and "gesture::contact" in page
 assert "lv_indev_wait_release" in gesture and "LV_EVENT_PRESS_LOST" in gesture
-assert "distance = 80" in header and "hold_ms = 350" in header
+assert "distance = 60" in header and "hold_ms = 350" in header
 assert "timeout_ms = 2000" in header and "strip = 36" in header
-for source,name in [(page,"button"),(wifi,"keys"),(manager,"button")]:
+for source,name in [(page,"button"),(wifi,"keys")]:
     def coords(method):
         match = re.search(rf"lv_obj_set_{method}\({name},\s*[^,]+,\s*(\d+)\)",source)
         return int(match[1])
     assert coords("pos") + coords("size") <= 564
-assert "manager_visible() ? 2u : 1u" in monitor
-assert "app::suspend" in manager and "app::end" not in manager
+controls = re.findall(r'control\(root,(\d+),(\d+),(\d+),"([^"]+)"',manager)
+assert {c[3] for c in controls} == {"Prev","Next","New Test","End","Home","Restore"}
+assert all(int(x)>=512 and int(x)+int(w)<=1024 and int(y)+64<=564 for x,y,w,_ in controls)
+cleanup = page.split("esp_err_t delete_page",1)[1].split("lv_obj_delete",1)[0]
+assert cleanup.index("close_wifi()") < cleanup.index("return closed") < cleanup.index("shutdown_desktop()") < cleanup.index("gesture::detach()")
+fixture = read(components / "v2_taskmgr/test_app.cpp")
+assert "MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT" in fixture
+assert fixture.index("app::track(id,c.buffer") < fixture.index("app::track(id,c.view")
+assert "app::end(id)" in fixture and "app::query(id,info)" in fixture
+assert "lv_snapshot_take" not in fixture and "xTaskCreate" not in fixture
+assert "gesture::distance" not in manager
+assert "resident ? 3u : 1u" in page
+assert "desktop_scene()" in monitor
+assert "app::suspend" in manager and "app::resume" in manager
 assert "No running apps" in manager and "leave_settings(parent)" in manager
 for action in ("swipe_home","swipe_hold","gesture_cancel","manager_home",
-               "manager_open","manager_close","app_suspend","switch_failed"):
-    assert action in NAMES and f'"{action}"' in gesture+manager
+               "manager_open","manager_close","app_suspend","switch_failed",
+               "new_test","test_alloc","increment","app_start","app_resume","card_prev",
+               "card_next","card_restore","card_end","card_cancel","close_audit"):
+    assert action in NAMES and f'"{action}"' in gesture+manager+fixture
 print("PASS: gesture wiring, layout bounds, trace names and scene isolation (source only)")

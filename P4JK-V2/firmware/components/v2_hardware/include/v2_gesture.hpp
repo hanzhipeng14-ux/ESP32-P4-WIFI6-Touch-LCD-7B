@@ -3,7 +3,7 @@
 
 namespace v2::gesture {
 constexpr int width = 1024, height = 600, strip = 36, edge = height - strip;
-constexpr int distance = 80, jitter = 16;
+constexpr int distance = 60, jitter = 16;
 constexpr uint32_t hold_ms = 350, timeout_ms = 2000;
 enum class Action : uint8_t { None, Home, Manager, Cancel };
 

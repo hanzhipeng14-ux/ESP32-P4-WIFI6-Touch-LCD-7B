@@ -231,7 +231,7 @@ void tick()
         m.internal_dma.usage.used, m.internal_dma.usage.total, m.internal_dma.largest,
         m.psram.usage.used, m.psram.usage.total, m.psram.largest,
         m.flash.app.used, m.flash.app.total, unsigned(m.flash.chip_bytes), unsigned(cursor),
-        manager_visible() ? 2u : 1u, unsigned(radio.baseline),
+        desktop_scene(), unsigned(radio.baseline),
         unsigned(perf.elapsed_us), unsigned(perf.frames), int(perf.syncs), unsigned(perf.draw_us),
         unsigned(perf.flush_us), unsigned(perf.pixels), unsigned(perf.slow), unsigned(perf.bytes),
         int(perf.external), unsigned(perf.handlers), unsigned(perf.handler_us),

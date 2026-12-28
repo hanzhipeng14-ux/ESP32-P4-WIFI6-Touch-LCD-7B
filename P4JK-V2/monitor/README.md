@@ -4,7 +4,20 @@
 
 底部 36 px 由系统独占。有效上滑松手记录 `swipe_home`，停留记录 `swipe_hold`，取消记录 `gesture_cancel`。不记录坐标、轨迹或键值。父操作覆盖按下到路由完成。管理器打开、关闭和右侧 Home 分别记录 `manager_open`、`manager_close`、`manager_home`。挂起记录 `app_suspend`，路由失败记录 `switch_failed`。设置页沿用 WiFi 的 close 和 close_audit。id、parent 仅表示操作关系。
 
-场景 2 表示任务管理器，保留采样但不参与诊断页基准。实机需核对右侧上滑、停留后松手不穿透、键盘滑动不触发导航、WiFi 共享持有、无应用空状态、重复开关后资源回收和错误分支。未接入卡片、恢复或结束按钮。
+场景 2 表示任务管理器，场景 3 表示有实例驻留（含挂起）。两者保留采样但不参与诊断页基准。当前底部上滑距离 60 px，停留 350 ms。实机需核对右侧操作、停留后松手不穿透、键盘防误触和 WiFi 共享持有。
+
+## 01.38 卡片与临时测试 APP
+
+从管理器右侧 New Test 启动。test1～test4 表示可复用的测试槽位，操作 id 与 parent 保留原义。每次启动申请 64 KiB PSRAM 和一个 LVGL 页面，Add 1 更新实例计数。上滑回桌面保留资源，停留查看卡片。点击或 Restore 恢复，左右滑动或 Prev、Next 切换，卡片内上滑 90 px 或 End 结束。卡片仅展示状态、计数和已登记字节，不保存截图。
+
+| 操作 | 监控记录 |
+|---|---|
+| 启动、分配、失败回滚 | new_test、app_start、test_alloc、失败时 close_audit |
+| 计数与挂起 | increment、app_suspend |
+| 卡片切换、取消、恢复 | card_prev、card_next、card_cancel、card_restore、app_resume |
+| 结束及回收 | card_end、close、close_audit，失败保留实例 |
+
+验收时开两实例分别计数并交替恢复，再测满四槽、内存不足和逐个结束。核对每次 close_audit 的 remaining、结果、操作序号，以及最终回桌面同条件的堆和最大块。登记字节不含 LVGL 子控件内部开销。WiFi 专用验收规则不用于测试 APP。无新增后台任务或外设。
 
 ## 纯净系统基准与版本对比
 

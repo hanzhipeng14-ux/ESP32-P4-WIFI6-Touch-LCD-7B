@@ -5,5 +5,5 @@ namespace v2::taskmgr {
 // LVGL coordinator only. The desktop owns the lifetime of this overlay.
 esp_err_t home(uint32_t parent);
 esp_err_t open(uint32_t parent);
-void shutdown();
+esp_err_t shutdown();
 }

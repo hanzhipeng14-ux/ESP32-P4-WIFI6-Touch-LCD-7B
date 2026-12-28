@@ -1,5 +1,6 @@
 // Host-only cases for the production state machine. Include v2_hardware/include.
 #include "v2_gesture.hpp"
+#include "../firmware/components/v2_taskmgr/card_input.hpp"
 #include <cassert>
 #ifdef NDEBUG
 #error Gesture checks require assertions
@@ -14,10 +15,10 @@ int main()
     s.press(800,580,0,true);
     assert(s.update(800,400,100,true) == Action::None);
     s.press(800,edge,0,false);
-    assert(s.update(800,edge-79,100,true) == Action::Cancel);
+    assert(s.update(800,edge-59,100,true) == Action::Cancel);
     s.press(800,edge,0,false);
-    assert(s.update(800,edge-80,100,true) == Action::Home);
-    assert(s.update(800,edge-80,101,true) == Action::None);
+    assert(s.update(800,edge-60,100,true) == Action::Home);
+    assert(s.update(800,edge-60,101,true) == Action::None);
     s.press(800,580,0,false);
     assert(s.update(800,480,401,true) == Action::Home);
     s.press(800,580,0,false);
@@ -41,4 +42,25 @@ int main()
     assert(s.update(800,420,5,true) == Action::Home);
     s.press(800,580,0,false);
     assert(s.cancel() == Action::Cancel && s.cancel() == Action::None);
+
+    using v2::taskmgr::Choice;
+    v2::taskmgr::CardInput card;
+    card.press(600,350);
+    assert(card.release(601,353) == Choice::Restore);
+    assert(card.release(601,353) == Choice::Cancel);
+    card.press(600,350);
+    card.move(620,350);
+    assert(card.release(600,350) == Choice::Cancel);
+    card.press(600,350);
+    assert(card.release(536,350) == Choice::Next);
+    card.press(600,350);
+    assert(card.release(664,350) == Choice::Previous);
+    card.press(600,350);
+    assert(card.release(600,261) == Choice::Cancel);
+    card.press(600,350);
+    assert(card.release(600,260) == Choice::End);
+    card.press(600,350);
+    assert(card.release(530,260) == Choice::Cancel);
+    card.press(600,350);
+    assert(card.release(600,450) == Choice::Cancel);
 }

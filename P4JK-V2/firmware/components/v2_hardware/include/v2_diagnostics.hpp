@@ -6,12 +6,12 @@ namespace v2 {
 struct Desktop {
     esp_err_t (*home)(uint32_t parent);
     esp_err_t (*manager)(uint32_t parent);
-    void (*shutdown)();
+    esp_err_t (*shutdown)();
 };
 esp_err_t start_diagnostics(Resources &, const Desktop &);
 esp_err_t leave_settings(uint32_t parent);
-void manager_visible(bool visible);
-bool manager_visible();
+void manager_visible(bool visible, bool resident);
+unsigned desktop_scene();
 void navigation_error();
 esp_err_t start_panel(Resources &);
 esp_err_t start_page(Resources &);

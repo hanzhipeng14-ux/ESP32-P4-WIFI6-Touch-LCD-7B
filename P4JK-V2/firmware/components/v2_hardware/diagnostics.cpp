@@ -19,8 +19,8 @@ namespace v2 {
 void observe_display(lv_display_t *display);
 namespace {
 Events channel;
-void (*shutdown_desktop)() = nullptr;
-std::atomic<bool> overlay{false};
+esp_err_t (*shutdown_desktop)() = nullptr;
+std::atomic<unsigned> scene{1};
 lv_display_t *display = nullptr;
 lv_obj_t *page = nullptr;
 struct Row {
@@ -141,7 +141,7 @@ esp_err_t read_touch(esp_lcd_touch_handle_t tp, esp_lcd_touch_point_data_t *poin
 
 void draw(lv_timer_t *)
 {
-    if (wifi_visible() || manager_visible()) return;
+    if (wifi_visible() || desktop_scene() == 2) return;
     const auto s = channel.read();
     if (!s.sequence || s.sequence == rendered) return;
     if (!rendered) {
@@ -239,11 +239,14 @@ esp_err_t delete_page(void *root)
 {
     DisplayLock guard;
     if (!guard.locked) return ESP_ERR_TIMEOUT;
-    gesture::detach();
-    if (shutdown_desktop) shutdown_desktop();
-    shutdown_desktop = nullptr;
     const auto closed = close_wifi();
     if (closed != ESP_OK) return closed;
+    if (shutdown_desktop) {
+        const auto result = shutdown_desktop();
+        if (result != ESP_OK) return result;
+    }
+    shutdown_desktop = nullptr;
+    gesture::detach();
     if (input) esp_lv_adapter_set_touch_callbacks(input, nullptr);
     input = nullptr;
     lv_obj_delete(static_cast<lv_obj_t *>(root));
@@ -257,8 +260,11 @@ esp_err_t delete_page(void *root)
 } // namespace
 
 Events &events() { return channel; }
-void manager_visible(bool visible) { overlay.store(visible); }
-bool manager_visible() { return overlay.load(); }
+void manager_visible(bool visible, bool resident)
+{
+    scene.store(visible ? 2u : resident ? 3u : 1u);
+}
+unsigned desktop_scene() { return scene.load(); }
 esp_err_t leave_settings(uint32_t parent) { return close_wifi(parent); }
 void navigation_error()
 {

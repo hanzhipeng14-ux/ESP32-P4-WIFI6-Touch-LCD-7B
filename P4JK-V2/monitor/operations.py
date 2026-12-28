@@ -14,7 +14,11 @@ NAMES = dict(manual_on="手动开启", manual_off="取消手动保持", power_do
              save_profile="保存配置", forget="忘记网络", init="初始化",
              swipe_home="上滑回桌面", swipe_hold="上滑停留", gesture_cancel="手势取消",
              manager_open="打开任务管理器", manager_close="关闭任务管理器",
-             manager_home="管理器返回桌面", app_suspend="挂起应用", switch_failed="切换失败")
+             manager_home="管理器返回桌面", app_suspend="挂起应用", switch_failed="切换失败",
+             new_test="新建测试应用", app_start="启动应用", test_alloc="申请测试资源",
+             increment="测试计数加一", card_restore="选择恢复", app_resume="恢复应用",
+             card_prev="上一张卡片", card_next="下一张卡片", card_end="结束卡片应用",
+             card_cancel="取消卡片手势")
 
 
 def validate(row):
