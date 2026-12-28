@@ -1,0 +1,408 @@
+#include "v2_wifi.hpp"
+#include "esp_event.h"
+#include "esp_log.h"
+#include "esp_netif.h"
+#include "esp_timer.h"
+#include "esp_wifi.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "nvs_flash.h"
+#include <cstdlib>
+#include <cstdio>
+#include <cstring>
+#include <new>
+
+namespace v2::wifi {
+namespace {
+// UI never waits for SDIO, NVS or scan completion. Only copy small values under lock.
+portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+struct Guard {
+    Guard() { portENTER_CRITICAL(&mux); }
+    ~Guard() { portEXIT_CRITICAL(&mux); }
+};
+struct Profile {
+    char name[33], digits[65];
+    uint8_t auth;
+};
+struct Command {
+    Action action;
+    unsigned token;
+    Profile profile;
+};
+Command pending{};
+View info{};
+Network *list = nullptr;
+bool running, stopping, ready;
+unsigned epoch;
+esp_netif_t *netif;
+bool initialized, started;
+nvs_handle_t storage;
+Profile saved{}, target{};
+bool want, trying, online, save_pending;
+int64_t deadline, check_signal;
+unsigned delay_s = 1;
+
+void wipe(Profile &p)
+{
+    volatile char *d = p.digits;
+    for (size_t i = 0; i < sizeof(p.digits); ++i) d[i] = 0;
+    p = {};
+}
+
+void state(const char *text)
+{
+    Guard guard;
+    info.state = text;
+    if (!online) {
+        info.ip[0] = info.connected[0] = 0;
+        info.signal = 0;
+    }
+}
+
+bool supported(unsigned auth)
+{
+    return auth == WIFI_AUTH_OPEN || auth == WIFI_AUTH_WPA2_PSK ||
+           auth == WIFI_AUTH_WPA_WPA2_PSK || auth == WIFI_AUTH_WPA3_PSK ||
+           auth == WIFI_AUTH_WPA2_WPA3_PSK;
+}
+
+bool valid(const Profile &p)
+{
+    if (!p.name[0] || p.name[32] || p.digits[64] || !supported(p.auth)) return false;
+    const size_t n = strlen(p.digits);
+    if (p.auth == WIFI_AUTH_OPEN) return !n;
+    return n >= 8 && n <= (p.auth == WIFI_AUTH_WPA3_PSK ? 63u : 64u) &&
+           strspn(p.digits, "0123456789") == n;
+}
+
+void scan(unsigned token)
+{
+    {
+        Guard guard;
+        if (token != epoch) return;
+        info.scan_status = "Scanning...";
+    }
+    uint16_t n = 0;
+    auto err = esp_wifi_scan_start(nullptr, true);
+    if (err == ESP_OK) err = esp_wifi_scan_get_ap_num(&n);
+    Network *next = nullptr;
+    unsigned used = 0;
+    if (err == ESP_OK && n) {
+        auto *aps = new(std::nothrow) wifi_ap_record_t[n];
+        next = new(std::nothrow) Network[n]{};
+        if (!aps || !next) err = ESP_ERR_NO_MEM;
+        // ESP-IDF returns records in descending RSSI order.
+        else err = esp_wifi_scan_get_ap_records(&n, aps);
+        for (unsigned i = 0; err == ESP_OK && i < n; ++i) {
+            if (!aps[i].ssid[0]) continue;
+            Network &item = next[used++];
+            memcpy(item.name, aps[i].ssid, 32);
+            item.signal = aps[i].rssi;
+            item.auth = aps[i].authmode;
+        }
+        delete[] aps;
+    }
+    if (err != ESP_OK || !n) esp_wifi_clear_ap_list();
+    {
+        Guard guard;
+        if (token == epoch) {
+            info.scan_status = err == ESP_OK ? (used ? "By signal" : "No networks") :
+                               err == ESP_ERR_NO_MEM ? "Low memory" : "Scan failed - retry";
+            if (err == ESP_OK && used) {
+                list = next;
+                next = nullptr;
+                info.count = used;
+            }
+            ++info.generation;
+        }
+    }
+    delete[] next;
+}
+
+void retry(const char *why)
+{
+    online = trying = false;
+    deadline = esp_timer_get_time() + delay_s * 1000000LL;
+    if (delay_s < 32) delay_s *= 2;
+    state(why);
+}
+
+void connect_target()
+{
+    wifi_config_t cfg{};
+    memcpy(cfg.sta.ssid, target.name, sizeof(cfg.sta.ssid));
+    memcpy(cfg.sta.password, target.digits, sizeof(cfg.sta.password));
+    cfg.sta.threshold.authmode = static_cast<wifi_auth_mode_t>(target.auth);
+    cfg.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
+    cfg.sta.pmf_cfg.required = target.auth == WIFI_AUTH_WPA3_PSK;
+    auto err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
+    volatile uint8_t *bytes = cfg.sta.password;
+    for (size_t i = 0; i < sizeof(cfg.sta.password); ++i) bytes[i] = 0;
+    if (err == ESP_OK) err = esp_wifi_connect();
+    if (err != ESP_OK) {
+        retry("Connect failed - retrying");
+        return;
+    }
+    trying = true;
+    deadline = esp_timer_get_time() + 20000000;
+    check_signal = 0;
+    state("Connecting...");
+}
+
+void log_memory(const char *phase)
+{
+    const auto m = measure_memory();
+    ESP_LOGI("v2_wifi", "%s free bytes: internal %zu, DMA subset %zu, PSRAM %zu",
+             phase, m.internal.usage.free_bytes, m.internal_dma.usage.free_bytes,
+             m.psram.usage.free_bytes);
+}
+
+void poll_link()
+{
+    if (!want) return;
+    const auto now = esp_timer_get_time();
+    if (!online && !trying) {
+        if (now >= deadline) connect_target();
+        return;
+    }
+    if (now < check_signal) return;
+    check_signal = now + (online ? 5000000 : 1000000);
+    wifi_ap_record_t ap{};
+    esp_netif_ip_info_t addr{};
+    if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK ||
+        strncmp(reinterpret_cast<const char *>(ap.ssid), target.name, 32) ||
+        !esp_netif_is_netif_up(netif) || esp_netif_get_ip_info(netif, &addr) != ESP_OK ||
+        !addr.ip.addr) {
+        if (online || now >= deadline) {
+            esp_wifi_disconnect();
+            retry(online ? "Link lost - retrying" : "Check password / signal");
+        }
+        return;
+    }
+    const bool just_connected = !online;
+    if (just_connected) log_memory("got IP");
+    online = true;
+    trying = false;
+    delay_s = 1;
+    if (just_connected && save_pending && storage && nvs_set_blob(storage, "profile", &target, sizeof(target)) == ESP_OK &&
+        nvs_commit(storage) == ESP_OK) {
+        saved = target;
+        save_pending = false;
+    }
+    char ip[16]{};
+    snprintf(ip, sizeof(ip), IPSTR, IP2STR(&addr.ip));
+    Guard guard;
+    info.state = save_pending ? "Online - not saved" : "Online";
+    memcpy(info.connected, target.name, sizeof(info.connected));
+    info.signal = ap.rssi;
+    memcpy(info.ip, ip, sizeof(ip));
+}
+
+void execute(const Command &cmd)
+{
+    if (cmd.action == Action::scan) {
+        if (trying) {
+            esp_wifi_disconnect();
+            trying = false;
+            deadline = 0;
+        }
+        scan(cmd.token);
+        return;
+    }
+    esp_wifi_disconnect();
+    want = trying = online = save_pending = false;
+    wipe(target);
+    if (cmd.action == Action::forget) {
+        auto err = storage ? nvs_erase_key(storage, "profile") : ESP_FAIL;
+        if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+        if (err == ESP_OK) err = nvs_commit(storage);
+        wifi_config_t blank{};
+        auto cleared = esp_wifi_set_config(WIFI_IF_STA, &blank);
+        if (err == ESP_OK) wipe(saved);
+        state(err != ESP_OK ? "Forget failed" : cleared == ESP_OK ? "Forgotten" : "Saved removed; reset WiFi");
+    } else if (cmd.action == Action::disconnect) state("Disconnected");
+    else {
+        target = cmd.action == Action::join ? cmd.profile : saved;
+        if (!valid(target)) {
+            state("No saved network");
+            return;
+        }
+        want = true;
+        save_pending = cmd.action == Action::join;
+        delay_s = 1;
+        deadline = 0;
+    }
+}
+
+esp_err_t init()
+{
+    if (nvs_flash_init() == ESP_OK &&
+        nvs_open("v2_wifi", NVS_READWRITE, &storage) == ESP_OK) {
+        size_t size = sizeof(saved);
+        if (nvs_get_blob(storage, "profile", &saved, &size) != ESP_OK ||
+            size != sizeof(saved) || !valid(saved)) wipe(saved);
+    }
+    auto err = esp_netif_init();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return err;
+    err = esp_event_loop_create_default();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return err;
+    netif = esp_netif_create_default_wifi_sta();
+    if (!netif) return ESP_ERR_NO_MEM;
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    cfg.nvs_enable = 0;
+    if ((err = esp_wifi_init(&cfg)) != ESP_OK) return err;
+    initialized = true;
+    if ((err = esp_wifi_set_storage(WIFI_STORAGE_RAM)) != ESP_OK ||
+        (err = esp_wifi_set_mode(WIFI_MODE_STA)) != ESP_OK ||
+        (err = esp_wifi_start()) != ESP_OK) return err;
+    started = true;
+    return ESP_OK;
+}
+
+void worker(void *)
+{
+    const auto result = init();
+    if (result == ESP_OK) {
+        state(storage ? "Ready" : "Ready - no storage");
+        target = saved;
+        want = valid(target);
+        {
+            Guard guard;
+            ready = true;
+        }
+        for (;;) {
+            Command cmd{};
+            {
+                Guard guard;
+                if (stopping) break;
+                cmd = pending;
+                if (cmd.action == Action::join) wipe(pending.profile);
+                pending.action = Action::idle;
+            }
+            if (cmd.action != Action::idle) execute(cmd);
+            if (cmd.action == Action::join) wipe(cmd.profile);
+            poll_link();
+            vTaskDelay(pdMS_TO_TICKS(150));
+        }
+    } else {
+        ESP_LOGE("v2_wifi", "Initialization failed: %s", esp_err_to_name(result));
+        state("C6 init failed - offline");
+    }
+    if (started) esp_wifi_stop();
+    if (initialized) esp_wifi_deinit();
+    if (netif) esp_netif_destroy_default_wifi(netif);
+    if (storage) nvs_close(storage);
+    wipe(saved);
+    wipe(target);
+    {
+        Guard guard;
+        ready = running = false;
+        wipe(pending.profile);
+    }
+    vTaskDelete(nullptr);
+}
+} // namespace
+
+esp_err_t start(Resources &)
+{
+    {
+        Guard guard;
+        if (running) return ESP_ERR_INVALID_STATE;
+        stopping = started = initialized = online = trying = save_pending = false;
+        netif = nullptr;
+        storage = 0;
+        deadline = 0;
+        delay_s = 1;
+        pending = {};
+        info = {};
+        info.state = "Starting C6...";
+        running = true;
+    }
+    log_memory("before WiFi task");
+    if (xTaskCreate(worker, "v2_wifi", 6144, nullptr, 3, nullptr) != pdPASS) {
+        Guard guard;
+        running = false;
+        info.state = "WiFi task unavailable";
+    }
+    return ESP_OK; // radio failure must not take down the local dashboard
+}
+
+esp_err_t stop()
+{
+    {
+        Guard guard;
+        stopping = true;
+    }
+    close_list();
+    const auto until = esp_timer_get_time() + 15000000;
+    for (;;) {
+        {
+            Guard guard;
+            if (!running) return ESP_OK;
+        }
+        if (esp_timer_get_time() >= until) return ESP_ERR_TIMEOUT;
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
+
+View view(unsigned index)
+{
+    Guard guard;
+    View result = info;
+    if (index < info.count) result.selected = list[index];
+    return result;
+}
+
+const char *security(uint8_t auth)
+{
+    switch (auth) {
+    case WIFI_AUTH_OPEN: return "Open";
+    case WIFI_AUTH_WPA2_PSK: return "WPA2";
+    case WIFI_AUTH_WPA_WPA2_PSK: return "WPA/WPA2";
+    case WIFI_AUTH_WPA3_PSK: return "WPA3";
+    case WIFI_AUTH_WPA2_WPA3_PSK: return "WPA2/3";
+    default: return "Unsupported";
+    }
+}
+
+bool request(Action action, const Network &network, const char *digits)
+{
+    Command cmd{};
+    cmd.action = action;
+    if (action == Action::join) {
+        if (strlen(digits) > 64) return false;
+        memcpy(cmd.profile.name, network.name, sizeof(network.name));
+        cmd.profile.auth = network.auth;
+        strcpy(cmd.profile.digits, digits);
+        if (!valid(cmd.profile)) {
+            wipe(cmd.profile);
+            return false;
+        }
+    }
+    Guard guard;
+    bool accepted = ready && !stopping && pending.action == Action::idle;
+    if (action == Action::scan) {
+        accepted = accepted && !list;
+        cmd.token = epoch;
+        if (accepted) info.scan_status = "Scan queued";
+    }
+    if (accepted) pending = cmd;
+    wipe(cmd.profile);
+    return accepted;
+}
+
+void close_list()
+{
+    Network *old;
+    {
+        Guard guard;
+        old = list;
+        list = nullptr;
+        ++epoch;
+        info.count = 0;
+        info.scan_status = nullptr;
+        if (pending.action == Action::scan) pending.action = Action::idle;
+    }
+    delete[] old;
+}
+}

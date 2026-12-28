@@ -1,4 +1,6 @@
 #include "v2_diagnostics.hpp"
+#include "v2_wifi.hpp"
+#include "wifi_page.hpp"
 #include "bsp/esp32_p4_wifi6_touch_lcd_7b.h"
 #include "bsp/display.h"
 #include "lvgl.h"
@@ -26,7 +28,8 @@ struct TouchStats {
     bool seen, failed, hooked;
 } touch{};
 lv_obj_t *clock_label = nullptr;
-lv_obj_t *status = nullptr;
+lv_obj_t *status = nullptr, *radio_status = nullptr;
+char radio_text[72];
 char clock_text[96], status_text[64];
 lv_timer_t *refresh = nullptr;
 Lease page_lease{}, timer_lease{};
@@ -147,6 +150,7 @@ void show_touch()
 
 void pressed(lv_event_t *)
 {
+    if (wifi_visible()) return;
     ++touch.presses;
     lv_point_t point{};
     lv_indev_get_point(input, &point);
@@ -157,6 +161,7 @@ void pressed(lv_event_t *)
 
 void draw(lv_timer_t *)
 {
+    if (wifi_visible()) return;
     show_touch();
     const auto s = channel.read();
     if (!s.sequence || s.sequence == rendered) return;
@@ -181,6 +186,10 @@ void draw(lv_timer_t *)
             update(r.detail, r.detail_text, "Image / chip %u.%02u%%", pct / 100, pct % 100);
         }
     }
+    const auto radio = wifi::view(0);
+    if (radio.ip[0])
+        update(radio_status, radio_text, "WiFi %s   %d dBm", radio.ip, radio.signal);
+    else lv_label_set_text_static(radio_status, radio.state ? radio.state : "WiFi starting");
     rendered = s.sequence;
     update(clock_label, clock_text, "Up %lld s    #%lu    %lld us",
            static_cast<long long>(s.uptime_us / 1000000),
@@ -217,7 +226,7 @@ bool make_button(int x, const char *text, lv_event_cb_t cb, lv_event_code_t code
     auto *caption = lv_label_create(button);
     if (!caption) return false;
     lv_obj_set_style_bg_color(button, lv_color_hex(0xFA862C), LV_STATE_PRESSED);
-    lv_obj_set_size(button, 210, 60);
+    lv_obj_set_size(button, 150, 60);
     lv_obj_set_pos(button, x, 516);
     lv_obj_set_style_text_font(caption, &lv_font_montserrat_20, 0);
     lv_label_set_text_static(caption, text);
@@ -238,6 +247,7 @@ esp_err_t delete_page(void *root)
 {
     DisplayLock guard;
     if (!guard.locked) return ESP_ERR_TIMEOUT;
+    close_wifi();
     if (input) {
         lv_indev_remove_event_cb_with_user_data(input, pressed, page);
         if (touch.hooked) esp_lv_adapter_set_touch_callbacks(input, nullptr);
@@ -247,7 +257,7 @@ esp_err_t delete_page(void *root)
     dot = touch_info = nullptr;
     lv_obj_delete(static_cast<lv_obj_t *>(root));
     for (auto &row : rows) row = {};
-    clock_label = status = page = nullptr;
+    clock_label = status = radio_status = page = nullptr;
     rendered = 0;
     return ESP_OK;
 }
@@ -300,8 +310,9 @@ esp_err_t start_page(Resources &owner)
     auto *title = label_at(32, 6, "P4JK V2   /   MEMORY   /   KiB");
     touch_info = label_at(0, 0, "");
     clock_label = label_at(0, 0, "");
-    status = label_at(32, 534, "1024 x 600    RGB888");
-    if (!title || !touch_info || !clock_label || !status) return ESP_ERR_NO_MEM;
+    radio_status = label_at(32, 552, "");
+    status = label_at(32, 515, "1024 x 600    RGB888");
+    if (!title || !touch_info || !clock_label || !status || !radio_status) return ESP_ERR_NO_MEM;
     lv_obj_set_style_text_color(title, lv_color_hex(0x5CD8BB), 0);
     lv_obj_align(clock_label, LV_ALIGN_TOP_RIGHT, -32, 6);
     lv_obj_align(touch_info, LV_ALIGN_TOP_RIGHT, -32, 37);
@@ -310,8 +321,9 @@ esp_err_t start_page(Resources &owner)
         !make_row(rows[2], 245, "PSRAM") ||
         !make_row(rows[3], 331, "Flash layout   /   partitions + reserved space") ||
         !make_row(rows[4], 417, "Firmware   /   running app partition") ||
-        !make_button(562, "Refresh", sample_click, LV_EVENT_CLICKED) ||
-        !make_button(786, "Touch test", touch_test, LV_EVENT_PRESSING))
+        !make_button(524, "WiFi", open_wifi, LV_EVENT_CLICKED) ||
+        !make_button(684, "Refresh", sample_click, LV_EVENT_CLICKED) ||
+        !make_button(844, "Touch test", touch_test, LV_EVENT_PRESSING))
         return ESP_ERR_NO_MEM;
     dot = lv_obj_create(page);
     if (!dot) return ESP_ERR_NO_MEM;

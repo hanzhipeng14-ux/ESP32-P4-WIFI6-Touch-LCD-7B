@@ -3,6 +3,7 @@
 #include "esp_log.h"
 #include "v2_diagnostics.hpp"
 #include "v2_runtime.hpp"
+#include "v2_wifi.hpp"
 
 namespace {
 using namespace v2;
@@ -25,6 +26,7 @@ esp_err_t start_metrics(Resources &)
 Runtime runtime;
 Module panel{"panel", start_panel, ready};
 Module metrics{"memory", start_metrics, ready};
+Module radio{"wifi", wifi::start, wifi::stop};
 Module diagnostics{"diagnostics", start_page, pause_page};
 
 esp_err_t boot()
@@ -35,6 +37,7 @@ esp_err_t boot()
     if (err == ESP_OK) err = runtime.add(panel);
     if (err == ESP_OK) err = runtime.add(metrics, &panel);
     if (err == ESP_OK) err = runtime.add(diagnostics, &metrics);
+    if (err == ESP_OK) err = runtime.add(radio, &diagnostics);
     return err == ESP_OK ? runtime.start() : err;
 }
 } // namespace

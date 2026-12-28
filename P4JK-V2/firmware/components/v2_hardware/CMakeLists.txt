@@ -1,2 +1,2 @@
-idf_component_register(SRCS "diagnostics.cpp" INCLUDE_DIRS "include"
-    REQUIRES v2_events)
+idf_component_register(SRCS "diagnostics.cpp" "wifi_page.cpp" INCLUDE_DIRS "include"
+    REQUIRES v2_events PRIV_REQUIRES v2_wifi)
