@@ -53,10 +53,15 @@ code = "\n".join(sources)
 for header in re.findall(r'#include "(v2_\w+\.hpp)"', code):
     check(len(list(components.glob("*/include/" + header))) == 1, header)
 check(code.count("void app_main(") == 1, "Single entry point required")
-check(code.count("bsp_display_start(") == 1, "Check adapter ownership")
+check(len(re.findall(r"\bbsp_display_start(?:_with_config)?\s*\(", code)) == 1,
+      "Check adapter ownership")
 check(not re.search(r'\b(lv_demo_\w+|lv_init|esp_lv_adapter_init)\(', code),
       "Unexpected demo or duplicate initialization")
 page = read(hardware / "diagnostics.cpp")
+check("bsp_display_start_with_config(&config)" in page and
+      ".rotation = ESP_LV_ADAPTER_ROTATE_180" in page and
+      ".touch_flags = {.swap_xy = 0, .mirror_x = 0, .mirror_y = 0}" in page,
+      "Keep 7B display rotation independent of touch orientation")
 check(page.index("owner.track(page_lease") < page.index("owner.track(timer_lease"),
       "Timer must unwind before page")
 check("lv_timer_delete(" in page and "lv_obj_delete(" in page, "Missing page cleanup")

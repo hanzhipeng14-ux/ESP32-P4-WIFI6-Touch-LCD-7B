@@ -272,7 +272,15 @@ esp_err_t start_panel(Resources &)
     if (display) return ESP_OK;
     if (attempted) return ESP_ERR_INVALID_STATE;
     attempted = true;
-    display = bsp_display_start();
+    // Keep the 7B display defaults, but undo the BSP's two touch mirrors
+    // for this panel. LVGL hit testing and the marker share the same input.
+    bsp_display_cfg_t config{
+        .lv_adapter_cfg = ESP_LV_ADAPTER_DEFAULT_CONFIG(),
+        .rotation = ESP_LV_ADAPTER_ROTATE_180,
+        .tear_avoid_mode = ESP_LV_ADAPTER_TEAR_AVOID_MODE_TRIPLE_PARTIAL,
+        .touch_flags = {.swap_xy = 0, .mirror_x = 0, .mirror_y = 0},
+    };
+    display = bsp_display_start_with_config(&config);
     return display ? ESP_OK : ESP_FAIL;
 }
 
