@@ -83,11 +83,11 @@ def install(root, parent, history, path, on_events):
         grid.bind("<<TreeviewSelect>>",compare)
         populate()
 
-    def start():
+    def start(remembered=None):
         if not address.get().strip():
             return messagebox.showinfo("连接设备","请先选择设备或输入 P4 的 IP 地址")
         try:
-            client.start(address.get())
+            client.start(address.get(), remembered)
         except ValueError as error:
             return messagebox.showerror("无法连接", str(error))
         connect_btn.configure(state="disabled")
@@ -95,6 +95,8 @@ def install(root, parent, history, path, on_events):
         state.set("连接中")
 
     def disconnect():
+        nonlocal received
+        received = 0
         client.cancel.set()
         state.set("已断开，保留上次读数")
 
@@ -146,13 +148,18 @@ def install(root, parent, history, path, on_events):
                         devices[name]=ip
                     else:
                         devices.pop(value,None)
+                    client.devices = {name.lower(): ip for name,ip in devices.items()}
                     address["values"]=sorted(set(devices.values()))
                     if devices and not address.get():
                         address.set(next(iter(devices.values())))
+                elif kind=="address":
+                    address.set(value)
                 elif kind=="state" or kind=="discovery" and not last:
                     state.set(value)
                     received = 0
                 elif kind=="stopped":
+                    if client.cancel.is_set():
+                        state.set("已断开，保留上次读数")
                     connect_btn.configure(state="normal")
                     address.configure(state="normal")
                     received = 0
@@ -166,9 +173,6 @@ def install(root, parent, history, path, on_events):
                 elif kind=="sample":
                     s,latency,count=value
                     changed = session != (s["device"],s["boot"])
-                    if changed:
-                        with history.db:
-                            history.db.execute("INSERT OR REPLACE INTO monitor_settings VALUES('ip',?)",(address.get(),))
                     draw(s,latency)
                     if changed or count:
                         on_events(*session)
@@ -187,4 +191,7 @@ def install(root, parent, history, path, on_events):
         root.destroy()
     root.protocol("WM_DELETE_WINDOW",shutdown)
     client.discover()
+    remembered = store.last_peer()
+    if ip and remembered:
+        start(remembered)
     poll()

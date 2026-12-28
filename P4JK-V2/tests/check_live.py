@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from check_operations import History, line
 import live
 from websockets.sync.server import serve
@@ -17,6 +18,11 @@ def sample(seq=1, image="1"*16, boot="0"*15+"1"):
                 firmware="test",image=image,seq=seq,uptime=30000000+seq*1000000,
                 rssi=-45,cpu=[230,420],ram=[10000,20000,9000],dma=[2000,4000,1100],
                 psram=[3000,10000,6000],flash=[2000000,4194304,33554432],cursor=1)
+
+
+class FastCancel(threading.Event):
+    def wait(self, timeout=None):
+        return super().wait(.05 if timeout == 5 else timeout)
 
 
 class Live(unittest.TestCase):
@@ -59,6 +65,18 @@ class Live(unittest.TestCase):
             store.save(sample(),[json.loads(line(boot="2"*16))],5)
         self.assertFalse(history.sessions())
 
+    def test_legacy_startup(self):
+        history = History(":memory:")
+        self.addCleanup(history.db.close)
+        store = live.Store(history)
+        self.assertIsNone(store.last_peer())
+        history.db.execute("INSERT INTO peers VALUES('a',NULL,'one')")
+        self.assertEqual(tuple(store.last_peer()),("a","one"))
+        history.db.execute("INSERT INTO peers VALUES('b',NULL,'two')")
+        self.assertIsNone(store.last_peer())
+        history.db.execute("INSERT INTO monitor_settings VALUES('last_pin','b')")
+        self.assertEqual(tuple(store.last_peer()),("b","two"))
+
     def test_malformed(self):
         for bad in (dict(ram=[10,2,0]),dict(cpu=[1010,0]),dict(password="redacted"),dict(boot="x")):
             with self.assertRaises(ValueError):
@@ -95,12 +113,13 @@ class Live(unittest.TestCase):
                 client.port = server.socket.getsockname()[1]
                 thread = threading.Thread(target=server.serve_forever,daemon=True)
                 thread.start()
+                client.cancel = FastCancel()
                 client.start("127.0.0.1")
                 received = 0
                 try:
-                    until = time.monotonic()+12
+                    until = time.monotonic()+18
                     while time.monotonic()<until and received<2:
-                        kind,value = client.notifications.get(timeout=6)
+                        kind,value = client.notifications.get(timeout=9)
                         if kind=="confirm":
                             self.assertEqual(expected[0],value)
                             client.trust.set()
@@ -110,6 +129,34 @@ class Live(unittest.TestCase):
                             break
                     self.assertEqual(received,2)
                     self.assertEqual(expected,[expected[0]]*2)
+                    client.cancel.set()
+                    client.worker.join(timeout=6)
+                    self.assertFalse(client.worker.is_alive())
+                    history = History(client.path)
+                    remembered = live.Store(history).last_peer()
+                    history.db.close()
+                    self.assertEqual(remembered[0],pin)
+                    restarted = live.Client(client.path,History)
+                    restarted.port = client.port
+                    client = restarted
+                    client.devices = {"p4jk-000000000001."+live.TYPE:"127.0.0.1"}
+                    client.cancel = FastCancel()
+                    original = live.connect
+                    def offline_old_ip(url, **kwargs):
+                        if "127.0.0.2:" in url:
+                            raise ConnectionRefusedError()
+                        return original(url, **kwargs)
+                    with patch.object(live,"connect",offline_old_ip):
+                        client.start("127.0.0.2",remembered)
+                        for _ in range(8):
+                            kind,value = client.notifications.get(timeout=10)
+                            self.assertNotIn(kind,("pair","confirm","stopped"))
+                            if kind=="address":
+                                self.assertEqual(value,"127.0.0.1")
+                                break
+                        else:
+                            self.fail("address not recovered")
+                    self.assertEqual(expected,[expected[0]]*3)
                 finally:
                     client.cancel.set()
                     client.worker.join(timeout=6)

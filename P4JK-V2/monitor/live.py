@@ -96,6 +96,14 @@ class Store:
                              time.time_ns(),latency,json.dumps(sample)))
             self.db.execute("INSERT INTO receipts VALUES(?,?,?) ON CONFLICT(device,boot) DO UPDATE SET cursor=max(cursor,excluded.cursor)", (*identity,sample["cursor"]))
 
+    def last_peer(self):
+        pin = self.db.execute("SELECT value FROM monitor_settings WHERE name='last_pin'").fetchone()
+        if pin:
+            return self.db.execute("SELECT pin,device FROM peers WHERE pin=?", (pin[0],)).fetchone()
+        # Older versions saved only the address. Avoid guessing between peers.
+        peers = self.db.execute("SELECT pin,device FROM peers LIMIT 2").fetchall()
+        return peers[0] if len(peers) == 1 else None
+
     def cursor(self, device, boot):
         row = self.db.execute("SELECT cursor FROM receipts WHERE device=? AND boot=?", (device,boot)).fetchone()
         return row[0] if row else 0
@@ -144,6 +152,7 @@ class Client:
         self.closing = threading.Event()
         self.cancel = threading.Event()
         self.worker = None
+        self.devices = {}
         self.port = 8443
         self.discovery = None
         self.trust = threading.Event()
@@ -170,41 +179,60 @@ class Client:
         self.discovery = threading.Thread(target=search, daemon=True)
         self.discovery.start()
 
-    def start(self, address):
+    @staticmethod
+    def local_ip(address):
         ip = ipaddress.IPv4Address(address.strip())
         if ip.is_multicast or ip.is_unspecified or ip.is_reserved or not ip.is_private:
             raise ValueError("请输入局域网 IPv4 地址")
+        return str(ip)
+
+    def start(self, address, remembered=None):
+        ip = self.local_ip(address)
         if self.worker and self.worker.is_alive():
             raise ValueError("请先断开当前连接")
         self.cancel.clear()
         self.trust.clear()
-        self.worker = threading.Thread(target=self.run,args=(str(ip),),daemon=True)
+        self.worker = threading.Thread(target=self.run,args=(ip,remembered),daemon=True)
         self.worker.start()
 
-    def run(self, address):
+    def run(self, address, remembered=None):
         history = None
         try:
             history = self.history_class(self.path)
             store = Store(history)
-            wait = 1
+            wait = 5
             token = secrets.token_hex(32)
-            expected_pin = None
+            expected_pin, device = remembered or (None, None)
+            alternate = False
             while not self.cancel.is_set():
                 try:
-                    self.send("state","正在连接 " + address)
+                    target = address
+                    if device and alternate:
+                        candidate = self.devices.get(f"p4jk-{device}.{TYPE}".lower())
+                        if candidate:
+                            try:
+                                target = self.local_ip(candidate)
+                            except ValueError:
+                                pass
+                    alternate = not alternate
+                    self.send("state","正在连接 " + target)
                     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
                     context.check_hostname = False
                     # Pin the DER certificate before sending any remembered credential.
                     context.verify_mode = ssl.CERT_NONE
-                    with connect(f"wss://{address}:{self.port}/v1/live", ssl=context, proxy=None,
+                    with connect(f"wss://{target}:{self.port}/v1/live", ssl=context, proxy=None,
                                  compression=None, open_timeout=5, close_timeout=1,
                                  ping_interval=None, max_size=2048, max_queue=24) as ws:
                         pin = hashlib.sha256(ws.socket.getpeercert(binary_form=True)).hexdigest()
                         if expected_pin and pin != expected_pin:
-                            self.send("state","设备证书变化，已停止重连")
-                            return
+                            self.send("state","证书不匹配，未发送凭据，5 秒后重试原设备")
+                            self.cancel.wait(wait)
+                            continue
                         expected_pin = pin
                         peer = store.db.execute("SELECT secret,device FROM peers WHERE pin=?", (pin,)).fetchone()
+                        if device and (not peer or peer[1] != device):
+                            self.send("state","设备绑定已变更，请手动连接")
+                            return
                         if peer:
                             token = protect(peer[0],True).decode("ascii")
                         code = code_for(pin,token)
@@ -252,7 +280,15 @@ class Client:
                                     cursor = store.cursor(obj["device"],boot)
                                 store.save(obj,events,elapsed)
                                 cursor = max(cursor,obj["cursor"])
-                                wait = 1
+                                if device is None or target != address or remembered:
+                                    device = obj["device"]
+                                    address = target
+                                    remembered = None
+                                    with store.db:
+                                        store.db.executemany("INSERT OR REPLACE INTO monitor_settings VALUES(?,?)",
+                                                             [("ip",address),("last_pin",pin)])
+                                    self.send("address",address)
+                                alternate = True
                                 deadline = time.monotonic() + 60
                                 self.send("sample",(obj,elapsed,len(events)))
                                 break
@@ -267,7 +303,6 @@ class Client:
                 except Exception:
                     self.send("state",f"连接中断，数据过期，{wait} 秒后重试")
                     self.cancel.wait(wait)
-                    wait = min(16,wait*2)
         except sqlite3.Error:
             self.send("state","数据库读写失败，已停止接收")
         finally:
