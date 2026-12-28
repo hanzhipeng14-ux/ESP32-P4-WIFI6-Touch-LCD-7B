@@ -4,11 +4,21 @@
 #include "esp_err.h"
 
 namespace v2 {
+struct Usage {
+    size_t total, used, free_bytes;
+    unsigned tenths; // 0..1000; a zero total means unavailable
+};
 struct HeapStats {
-    size_t free_bytes, minimum, largest;
+    Usage usage;
+    size_t minimum, largest;
+};
+struct FlashStats {
+    uint32_t chip_bytes;
+    Usage app;
 };
 struct Memory {
     HeapStats internal, internal_dma, psram;
+    FlashStats flash;
 };
 Memory measure_memory();
 

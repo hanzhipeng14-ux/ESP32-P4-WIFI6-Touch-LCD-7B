@@ -10,7 +10,15 @@ namespace {
 Events channel;
 lv_display_t *display = nullptr;
 lv_obj_t *page = nullptr;
-lv_obj_t *stats = nullptr;
+struct Row {
+    lv_obj_t *bar, *percent, *values, *detail;
+    char percent_text[16], value_text[96], detail_text[80];
+    unsigned last;
+};
+Row rows[4]{};
+lv_obj_t *clock_label = nullptr;
+lv_obj_t *status = nullptr;
+char clock_text[96], status_text[64];
 lv_timer_t *refresh = nullptr;
 Lease page_lease{}, timer_lease{};
 bool attempted = false;
@@ -24,34 +32,136 @@ public:
     const bool locked;
 };
 
+// Mutable buffers have page lifetime. LVGL never receives a stack pointer.
+template<size_t N, typename... Args>
+void update(lv_obj_t *label, char (&buffer)[N], const char *format, Args... args)
+{
+    const int n = std::snprintf(buffer, N, format, args...);
+    if (n < 0 || static_cast<size_t>(n) >= N) {
+        ESP_LOGE("page", "Label formatting failed or truncated");
+        lv_label_set_text_static(label, "Format error");
+        return;
+    }
+    lv_label_set_text_static(label, buffer);
+}
+
+lv_obj_t *label_at(int x, int y, const char *text)
+{
+    auto *label = lv_label_create(page);
+    if (label) {
+        lv_label_set_text_static(label, text);
+        lv_obj_set_pos(label, x, y);
+    }
+    return label;
+}
+
+bool make_row(Row &r, int y, const char *name)
+{
+    r.last = 1001;
+    if (!label_at(32, y, name)) return false;
+    r.percent = label_at(0, 0, "--");
+    r.values = label_at(32, y + 56, "");
+    r.detail = label_at(0, 0, "");
+    r.bar = lv_bar_create(page);
+    if (!r.percent || !r.values || !r.detail || !r.bar) return false;
+    lv_obj_align(r.percent, LV_ALIGN_TOP_RIGHT, -32, y);
+    lv_obj_align(r.detail, LV_ALIGN_TOP_RIGHT, -32, y + 56);
+    lv_obj_set_style_text_color(r.detail, lv_color_hex(0xB0C7D9), 0);
+    lv_obj_set_pos(r.bar, 32, y + 34);
+    lv_obj_set_size(r.bar, 960, 12);
+    lv_bar_set_range(r.bar, 0, 1000);
+    lv_obj_set_style_bg_color(r.bar, lv_color_hex(0x31475A), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(r.bar, LV_OPA_COVER, LV_PART_MAIN);
+    return true;
+}
+
+void gauge(Row &r, const Usage &u)
+{
+    const unsigned v = u.total ? u.tenths : 1002;
+    if (v == r.last) return;
+    r.last = v;
+    const auto color = lv_color_hex(!u.total ? 0xB0C7D9 :
+        v < 700 ? 0x50E1AC : v < 850 ? 0xFFE16A : v < 950 ? 0xFFA044 : 0xFF626D);
+    lv_obj_set_style_text_color(r.percent, color, 0);
+    lv_obj_set_style_bg_color(r.bar, color, LV_PART_INDICATOR);
+    lv_bar_set_value(r.bar, u.total ? v : 0, LV_ANIM_OFF);
+    if (u.total) update(r.percent, r.percent_text, "%u.%u%%", v / 10, v % 10);
+    else lv_label_set_text_static(r.percent, "N/A");
+}
+
+void show_heap(Row &r, const HeapStats &h)
+{
+    const Usage &u = h.usage;
+    gauge(r, u);
+    if (!u.total) {
+        lv_label_set_text_static(r.values, "Heap unavailable");
+        lv_label_set_text_static(r.detail, "");
+        return;
+    }
+    update(r.values, r.value_text, "Total %zu    Used %zu    Free %zu",
+           u.total / 1024, u.used / 1024, u.free_bytes / 1024);
+    update(r.detail, r.detail_text, "Min free %zu    Largest %zu",
+           h.minimum / 1024, h.largest / 1024);
+}
+
 void draw(lv_timer_t *)
 {
     const auto s = channel.read();
     if (!s.sequence || s.sequence == rendered) return;
-    rendered = s.sequence;
-    char text[360];
-    const int n = std::snprintf(text, sizeof(text),
-        "UPTIME   %lld s       SAMPLE   %lu       COST   %lld us\n\n"
-        "INTERNAL       %zu KiB free      %zu KiB max block\n"
-        "DMA subset     %zu KiB free      %zu KiB max block\n"
-        "PSRAM          %zu KiB free      %zu KiB max block",
-        static_cast<long long>(s.uptime_us / 1000000),
-        static_cast<unsigned long>(s.sequence), static_cast<long long>(s.sample_us),
-        s.memory.internal.free_bytes / 1024, s.memory.internal.largest / 1024,
-        s.memory.internal_dma.free_bytes / 1024, s.memory.internal_dma.largest / 1024,
-        s.memory.psram.free_bytes / 1024, s.memory.psram.largest / 1024);
-    if (n < 0 || static_cast<size_t>(n) >= sizeof(text)) {
-        ESP_LOGE("page", "Snapshot formatting failed");
-        lv_label_set_text(stats, "Snapshot formatting failed");
-        return;
+    if (!rendered) {
+        Row &r = rows[3];
+        const auto &f = s.memory.flash;
+        gauge(r, f.app);
+        if (f.app.total) {
+            update(r.values, r.value_text, "App %zu    Image %zu    Free %zu",
+                   f.app.total / 1024, f.app.used / 1024, f.app.free_bytes / 1024);
+        } else lv_label_set_text_static(r.values, "App size unavailable");
+        if (f.chip_bytes) {
+            update(r.detail, r.detail_text, "Flash chip %lu MiB",
+                   static_cast<unsigned long>(f.chip_bytes / 1048576));
+        } else lv_label_set_text_static(r.detail, "Flash chip N/A");
     }
-    lv_label_set_text(stats, text);
+    rendered = s.sequence;
+    update(clock_label, clock_text, "Up %lld s    #%lu    %lld us",
+           static_cast<long long>(s.uptime_us / 1000000),
+           static_cast<unsigned long>(s.sequence), static_cast<long long>(s.sample_us));
+    show_heap(rows[0], s.memory.internal);
+    show_heap(rows[1], s.memory.internal_dma);
+    show_heap(rows[2], s.memory.psram);
 }
 
 void sample_click(lv_event_t *)
 {
     const auto err = channel.request(Events::SampleNow);
     if (err != ESP_OK) ESP_LOGE("page", "Sample request: %s", esp_err_to_name(err));
+    lv_label_set_text_static(status, err == ESP_OK ? "Sample requested" : "Sample request failed");
+}
+
+void touch_test(lv_event_t *event)
+{
+    auto *device = lv_event_get_indev(event);
+    if (!device) {
+        lv_label_set_text_static(status, "No touch input");
+        return;
+    }
+    lv_point_t point{};
+    lv_indev_get_point(device, &point);
+    update(status, status_text, "Touch   X %ld    Y %ld",
+           static_cast<long>(point.x), static_cast<long>(point.y));
+}
+
+bool make_button(int x, const char *text, lv_event_cb_t cb, lv_event_code_t code)
+{
+    auto *button = lv_button_create(page);
+    if (!button) return false;
+    auto *caption = lv_label_create(button);
+    if (!caption) return false;
+    lv_obj_set_size(button, 210, 60);
+    lv_obj_set_pos(button, x, 516);
+    lv_obj_set_style_text_font(caption, &lv_font_montserrat_20, 0);
+    lv_label_set_text_static(caption, text);
+    lv_obj_center(caption);
+    return lv_obj_add_event_cb(button, cb, code, nullptr) != nullptr;
 }
 
 esp_err_t delete_timer(void *timer)
@@ -68,7 +178,8 @@ esp_err_t delete_page(void *root)
     DisplayLock guard;
     if (!guard.locked) return ESP_ERR_TIMEOUT;
     lv_obj_delete(static_cast<lv_obj_t *>(root));
-    stats = page = nullptr;
+    for (auto &row : rows) row = {};
+    clock_label = status = page = nullptr;
     rendered = 0;
     return ESP_OK;
 }
@@ -115,22 +226,21 @@ esp_err_t start_page(Resources &owner)
     lv_obj_set_style_border_width(page, 0, 0);
     lv_obj_set_style_radius(page, 0, 0);
 
-    auto *title = lv_label_create(page);
-    stats = lv_label_create(page);
-    auto *button = lv_button_create(page);
-    if (!title || !stats || !button) return ESP_ERR_NO_MEM;
-    auto *caption = lv_label_create(button);
-    if (!caption) return ESP_ERR_NO_MEM;
-    lv_label_set_text(title, "P4JK V2     /     SYSTEM BASELINE     /     1024 x 600     RGB888");
+    lv_obj_set_style_pad_all(page, 0, 0);
+    lv_obj_remove_flag(page, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_text_font(page, &lv_font_montserrat_20, 0);
+    auto *title = label_at(32, 20, "P4JK V2   /   MEMORY   /   KiB");
+    clock_label = label_at(0, 0, "");
+    status = label_at(32, 534, "1024 x 600    RGB888");
+    if (!title || !clock_label || !status) return ESP_ERR_NO_MEM;
     lv_obj_set_style_text_color(title, lv_color_hex(0x5CD8BB), 0);
-    lv_obj_align(title, LV_ALIGN_TOP_LEFT, 48, 48);
-    lv_obj_set_style_text_line_space(stats, 16, 0);
-    lv_obj_align(stats, LV_ALIGN_LEFT_MID, 48, 0);
-    lv_obj_set_size(button, 210, 56);
-    lv_obj_align(button, LV_ALIGN_BOTTOM_LEFT, 48, -48);
-    lv_label_set_text(caption, "Sample memory");
-    lv_obj_center(caption);
-    if (!lv_obj_add_event_cb(button, sample_click, LV_EVENT_CLICKED, nullptr))
+    lv_obj_align(clock_label, LV_ALIGN_TOP_RIGHT, -32, 20);
+    if (!make_row(rows[0], 68, "Internal RAM") ||
+        !make_row(rows[1], 178, "DMA   /   subset of internal RAM") ||
+        !make_row(rows[2], 288, "PSRAM") ||
+        !make_row(rows[3], 398, "Flash   /   running app partition") ||
+        !make_button(562, "Refresh", sample_click, LV_EVENT_CLICKED) ||
+        !make_button(786, "Touch test", touch_test, LV_EVENT_PRESSING))
         return ESP_ERR_NO_MEM;
     draw(nullptr);
     refresh = lv_timer_create(draw, 250, nullptr);
