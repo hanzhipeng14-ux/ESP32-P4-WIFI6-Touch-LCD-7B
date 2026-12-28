@@ -25,6 +25,22 @@ class Operations(unittest.TestCase):
         self.h = History(":memory:")
         self.addCleanup(self.h.db.close)
 
+    def test_batch_failure_retry(self):
+        actions = [("cleanup_failed",3,1), ("close_audit",3,1), ("close",4,-1),
+                   ("end_instance",6,-1), ("batch_complete",6,-1), ("end_all",0,-1),
+                   ("close_audit",8,0), ("close",9,-1), ("retry_cleanup",11,-1),
+                   ("batch_complete",11,-1), ("retry_all",0,-1)]
+        rows = [line(i, action=a, parent=p, remaining=r, result=-1 if i<=6 else 0,
+                     app="system" if i in (5,6,10,11) else "test1",
+                     module="resources" if r>=0 else "manager")
+                for i,(a,p,r) in enumerate(actions,1)]
+        self.assertEqual(self.h.ingest(rows),11)
+        session = self.h.sessions()[0]
+        events = list(self.h.events(session))
+        self.assertEqual([e["parent"] for e in events],[a[1] for a in actions])
+        self.assertEqual([e["remaining"] for e in events if e["action"]=="close_audit"],[1,0])
+        self.assertEqual(session["missing"],0)
+
     def test_gap_backfill_replay(self):
         self.assertEqual(self.h.ingest([line(),line(3,lost=1)]), 2)
         self.assertEqual(self.h.sessions()[0]["missing"], 1)

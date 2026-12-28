@@ -18,7 +18,10 @@ NAMES = dict(manual_on="手动开启", manual_off="取消手动保持", power_do
              new_test="新建测试应用", app_start="启动应用", test_alloc="申请测试资源",
              increment="测试计数加一", card_restore="选择恢复", app_resume="恢复应用",
              card_prev="上一张卡片", card_next="下一张卡片", card_end="结束卡片应用",
-             card_cancel="取消卡片手势")
+             card_cancel="取消卡片手势", end_all="全部结束", end_instance="结束实例",
+             retry_cleanup="重试回收", retry_all="重试全部失败项", cleanup_failed="资源回收失败",
+             batch_complete="批量处理完成", fault_mode="切换故障模拟", fault_normal="正常模式",
+             fault_stop="模拟停止失败", fault_view="模拟页面释放失败", fault_buffer="模拟部分释放失败")
 
 
 def validate(row):

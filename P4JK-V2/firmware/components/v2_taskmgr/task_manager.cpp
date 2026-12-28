@@ -6,6 +6,7 @@
 #include "lvgl.h"
 #include "test_app.hpp"
 #include "card_input.hpp"
+#include "batch_cleanup.hpp"
 
 namespace v2::taskmgr {
 namespace {
@@ -13,10 +14,18 @@ lv_obj_t *panel;
 struct Widgets {
     lv_obj_t *card, *title, *state, *preview, *resources, *position, *notice;
     lv_obj_t *prev, *next, *restore, *end, *create, *empty;
+    lv_obj_t *all, *retry, *home, *hint;
     app::Id selected;
     CardInput input;
 };
 Widgets ui{};
+struct Batch {
+    BatchCleanup queue;
+    trace::Operation op;
+    lv_timer_t *timer;
+};
+static_assert(sizeof(Batch) <= 128);
+Batch batch{};
 
 esp_err_t desktop(uint32_t parent)
 {
@@ -74,6 +83,11 @@ void refresh(int step = 0)
 {
     app::Info items[app::capacity]{};
     const size_t n = app::list(items,app::capacity);
+    bool failures = false;
+    for (size_t i = 0; i < n; ++i)
+        failures |= items[i].state == app::State::CleanupFailed;
+    visible(ui.retry,failures);
+    visible(ui.all,n);
     visible(ui.empty,!n);
     visible(ui.card,n);
     visible(ui.prev,n > 1);
@@ -94,17 +108,91 @@ void refresh(int step = 0)
     if (step < 0) index = (index+n-1)%n;
     const auto &item = items[index];
     ui.selected = item.id;
+    const bool failed = item.state == app::State::CleanupFailed;
+    lv_label_set_text_static(lv_obj_get_child(ui.end,0),failed ? "Retry" : "End");
+    lv_label_set_text_static(ui.hint,failed ? "Tap Retry to finish cleanup" :
+                             "Tap to restore    /    Swipe up to end");
     visible(ui.restore,item.state == app::State::Suspended);
     lv_label_set_text_fmt(ui.position,"%u / %u",unsigned(index+1),unsigned(n));
     lv_label_set_text_static(ui.title,item.name);
     lv_label_set_text_static(ui.state,item.state == app::State::Suspended ? "PAUSED" :
         item.state == app::State::CleanupFailed ? "CLEANUP FAILED" : "BUSY");
     uint32_t count = 0;
-    if (test_app::preview(item.id,count))
+    if (failed) lv_label_set_text_fmt(ui.preview,"Cleanup error %d",int(item.cleanup_error));
+    else if (test_app::preview(item.id,count))
         lv_label_set_text_fmt(ui.preview,"Count   %u     /     64 KiB PSRAM",unsigned(count));
     else lv_label_set_text_static(ui.preview,"No preview available");
     lv_label_set_text_fmt(ui.resources,"%u resources    /    %u B registered",
                           unsigned(item.count),unsigned(item.bytes));
+}
+
+esp_err_t finish_one(app::Id id, uint32_t parent, bool failed_only)
+{
+    app::Info item{};
+    if (!app::query(id,item)) return ESP_OK;
+    const bool retry = item.state == app::State::CleanupFailed;
+    trace::Scope op({test_app::tag(id),"manager",retry ? "retry_cleanup" : "end_instance"},parent);
+    if (failed_only && !retry) return op.result = ESP_ERR_INVALID_STATE;
+    return op.result = test_app::finish(id,op.id());
+}
+
+void lock_controls(bool busy)
+{
+    ui.input.active = false;
+    lv_obj_t *controls[] = {ui.card,ui.prev,ui.next,ui.restore,ui.end,ui.create,
+                            ui.all,ui.retry,ui.home};
+    for (auto *obj : controls) {
+        if (busy) lv_obj_add_state(obj,LV_STATE_DISABLED);
+        else lv_obj_remove_state(obj,LV_STATE_DISABLED);
+    }
+}
+
+void complete(esp_err_t result)
+{
+    if (batch.timer) lv_timer_delete(batch.timer);
+    auto summary = trace::begin({"system","manager","batch_complete"},batch.op.id);
+    trace::finish(summary,result);
+    trace::finish(batch.op,result);
+    batch = {};
+}
+
+void tick(lv_timer_t *)
+{
+    auto &queue = batch.queue;
+    queue.record(finish_one(queue.ids[queue.next],batch.op.id,queue.retry));
+    if (queue.next < queue.total) {
+        lv_label_set_text_fmt(ui.notice,"Closing apps   %u / %u",unsigned(queue.next),unsigned(queue.total));
+        return;
+    }
+    if (!queue.failed && !app::list(nullptr,0)) {
+        close_panel(batch.op.id);
+    } else {
+        lock_controls(false);
+        if (queue.failed) ui.selected = queue.first_failed;
+        refresh();
+        lv_label_set_text_fmt(ui.notice,"Closed %u / %u     Failed %u",
+            unsigned(queue.total-queue.failed),unsigned(queue.total),unsigned(queue.failed));
+    }
+    complete(queue.error);
+}
+
+void start_batch(bool retry)
+{
+    batch.op = trace::begin({"system","manager",retry ? "retry_all" : "end_all"});
+    batch.queue.collect(retry);
+    if (!batch.queue.total) {
+        refresh();
+        complete(ESP_OK);
+        return;
+    }
+    batch.timer = lv_timer_create(tick,20,nullptr);
+    if (!batch.timer) {
+        lv_label_set_text_static(ui.notice,"Cannot start cleanup. Try again.");
+        complete(ESP_ERR_NO_MEM);
+        return;
+    }
+    lock_controls(true);
+    lv_label_set_text_static(ui.notice,"Closing apps...");
 }
 
 void perform(Choice choice)
@@ -125,10 +213,15 @@ void perform(Choice choice)
         return;
     }
     if (choice == Choice::End) {
-        op.result = test_app::finish(item.id,op.id());
+        op.result = finish_one(item.id,op.id(),false);
         refresh();
         lv_label_set_text_static(ui.notice,op.result == ESP_OK ?
-                                 "App closed" : "Cleanup failed. Tap End to retry.");
+                                 "App closed" : "Cleanup failed. Tap Retry.");
+        return;
+    }
+    if (item.state != app::State::Suspended) {
+        op.result = ESP_ERR_INVALID_STATE;
+        lv_label_set_text_static(ui.notice,"Restore unavailable. Check cleanup status.");
         return;
     }
     {
@@ -141,7 +234,12 @@ void perform(Choice choice)
 
 void choose(lv_event_t *event)
 {
+    if (batch.timer) return;
     auto *target = lv_event_get_target(event);
+    if (target == ui.all || target == ui.retry) {
+        start_batch(target == ui.retry);
+        return;
+    }
     if (target == ui.create) {
         trace::Scope click({"system","manager","new_test"});
         click.result = test_app::launch(click.id());
@@ -159,6 +257,7 @@ void choose(lv_event_t *event)
 
 void card_event(lv_event_t *event)
 {
+    if (batch.timer) return;
     const auto code = lv_event_get_code(event);
     if (code == LV_EVENT_PRESS_LOST && ui.input.active) {
         ui.input.active = false;
@@ -223,25 +322,29 @@ bool build(lv_obj_t *root)
     ui.state = label(ui.card,420,34,"");
     ui.preview = label(ui.card,36,130,"");
     ui.resources = label(ui.card,36,190,"");
-    auto *hint = label(ui.card,36,290,"Tap to restore    /    Swipe up to end");
+    auto *hint = ui.hint = label(ui.card,36,290,"Tap to restore    /    Swipe up to end");
     if (!ui.title || !ui.state || !ui.preview || !ui.resources || !hint) return false;
     lv_obj_set_width(ui.title,360);
     lv_label_set_long_mode(ui.title,LV_LABEL_LONG_MODE_SCROLL_CIRCULAR);
     lv_obj_set_style_text_color(ui.state,lv_color_hex(0x5cd8bb),0);
     lv_obj_set_style_text_color(hint,lv_color_hex(0xb0c7d9),0);
     if (!lv_obj_add_event_cb(ui.card,card_event,LV_EVENT_ALL,nullptr)) return false;
-    ui.create = control(root,768,38,220,"New Test",0x146b62);
-    ui.prev = control(root,768,138,104,"Prev",0x28506a);
-    ui.next = control(root,884,138,104,"Next",0x28506a);
-    ui.restore = control(root,768,224,220,"Restore",0x166797);
-    ui.end = control(root,768,310,220,"End",0xa63b42);
+    ui.create = control(root,768,14,220,"New Test",0x146b62);
+    ui.prev = control(root,768,92,104,"Prev",0x28506a);
+    ui.next = control(root,884,92,104,"Next",0x28506a);
+    ui.restore = control(root,768,170,220,"Restore",0x166797);
+    ui.end = control(root,768,248,220,"End",0xa63b42);
+    ui.all = control(root,768,326,220,"End All",0xa63b42);
+    ui.retry = control(root,768,404,220,"Retry All",0x89551c);
+    ui.home = control(root,768,482,220,"Home",0x28506a,return_home);
     return ui.create && ui.prev && ui.next && ui.restore && ui.end &&
-           control(root,768,460,220,"Home",0x28506a,return_home);
+           ui.all && ui.retry && ui.home;
 }
 }
 
 esp_err_t home(uint32_t parent)
 {
+    if (batch.timer) return ESP_ERR_INVALID_STATE;
     if (panel) {
         close_panel(parent);
         return ESP_OK;
@@ -252,6 +355,7 @@ esp_err_t home(uint32_t parent)
 
 esp_err_t open(uint32_t parent)
 {
+    if (batch.timer) return ESP_ERR_INVALID_STATE;
     if (panel) return ESP_OK;
     trace::Scope op({"system","manager","manager_open"},parent);
     // Allocate the complete overlay before changing the foreground application.
@@ -277,11 +381,17 @@ esp_err_t open(uint32_t parent)
 
 esp_err_t shutdown()
 {
+    if (batch.timer) {
+        complete(ESP_ERR_INVALID_STATE);
+        lock_controls(false);
+        refresh();
+    }
     const auto result = test_app::shutdown();
     if (result == ESP_OK) {
         close_panel(0);
         manager_visible(false,app::list(nullptr,0) != 0);
     }
+    if (result != ESP_OK && panel) refresh();
     return result;
 }
 }

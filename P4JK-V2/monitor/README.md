@@ -1,5 +1,12 @@
 # APP 操作监控
 
+## 01.39 全部结束与失败重试
+
+- 右侧 End All 按实例编号从新到旧处理本次快照。Retry All 仅收集当前回收失败的实例。批量中禁止新建、切换、恢复、重复结束和返回。空列表隐藏批量按钮。成功清空后返回桌面，仍有实例时留在管理器。
+- 测试 APP 右侧 Normal 按钮循环切换 Stop Fail、Release Fail、Partial Fail、Normal。分别在停止、释放页面前、页面已释放而缓冲尚未释放时仅失败一次。预期残留登记数依次为 2、2、1，均含 65536 B 缓冲。页面本身登记字节为零。失败卡片不能恢复，点 Retry 或上滑重试。
+- 操作清单包括 fault_mode 及 fault_normal / fault_stop / fault_view / fault_buffer，end_all / retry_all 下的 end_instance 或 retry_cleanup → close → close_audit 和失败时的 cleanup_failed，最后 batch_complete。单卡从 card_end 进入同一流程。按 id、parent 关联，批次总耗时看父操作，remaining 看回收审计。系统拆页中断批次时父操作记录失败，系统清理禁用模拟。
+- 实机待验。四实例混合模式应关闭正常项、保留三张失败卡。先单项重试，再创建普通实例，Retry All 后普通实例应保留。最后全部结束，检查各实例末次审计归零、操作序号连续、监控及共享网络仍可用。退出后在场景 1 稳定至少 30 秒，同设备同镜像同条件对照冷启动或预热基准，DMA 单列。缺样不判通过。
+
 ## 启动双核诊断
 
 先重启新版 PC 监控，再连接支持 boot_cpu 的固件。打开「故障记录」，刷新并选择启动行。显示从首次系统采样开始最多 6 个测量点的相邻增量。Tick 为 FreeRTOS 的节拍回调次数，空闲循环为 Idle 钩子调用次数，空闲计时是任务切换累计时间的差值。三者不能相互替代。Idle 回调返回 true，不禁止 CPU 等待中断。回调注册失败显示缺测，首点与断档不计算差值。

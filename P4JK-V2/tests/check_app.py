@@ -29,6 +29,7 @@ constexpr int ESP_OK=0, ESP_FAIL=-1, ESP_ERR_NO_MEM=0x101, ESP_ERR_INVALID_ARG=0
              "namespace v2 {", methods,
              read(system / "include/v2_app.hpp").replace('#include "v2_memory.hpp"', ""),
              read(system / "app.cpp").replace('#include "v2_app.hpp"', ""),
+             read(components / "v2_taskmgr/batch_cleanup.hpp").replace('#include "v2_app.hpp"', ""),
              read(Path(__file__).with_name("app_cases.cpp"))]
     return "\n".join(parts).replace("#pragma once", "")
 

@@ -117,6 +117,24 @@ int main()
     assert(app::start(definition(clients[app::capacity]), other) == ESP_OK);
     assert(other > ids[app::capacity-1] && app::end(ids[0]) == ESP_OK);
     assert(app::query(other,info) && info.count == 2);
-    for (auto active : ids) assert(app::end(active) == ESP_OK);
+    v2::taskmgr::BatchCleanup batch{};
+    batch.collect(false);
+    assert(batch.total == 4 && batch.ids[0] == other && batch.ids[3] == ids[1]);
+    clients[3].stop_error = true;
+    clients[2].release_error = true;
+    while (batch.next < batch.total) batch.record(app::end(batch.ids[batch.next]));
+    assert(batch.failed == 2 && batch.first_failed == ids[3] && batch.error == ESP_FAIL);
+    assert(!app::query(ids[1],info) && !app::query(other,info));
+    assert(app::query(ids[3],info) && info.count == 2);
+    assert(app::query(ids[2],info) && info.count == 1);
+    assert(app::start(definition(clients[0]),other) == ESP_OK);
+    batch.collect(true);
+    assert(batch.total == 2 && batch.ids[0] == ids[3] && batch.ids[1] == ids[2]);
+    clients[3].stop_error = clients[2].release_error = false;
+    while (batch.next < batch.total) batch.record(app::end(batch.ids[batch.next]));
+    assert(!batch.failed && clients[2].stops == 1 && clients[2].released == 1);
+    assert(clients[3].stops == 2 && app::foreground() == other);
+    batch.collect(true);
+    assert(batch.total == 0);
     assert(app::end(other) == ESP_OK && app::list(nullptr,0) == 0);
 }

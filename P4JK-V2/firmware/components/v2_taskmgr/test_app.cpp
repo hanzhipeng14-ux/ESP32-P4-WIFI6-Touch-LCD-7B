@@ -10,7 +10,12 @@ constexpr size_t bytes = 64 * 1024;
 constexpr const char *tags[] = {"test1","test2","test3","test4"};
 constexpr const char *titles[] = {"Test 1","Test 2","Test 3","Test 4"};
 static_assert(app::capacity == 4);
+enum class Fault : uint8_t { Normal, Stop, View, Buffer };
+constexpr const char *modes[] = {"Normal","Stop Fail","Release Fail","Partial Fail"};
+constexpr const char *actions[] = {"fault_normal","fault_stop","fault_view","fault_buffer"};
+static_assert(sizeof(Fault)*app::capacity <= 64);
 struct Client {
+    Fault fault{};
     app::Id id{};
     uint32_t parent{};
     Lease buffer{}, view{};
@@ -28,14 +33,39 @@ Client *find(app::Id id)
 lv_obj_t *root(Client &c) { return static_cast<lv_obj_t *>(c.view.handle); }
 uint32_t &value(Client &c) { return *static_cast<uint32_t *>(c.buffer.handle); }
 
+bool inject(Client &c, Fault stage)
+{
+    if (c.fault != stage) return false;
+    c.fault = Fault::Normal;
+    return true;
+}
+
+void mode(lv_event_t *event)
+{
+    auto &c = *static_cast<Client *>(lv_event_get_user_data(event));
+    trace::Scope change({tag(c.id),"ui","fault_mode"});
+    if (app::foreground() != c.id) {
+        change.result = ESP_ERR_INVALID_STATE;
+        return;
+    }
+    const auto index = (unsigned(c.fault)+1)%4;
+    trace::Scope selected({tag(c.id),"ui",actions[index]},change.id());
+    c.fault = static_cast<Fault>(index);
+    lv_label_set_text_static(lv_obj_get_child(lv_event_get_target_obj(event),0),modes[index]);
+}
+
 esp_err_t release_buffer(void *data)
 {
+    for (auto &c : clients)
+        if (c.buffer.handle == data && inject(c,Fault::Buffer)) return ESP_FAIL;
     heap_caps_free(data);
     return ESP_OK;
 }
 
 esp_err_t release_view(void *obj)
 {
+    for (auto &c : clients)
+        if (c.view.handle == obj && inject(c,Fault::View)) return ESP_FAIL;
     lv_obj_delete(static_cast<lv_obj_t *>(obj));
     return ESP_OK;
 }
@@ -86,9 +116,16 @@ esp_err_t start_client(app::Id id, void *context)
     auto *hint = lv_label_create(page);
     auto *button = lv_button_create(page);
     auto *caption = button ? lv_label_create(button) : nullptr;
-    if (!title || !c.counter || !hint || !caption ||
+    auto *toggle = lv_button_create(page);
+    auto *setting = toggle ? lv_label_create(toggle) : nullptr;
+    if (!title || !c.counter || !hint || !caption || !setting ||
+        !lv_obj_add_event_cb(toggle,mode,LV_EVENT_CLICKED,&c) ||
         !lv_obj_add_event_cb(button,increment,LV_EVENT_CLICKED,&c))
         return allocate.result = ESP_ERR_NO_MEM;
+    lv_obj_set_pos(toggle,664,330);
+    lv_obj_set_size(toggle,300,72);
+    lv_label_set_text_static(setting,modes[0]);
+    lv_obj_center(setting);
     lv_label_set_text_static(title,titles[&c-clients]);
     lv_obj_set_pos(title,60,60);
     lv_obj_set_style_text_color(title,lv_color_hex(0x5cd8bb),0);
@@ -108,6 +145,13 @@ esp_err_t pause_client(app::Id, void *context)
     auto &c = *static_cast<Client *>(context);
     if (root(c)) lv_obj_add_flag(root(c),LV_OBJ_FLAG_HIDDEN);
     return ESP_OK;
+}
+
+esp_err_t stop_client(app::Id id, void *context)
+{
+    auto &c = *static_cast<Client *>(context);
+    if (inject(c,Fault::Stop)) return ESP_FAIL;
+    return pause_client(id,context);
 }
 
 esp_err_t resume_client(app::Id, void *context)
@@ -141,7 +185,7 @@ esp_err_t launch(uint32_t parent)
         trace::Scope start({tags[i],"lifecycle","app_start"},parent);
         c.parent = start.id();
         app::Id id{};
-        start.result = app::start({titles[i],&c,start_client,pause_client,resume_client,pause_client},id);
+        start.result = app::start({titles[i],&c,start_client,pause_client,resume_client,stop_client},id);
         if (start.result != ESP_OK) {
             app::Info info{};
             if (!app::query(id,info)) c = {};
@@ -163,6 +207,10 @@ esp_err_t finish(app::Id id, uint32_t parent)
     app::Info info{};
     const bool retained = app::query(id,info);
     if (retained && close.result == ESP_OK) close.result = ESP_ERR_INVALID_STATE;
+    if (retained) {
+        auto failed = trace::begin({name,"resources","cleanup_failed"},close.id());
+        trace::finish(failed,close.result,int32_t(info.count));
+    }
     if (c && !retained) *c = {};
     trace::finish(audit,close.result,int32_t(info.count));
     return close.result;
@@ -172,6 +220,7 @@ esp_err_t shutdown()
 {
     for (auto &c : clients) {
         if (!c.id) continue;
+        c.fault = Fault::Normal;
         const auto result = finish(c.id,0);
         if (result != ESP_OK) return result;
     }
