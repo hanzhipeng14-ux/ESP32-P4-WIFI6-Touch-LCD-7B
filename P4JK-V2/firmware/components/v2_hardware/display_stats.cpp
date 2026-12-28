@@ -1,0 +1,125 @@
+#include "v2_display_stats.hpp"
+#include "esp_lcd_mipi_dsi.h"
+#include "esp_memory_utils.h"
+#include "esp_timer.h"
+#include "esp_attr.h"
+#include "freertos/FreeRTOS.h"
+#include "lvgl.h"
+
+namespace {
+portMUX_TYPE gate = portMUX_INITIALIZER_UNLOCKED;
+uint32_t pulses;
+bool connected;
+int64_t previous;
+v2::DisplayStats totals{};
+struct Frame {
+    int64_t start, flush_start, wait_start;
+    uint32_t flush, pixels;
+};
+Frame frame{};
+
+bool IRAM_ATTR sync_event(esp_lcd_panel_handle_t, esp_lcd_dpi_panel_event_data_t *, void *)
+{
+    portENTER_CRITICAL_ISR(&gate);
+    ++pulses;
+    portEXIT_CRITICAL_ISR(&gate);
+    return false;
+}
+
+// LVGL calls these on its own task. Count a completed render once, even when
+// the adapter flushes many strips. No frame is counted for an idle refresh.
+void observe(lv_event_t *e)
+{
+    const auto code = lv_event_get_code(e);
+    if (code == LV_EVENT_RENDER_START) {
+        frame = {};
+        frame.start = esp_timer_get_time();
+        return;
+    }
+    if (!frame.start) return;
+    switch (code) {
+    case LV_EVENT_FLUSH_START: {
+        const auto *area = static_cast<const lv_area_t *>(lv_event_get_param(e));
+        if (area) frame.pixels += lv_area_get_size(area);
+        frame.flush_start = esp_timer_get_time();
+        break;
+    }
+    case LV_EVENT_FLUSH_FINISH:
+        if (frame.flush_start) frame.flush += esp_timer_get_time() - frame.flush_start;
+        frame.flush_start = 0;
+        break;
+    case LV_EVENT_FLUSH_WAIT_START:
+        frame.wait_start = esp_timer_get_time();
+        break;
+    case LV_EVENT_FLUSH_WAIT_FINISH:
+        if (frame.wait_start) frame.flush += esp_timer_get_time() - frame.wait_start;
+        frame.wait_start = 0;
+        break;
+    case LV_EVENT_RENDER_READY: {
+        const auto duration = uint32_t(esp_timer_get_time() - frame.start);
+        frame.start = 0;
+        portENTER_CRITICAL(&gate);
+        ++totals.frames;
+        totals.draw_us += duration > frame.flush ? duration - frame.flush : 0;
+        totals.flush_us += frame.flush;
+        totals.pixels += frame.pixels;
+        if (duration > 2U * LV_DEF_REFR_PERIOD * 1000U) ++totals.slow;
+        portEXIT_CRITICAL(&gate);
+        break;
+    }
+    default: break;
+    }
+}
+}
+
+// Preserve the adapter's completion handlers and context. Only use a vacant
+// VSYNC slot, and leave its unregister call untouched.
+extern "C" esp_err_t __real_esp_lcd_dpi_panel_register_event_callbacks(
+    esp_lcd_panel_handle_t, const esp_lcd_dpi_panel_event_callbacks_t *, void *);
+extern "C" esp_err_t __wrap_esp_lcd_dpi_panel_register_event_callbacks(
+    esp_lcd_panel_handle_t panel, const esp_lcd_dpi_panel_event_callbacks_t *cb, void *ctx)
+{
+    if (!cb) return __real_esp_lcd_dpi_panel_register_event_callbacks(panel, cb, ctx);
+    auto copy = *cb;
+    const bool attach = ctx && !copy.on_vsync && copy.on_color_trans_done;
+    if (attach) copy.on_vsync = sync_event;
+    auto err = __real_esp_lcd_dpi_panel_register_event_callbacks(panel, &copy, ctx);
+    if (err != ESP_OK && attach)
+        return __real_esp_lcd_dpi_panel_register_event_callbacks(panel, cb, ctx);
+    if (err == ESP_OK) {
+        portENTER_CRITICAL(&gate);
+        connected = attach;
+        portEXIT_CRITICAL(&gate);
+    }
+    return err;
+}
+
+namespace v2 {
+void observe_display(lv_display_t *display)
+{
+    lv_display_add_event_cb(display, observe, LV_EVENT_ALL, nullptr);
+    const auto *buf = lv_display_get_buf_active(display);
+    totals.bytes = lv_display_get_draw_buf_size(display);
+    totals.external = buf && buf->data ? int(esp_ptr_external_ram(buf->data)) : -1;
+    portENTER_CRITICAL(&gate);
+    previous = esp_timer_get_time();
+    pulses = 0;
+    portEXIT_CRITICAL(&gate);
+}
+
+DisplayStats display_stats()
+{
+    portENTER_CRITICAL(&gate);
+    const auto now = esp_timer_get_time();
+    auto out = totals;
+    out.elapsed_us = uint32_t(now - previous);
+    out.syncs = connected ? int32_t(pulses) : -1;
+    previous = now;
+    pulses = 0;
+    totals = {};
+    totals.bytes = out.bytes;
+    totals.external = out.external;
+    portEXIT_CRITICAL(&gate);
+    return out;
+}
+}

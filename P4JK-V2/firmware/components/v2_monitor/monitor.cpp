@@ -1,4 +1,5 @@
 #include "v2_monitor.hpp"
+#include "v2_display_stats.hpp"
 #include "v2_trace.hpp"
 #include "v2_wifi.hpp"
 #include "esp_app_desc.h"
@@ -106,6 +107,7 @@ void tick()
     auto s = source->read();
     auto radio = wifi::view(0);
     const auto &m = s.memory;
+    const auto perf = display_stats();
     const auto *app = esp_app_get_description();
     char image[17];
     for (int i = 0; i < 8; ++i) snprintf(image + 2*i, 3, "%02x", unsigned(app->app_elf_sha256[i]));
@@ -113,13 +115,17 @@ void tick()
         "{\"v\":1,\"type\":\"sample\",\"device\":\"%s\",\"boot\":\"%s\",\"firmware\":\"%s\","
         "\"image\":\"%s\",\"seq\":%u,\"uptime\":%lld,\"rssi\":%d,\"cpu\":[%d,%d],"
         "\"ram\":[%zu,%zu,%zu],\"dma\":[%zu,%zu,%zu],\"psram\":[%zu,%zu,%zu],"
-        "\"flash\":[%zu,%zu,%u],\"cursor\":%u}",
+        "\"flash\":[%zu,%zu,%u],\"cursor\":%u,"
+        "\"display\":[%u,%u,%d,%u,%u,%u,%u,%u,%d]}",
         device, boot, app->version, image, unsigned(s.sequence), (long long)s.uptime_us,
         radio.signal, cpu[0], cpu[1],
         m.internal.usage.used, m.internal.usage.total, m.internal.largest,
         m.internal_dma.usage.used, m.internal_dma.usage.total, m.internal_dma.largest,
         m.psram.usage.used, m.psram.usage.total, m.psram.largest,
-        m.flash.app.used, m.flash.app.total, unsigned(m.flash.chip_bytes), unsigned(cursor));
+        m.flash.app.used, m.flash.app.total, unsigned(m.flash.chip_bytes), unsigned(cursor),
+        unsigned(perf.elapsed_us), unsigned(perf.frames), int(perf.syncs), unsigned(perf.draw_us),
+        unsigned(perf.flush_us), unsigned(perf.pixels), unsigned(perf.slow), unsigned(perf.bytes),
+        int(perf.external));
     if (n > 0 && size_t(n) < sizeof(line)) emit(line);
     else ESP_LOGE("monitor", "Sample too long");
 }

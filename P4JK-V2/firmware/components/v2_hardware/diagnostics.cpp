@@ -9,6 +9,7 @@
 #include <cstdio>
 
 namespace v2 {
+void observe_display(lv_display_t *display);
 namespace {
 Events channel;
 lv_display_t *display = nullptr;
@@ -404,7 +405,10 @@ esp_err_t __wrap_esp_lv_adapter_init(const esp_lv_adapter_config_t *cfg)
 lv_display_t *__wrap_esp_lv_adapter_register_display(const esp_lv_adapter_display_config_t *cfg)
 {
     auto *result = __real_esp_lv_adapter_register_display(cfg);
-    if (result) v2::checkpoint(v2::Stage::Display);
+    if (result) {
+        v2::observe_display(result);
+        v2::checkpoint(v2::Stage::Display);
+    }
     return result;
 }
 

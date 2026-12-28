@@ -1,13 +1,74 @@
 """Tk controls for the monitor. Read COM data on a worker thread."""
 from collections import deque
+import json
 import queue
 import sqlite3
 import time
 import tkinter as tk
 from tkinter import ttk, messagebox
 
-from live import Client, Store, STAGES, ports
-import json
+from live import Client, Store, STAGES, ports, display_summary
+
+
+COLORS = ("#5ee6a7","#6fbaff","#ffcd60","#ff857c","#cb9aff","#5fe3ee","#fb93d2","#dce9fa")
+LABELS = ("CPU0","CPU1","RAM","DMA","PSRAM","Flash","LVGL FPS","屏幕 Hz")
+
+
+def plot_values(s):
+    values = [v/10 if v>=0 else None for v in s["cpu"]]
+    for key in ("ram","dma","psram","flash"):
+        used,total,_ = s[key]
+        values.append(100*used/total if total else None)
+    stats = display_summary([s])
+    return values + (list(stats[:2]) if stats else [None,None])
+
+
+def plot(graph, samples):
+    graph.delete("all")
+    if not samples:
+        return
+    values = [plot_values(s) for s in samples]
+    w = max(300,graph.winfo_width())
+    columns = 6 if w>=850 else 3
+    top = 30 if columns==6 else 49
+    bottom = 120
+    peak = max(70, max(v or 0 for row in values for v in row[6:]))
+    for a,b,limit in ((top,bottom,100),(150,204,peak)):
+        for t in (0,.5,1):
+            y = b-t*(b-a)
+            graph.create_line(33,y,w-8,y,fill="#36556c")
+            graph.create_text(26,y,text=f"{t*limit:.0f}",fill="#a1b9cb",anchor="e")
+    for i,(label,color) in enumerate(zip(LABELS,COLORS)):
+        value = values[-1][i]
+        unit = "%" if i<6 else ""
+        text = "—" if value is None else f"{value:.1f}{unit}"
+        x,y = (9+i%columns*w/columns,13+19*(i//columns)) if i<6 else (9+(i-6)*w/2,135)
+        graph.create_text(x,y,text=f"{label} {text}",fill=color,anchor="w",font=("Segoe UI",9,"bold"))
+        a,b,limit = (top,bottom,100) if i<6 else (150,204,peak)
+        points = []
+        def segment():
+            if len(points)>2:
+                graph.create_line(*points,fill=color,width=2,dash=(5,3) if i in (3,5,7) else ())
+            if points:
+                px,py = points[-2:]
+                graph.create_oval(px-2,py-2,px+2,py+2,fill=color,outline="")
+            points.clear()
+        for j,row in enumerate(values):
+            if row[i] is None:
+                segment()
+            else:
+                age = (samples[-1]["uptime"]-samples[j]["uptime"])/1e6
+                if 0 <= age <= 90:
+                    points.extend([33+(w-42)*(90-age)/90,b-row[i]*(b-a)/limit])
+        segment()
+
+
+def fmt(v):
+    return "—" if v is None else f"{v:.2f}"
+
+
+def buffer_label(stats):
+    return "未采集" if not stats or stats[7]<0 else f"{'PSRAM' if stats[7] else 'RAM'} {stats[6]/1024:g} KiB"
 
 
 def install(root, parent, history, path, on_events):
@@ -30,18 +91,21 @@ def install(root, parent, history, path, on_events):
     tk.Label(head, textvariable=state,bg="#101f30",fg="#80e7ca",anchor="w").pack(side="right",padx=6)
     body = tk.Frame(parent,bg="#101f30")
     body.pack(fill="x",padx=18)
-    graph = tk.Canvas(body,width=300,height=110,bg="#17334b",highlightthickness=0)
-    graph.pack(side="left",fill="both",expand=True,padx=(0,12))
+    graph = tk.Canvas(body,width=300,height=216,bg="#17334b",highlightthickness=0)
+    graph.bind("<Configure>",lambda _:plot(graph,samples))
     numbers = tk.StringVar(value="等待设备数据")
     tk.Label(body,textvariable=numbers,width=55,justify="left",anchor="w",
              font=("Consolas",10),bg="#17334b",fg="white",padx=12).pack(side="right",fill="y")
+    graph.pack(side="left",fill="both",expand=True,padx=(0,12))
+    performance = tk.StringVar(value="等待显示性能采样")
+    tk.Label(parent,textvariable=performance,bg="#101f30",fg="#e2ecf7",anchor="w").pack(fill="x",padx=18)
     details = tk.StringVar(value="CPU0 绿色   CPU1 蓝色   ·   内存单位 KiB   ·   DMA 已包含在 RAM 中")
     tk.Label(parent,textvariable=details,bg="#101f30",fg="#c5d7e6",anchor="w").pack(fill="x",padx=18,pady=(4,0))
 
     def show_versions():
         win = tk.Toplevel(root)
         win.title("固件资源对比")
-        win.geometry("1130x410")
+        win.geometry("1130x550")
         ids = [r[0] for r in history.db.execute("SELECT DISTINCT device FROM samples")]
         select = ttk.Combobox(win,values=ids,state="readonly")
         select.pack(anchor="w",padx=12,pady=8)
@@ -53,12 +117,25 @@ def install(root, parent, history, path, on_events):
             grid.heading(title,text=title)
             grid.column(title,width=width,anchor="center")
         grid.pack(fill="both",expand=True,padx=10)
+        perf = ttk.Treeview(win,columns=("fw","buf","fps","hz","draw","flush","area","slow"),
+                            show="headings",height=2)
+        for key,title,width in zip(perf["columns"],("所选固件","实际绘制缓冲","FPS","屏幕 Hz","绘制 ms/帧","刷屏 ms/帧","面积 %","慢帧数"),
+                                   (210,170,85,95,110,110,85,75)):
+            perf.heading(key,text=title)
+            perf.column(key,width=width,anchor="center")
+        perf.pack(fill="x",padx=10,pady=5)
         note = tk.StringVar()
-        ttk.Label(win,text="开机 30～90 秒内最早 10 条的均值。CPU 为百分比，存储为 KiB。请在相同负载下比较。").pack(pady=6)
+        ttk.Label(win,text="同次开机 30～90 秒内前 10 条。CPU 为百分比，存储为 KiB。请在相同负载下比较。").pack(pady=6)
         ttk.Label(win,textvariable=note).pack(pady=6)
         entries = {}
         def compare(*_):
             selected = grid.selection()
+            perf.delete(*perf.get_children())
+            for item in selected[:2]:
+                r = entries[item]
+                stats = r[5]
+                cells = [fmt(x) for x in stats[:5]]+[stats[5]] if stats else ["—"]*6
+                perf.insert("","end",values=(r[0],buffer_label(stats),*cells))
             if len(selected) != 2:
                 note.set("按 Ctrl 选两个版本，查看新版本相对旧版本的变化")
                 return
@@ -67,16 +144,18 @@ def install(root, parent, history, path, on_events):
             for i,(a,b) in enumerate(zip(new[4],old[4])):
                 value = "缺测" if a is None or b is None else f"{(a-b)/(1 if i<2 else 1024):+.2f}"
                 changes.append(labels[i+3]+" "+value)
+            if new[5] and old[5]:
+                changes.append(f"FPS {new[5][0]-old[5][0]:+.2f}")
             note.set("新减旧    "+"    ".join(changes))
         def populate(*_):
             grid.delete(*grid.get_children())
             entries.clear()
-            for row in store.versions(select.get()):
-                fw,image,ts,n,values = row
+            for row in store.versions(select.get(),with_display=True):
+                fw,image,ts,n,values,_ = row
                 cells = ["—" if v is None else f"{v/(1 if i<2 else 1024):.2f}" for i,v in enumerate(values)]
                 item = grid.insert("", "end",values=(fw+" / "+image[:10],time.strftime("%Y-%m-%d %H:%M",time.localtime(ts/1e9)),n,*cells))
                 entries[item] = row
-            if len(entries)>=2:
+            if entries:
                 grid.selection_set(list(entries)[:2])
             compare()
         select.bind("<<ComboboxSelected>>",populate)
@@ -147,10 +226,6 @@ def install(root, parent, history, path, on_events):
 
     ttk.Button(head,text="开机内存",command=startup).pack(side="left",padx=5)
 
-    trend = ttk.Combobox(head,state="readonly",width=8,values=("CPU","RAM","DMA","PSRAM","Flash"))
-    trend.current(0)
-    trend.pack(side="left",padx=5)
-
     def draw(s,errors):
         nonlocal session,last,received
         key = s["device"],s["boot"]
@@ -164,29 +239,13 @@ def install(root, parent, history, path, on_events):
         state.set(f"{address.get().upper()} 在线  115200" + (f"  无效记录 {errors} 条" if errors else ""))
         if gap > 0:
             state.set(state.get() + f"  采样间隔 {gap} 个序号")
-        graph.delete("all")
-        w,h = max(graph.winfo_width(),180),max(graph.winfo_height(),100)
-        for y in (28,(h+28)/2,h-5):
-            graph.create_line(0,y,w,y,fill="#35556d")
-        metric = trend.get().lower()
-        def series(item, core):
-            if metric == "cpu":
-                return item["cpu"][core]
-            used,total,_ = item[metric]
-            return 1000 * used / total if total else -1
-        for core,color in enumerate(("#50e1ac","#66b5ff")):
-            if metric != "cpu" and core:
-                break
-            value = series(s,core)
-            text = "—" if value<0 else f"{value/10:.1f}%"
-            graph.create_text(12+core*w/2,13,text=(f"CPU{core}" if metric=="cpu" else trend.get())+"   "+text,anchor="w",fill=color)
-            points = []
-            for i,pair in enumerate(samples):
-                point = series(pair,core)
-                if point >= 0:
-                    points.extend([w*(90-len(samples)+i)/89,h-5-point*(h-33)/1000])
-            if len(points)>2:
-                graph.create_line(*points,fill=color,width=2)
+        plot(graph,samples)
+        stats = display_summary([s])
+        if stats:
+            performance.set(f"绘制 {fmt(stats[2])} ms/帧    刷屏调用及等待 {fmt(stats[3])} ms/帧    "
+                            f"刷新面积 {fmt(stats[4])}%    慢帧 {stats[5]}    绘制缓冲 {buffer_label(stats)}")
+        else:
+            performance.set("当前固件未采集显示性能")
         lines = ["             Used / Total (KiB)     Usage     Largest"]
         for k in ("ram","dma","psram","flash"):
             used,total,extra = s[k]

@@ -18,10 +18,16 @@ METRICS = ("cpu0", "cpu1", "ram", "dma", "psram", "flash")
 
 
 def check_sample(s):
-    if not isinstance(s, dict) or set(s) != set(
+    if not isinstance(s, dict) or set(s) - {"display"} != set(
         "v type device boot firmware image seq uptime rssi cpu ram dma psram flash cursor".split()
     ) or s["type"] != "sample" or s["v"] != 1:
         raise ValueError("sample")
+    if "display" in s:
+        p = s["display"]
+        if (type(p) is not list or len(p)!=9 or
+                any(type(x)!=int or not (-1 if i in (2,8) else 0) <= x < 2**32 for i,x in enumerate(p))
+                or not p[0] or p[6]>p[1] or p[8]>1):
+            raise ValueError("display")
     for field, length in (("device",12),("boot",16),("image",16)):
         if not isinstance(s[field],str) or not re.fullmatch("[0-9a-f]{%d}" % length, s[field]):
             raise ValueError(field)
@@ -36,6 +42,19 @@ def check_sample(s):
         used, total, extra = s[key]
         if not all(type(i) is int and 0 <= i <= 2**32 for i in (used,total,extra)) or used > total:
             raise ValueError(key)
+
+
+def display_summary(samples):
+    # Weight rates by observation time, costs by completed frames.
+    rows = [s["display"] for s in samples if "display" in s]
+    if not rows or len(rows) != len(samples):
+        return None
+    us,frames,sync,draw,flush,pixels,slow,_,_ = map(sum,zip(*rows))
+    locations = {(p[7],p[8]) for p in rows}
+    size,where = next(iter(locations)) if len(locations)==1 else (0,-1)
+    return (frames*1e6/us, sync*1e6/us if all(p[2]>=0 for p in rows) else None,
+            draw/1000/frames if frames else None, flush/1000/frames if frames else None,
+            pixels*100/(1024*600*frames) if frames else None, slow, size, where)
 
 
 class Store:
@@ -77,13 +96,17 @@ class Store:
         row = self.db.execute("SELECT cursor FROM receipts WHERE device=? AND boot=?", (device,boot)).fetchone()
         return row[0] if row else 0
 
-    def versions(self, device):
+    def versions(self, device, with_display=False):
         # First ten samples in the 30-90s window. Keep missing observations explicit.
         rows = self.db.execute("""SELECT firmware,image,min(received) AS first_seen FROM samples
             WHERE device=? GROUP BY image ORDER BY first_seen DESC""",(device,))
         for row in rows:
-            samples = [json.loads(x[0]) for x in self.db.execute("""SELECT payload FROM samples
-                WHERE device=? AND image=? AND uptime BETWEEN 30000000 AND 90000000
+            # Never combine short runs from separate boots into a baseline.
+            samples = [json.loads(x[0]) for x in self.db.execute("""WITH windowed AS (
+                SELECT boot,received,payload FROM samples
+                WHERE device=? AND image=? AND uptime BETWEEN 30000000 AND 90000000)
+                SELECT payload FROM windowed WHERE boot=(SELECT boot FROM windowed GROUP BY boot
+                    ORDER BY min(count(*),10) DESC,min(received) ASC LIMIT 1)
                 ORDER BY received LIMIT 10""",(device,row["image"]))]
             values = []
             for k in METRICS:
@@ -92,7 +115,10 @@ class Store:
                 else:
                     series = [s[k][0] for s in samples if s[k][1]]
                 values.append(sum(series)/10 if len(series)==10 else None)
-            yield row["firmware"], row["image"], row["first_seen"], len(samples), values
+            result = row["firmware"], row["image"], row["first_seen"], len(samples), values
+            if with_display:
+                result += (display_summary(samples) if len(samples)==10 else None,)
+            yield result
 
 
     def accept(self, raw):

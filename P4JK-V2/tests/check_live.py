@@ -98,6 +98,38 @@ class Live(unittest.TestCase):
             finally:
                 h.db.close()
 
+    def test_display(self):
+        import dashboard
+        a = dict(sample(),display=[1000000,20,60,40000,10000,6144000,0,153600,0])
+        b = dict(sample(2),display=[2000000,10,120,50000,20000,3072000,1,153600,0])
+        live.check_sample(a)
+        self.assertEqual(live.display_summary([a,b]),(10,60,3,1,50,1,153600,0))
+        self.assertEqual(dashboard.plot_values(a)[-2:],[20,60])
+        self.assertIsNone(live.display_summary([a,sample()]))
+        idle = dict(a,display=[1000000,0,-1,0,0,0,0,153600,1])
+        self.assertEqual(live.display_summary([idle])[:5],(0,None,None,None,None))
+        self.assertIn("PSRAM",dashboard.buffer_label(live.display_summary([idle])))
+        for p in ([],[0]*9,[1,0,0,0,0,0,1,0,1]):
+            with self.assertRaises(ValueError):
+                live.check_sample(dict(a,display=p))
+        h = History(":memory:")
+        self.addCleanup(h.db.close)
+        store = live.Store(h)
+        for seq in range(1,11):
+            store.save(dict(a,seq=seq),[],None)
+        self.assertEqual(next(store.versions(a["device"],True))[5][:2],(20,60))
+
+    def test_separate_boots(self):
+        h = History(":memory:")
+        self.addCleanup(h.db.close)
+        store = live.Store(h)
+        for boot in ("1"*16,"2"*16):
+            for i in range(1,7):
+                store.save(sample(i,boot=boot),[],None)
+        row = next(store.versions(sample()["device"],True))
+        self.assertEqual(row[3],6)
+        self.assertIsNone(row[5])
+
     def test_dashboard(self):
         import tkinter as tk
         from tkinter import ttk
@@ -108,7 +140,7 @@ class Live(unittest.TestCase):
         history = History(":memory:")
         self.addCleanup(history.db.close)
         store = live.Store(history)
-        obj = sample()
+        obj = dict(sample(),display=[1000000,20,60,40000,10000,6144000,0,153600,0])
         store.save(obj,[],None)
         stage = dict(v=1,type="stage",device=obj["device"],boot=obj["boot"],stage=0,us=42,
                      used=[2,2,0],free=[8,6,16],largest=[5,5,16])
@@ -116,17 +148,24 @@ class Live(unittest.TestCase):
         def fake_start(client,port):
             self.assertEqual(port,"COM6")
             client.send("sample",(obj,0))
+            client.send("sample",(dict(obj,seq=2,uptime=obj["uptime"]+1000000),0))
         with patch.object(live.Client,"start",fake_start):
             dashboard.install(root,root,history,None,lambda *_:None)
         errors = []
         root.report_callback_exception = lambda *args: errors.append(args)
+        canvas = next(w for w in root.winfo_children()[1].winfo_children() if isinstance(w,tk.Canvas))
+        lines = {canvas.itemcget(i,"fill") for i in canvas.find_all() if canvas.type(i)=="line"}
+        self.assertTrue(set(dashboard.COLORS).issubset(lines))
+        dashboard.plot(canvas,[obj,sample(2),dict(obj,seq=3,uptime=obj["uptime"]+2000000)])
+        self.assertFalse(any(canvas.type(i)=="line" and canvas.itemcget(i,"fill")==dashboard.COLORS[-2]
+                             for i in canvas.find_all()))
         head = root.winfo_children()[0]
         for button in head.winfo_children():
             if isinstance(button,ttk.Button) and button.cget("text") in ("版本对比","开机内存"):
                 button.invoke()
         tables = [w for win in root.winfo_children() if isinstance(win,tk.Toplevel)
                   for w in win.winfo_children() if isinstance(w,ttk.Treeview)]
-        self.assertEqual([len(t.get_children()) for t in tables],[1,1])
+        self.assertEqual([len(t.get_children()) for t in tables],[1,1,1])
         self.assertFalse(errors,errors)
 
     def test_find_usb(self):
