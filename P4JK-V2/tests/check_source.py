@@ -66,13 +66,18 @@ check(page.index("owner.track(page_lease") < page.index("owner.track(timer_lease
 check("lv_timer_delete(" in page and "lv_obj_delete(" in page, "Missing page cleanup")
 wifi = read(components/"v2_wifi/wifi.cpp")
 boot = wifi.split("esp_err_t start(Resources &)",1)[1].split("esp_err_t acquire(",1)[0]
-check("xTaskCreate" not in boot and "esp_hosted_init" not in boot and "esp_wifi_start" not in boot,
+check(not re.search(r"\b(?:xTaskCreate\w*|init|esp_wifi_init|esp_wifi_start)\s*\(", boot),
       "Radio must remain off during boot")
-check(wifi.index("esp_hosted_init()") < wifi.index("esp_wifi_init(&cfg)") <
-      wifi.index("esp_wifi_stop()") < wifi.index("esp_wifi_deinit()") <
-      wifi.index("esp_hosted_deinit()"), "Review transport ownership order")
+check(not re.search(r"\besp_hosted_(?:de)?init\s*\(", wifi),
+      "WiFi sessions must not initialize or tear down the resident Hosted transport")
+acquire = wifi.split("esp_err_t acquire(", 1)[1].split("void release(", 1)[0]
+check("xTaskCreate(worker," in acquire and "if (running) return ESP_OK;" in acquire,
+      "Start the WiFi worker on demand and reuse it across clients")
+check(wifi.index("esp_wifi_init(&cfg)") < wifi.index("esp_wifi_start()") <
+      wifi.index("esp_wifi_stop()") < wifi.index("esp_wifi_deinit()"),
+      "Review WiFi session startup and shutdown order")
 check("if (--users == 0)" in wifi and "if (client.session != session) return;" in wifi,
       "Review last-user stop and stale lease protection")
 check("include(components/v2_wifi/hosted.cmake)" in read(root/"CMakeLists.txt"),
-      "Hosted must not start from its constructor")
+      "Missing Hosted OS port adaptation")
 print("PASS: manifest declarations, target, display defaults, sources, local headers, entry and cleanup markers")

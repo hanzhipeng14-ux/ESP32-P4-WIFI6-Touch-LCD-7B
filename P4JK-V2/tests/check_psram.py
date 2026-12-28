@@ -53,8 +53,8 @@ add_library(espressif__esp_hosted OBJECT "${os_file}" "${init_file}")
 set_target_properties(espressif__esp_hosted PROPERTIES LINKER_LANGUAGE C)
 include("${wifi_port}")
 get_target_property(wifi_selected espressif__esp_hosted SOURCES)
-if(NOT wifi_selected STREQUAL "${CMAKE_BINARY_DIR}/v2_psram/port_esp_hosted_host_os.c")
-  message(FATAL_ERROR "Incorrect Hosted source list")
+if(NOT wifi_selected STREQUAL "${init_file};${CMAKE_BINARY_DIR}/v2_psram/port_esp_hosted_host_os.c")
+  message(FATAL_ERROR "Keep the official Hosted constructor/destructor and replace only the OS port")
 endif()
 get_target_property(selected espressif__esp_lvgl_adapter SOURCES)
 get_source_file_property(flags "${pool_file}" COMPILE_DEFINITIONS)
@@ -80,6 +80,10 @@ endif()
         assert ADAPTER.read_bytes() == original
         port = (build/"v2_psram/port_esp_hosted_host_os.c").read_text(encoding="utf8")
         assert port.count("xTaskCreateWithCaps(") == 2
+        assert (port.index("if (external) {") <
+                port.index("MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT") <
+                port.index("if (!external || task_created != pdPASS)") <
+                port.index("MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT"))
         assert "vTaskDeleteWithCaps(*thread_hdl)" in port and "vTaskDelete(*thread_hdl)" not in port
         assert "xTaskCreateStatic(" not in port
         for t in ("sdio_read","sdio_rx_buf","sdio_write","sdio_process_rx","rpc_tx","rpc_rx"):
