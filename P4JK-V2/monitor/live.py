@@ -7,6 +7,7 @@ import re
 import sqlite3
 import threading
 import time
+import uuid
 
 import serial
 import memory_details
@@ -19,6 +20,7 @@ METRICS = ("cpu0", "cpu1", "ram", "dma", "psram", "flash")
 RESET_NAMES = ("未知复位", "上电", "外部复位", "软件复位", "程序异常", "中断看门狗",
                "任务看门狗", "其他看门狗", "深睡唤醒", "欠压", "SDIO 复位", "USB 复位",
                "JTAG 复位", "eFuse 错误", "电源毛刺", "CPU 锁死")
+PANIC_WINDOW = 3.0
 
 
 def reset_info(code):
@@ -110,12 +112,23 @@ class Store:
             CREATE TABLE IF NOT EXISTS receipts(device TEXT, boot TEXT, cursor INTEGER,
                 PRIMARY KEY(device,boot));
         """)
+        # Existing databases keep their original rows and reset uniqueness.
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if not any(r[1]=="event_id" for r in self.db.execute("PRAGMA table_info(faults)")):
+                self.db.execute("ALTER TABLE faults ADD COLUMN event_id TEXT")
+            self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS panic_event ON faults(event_id)")
 
     def reset_capture(self):
         self.latest = self.panic_id = self.dump_core = None
+        self.panic_key = None
+        self.sample_time = self.panic_time = 0
 
     def capture(self, raw):
         # Keep only known panic categories and addresses, never raw console text.
+        if b"Rebooting..." in raw or b"ESP-ROM:" in raw:
+            self.reset_capture()
+        now = time.monotonic()
         header = re.search(rb"Guru Meditation Error:\s*Core\s+([01])\s+panic'ed\s*\(([^)\r\n]{1,160})\)", raw)
         abort = re.search(rb"abort\(\) was called at PC (0x[0-9a-fA-F]{1,8}) on core ([01])\b", raw)
         if header or abort:
@@ -128,18 +141,22 @@ class Store:
                 if token in category:
                     reason = label
                     break
-            s = self.latest or {}
+            # No boot ID in a panic header. A recent sample is context only.
+            key = (core,reason,category)
+            if self.panic_id and self.panic_key == key and now-self.panic_time < PANIC_WINDOW:
+                self.dump_core = core
+                return
+            event_id = uuid.uuid4().hex
+            s = self.latest if now-self.sample_time < PANIC_WINDOW else None
             with self.db:
-                row = self.db.execute("""INSERT OR IGNORE INTO faults
-                    (device,boot,kind,received,firmware,image,reason,abnormal,core,snapshot)
-                    VALUES(?,?,'panic',?,?,?,?,1,?,?)""",
-                    (s.get("device"),s.get("boot"),time.time_ns(),s.get("firmware"),s.get("image"),
-                     reason,core,json.dumps(s) if s else None))
-                self.panic_id = row.lastrowid if row.rowcount else None
+                self.db.execute("""INSERT INTO faults
+                    (event_id,kind,received,reason,abnormal,core,snapshot)
+                    VALUES(?,'panic',?,?,1,?,?)""",
+                    (event_id,time.time_ns(),reason,core,json.dumps(s) if s else None))
+            self.panic_id, self.panic_key, self.panic_time = event_id, key, now
+            self.latest = None
             self.dump_core = core
-        elif b"Rebooting..." in raw or b"ESP-ROM:" in raw:
-            self.reset_capture()
-        elif self.panic_id is not None:
+        elif self.panic_id is not None and now-self.panic_time < PANIC_WINDOW:
             dump = re.search(rb"Core\s+([01]) register dump:", raw)
             if dump:
                 self.dump_core = int(dump[1])
@@ -148,7 +165,7 @@ class Store:
             if regs:
                 values = "  ".join(f"{k}={v.decode()}" for k,v in zip(("MEPC","RA","SP"),regs.groups()))
                 with self.db:
-                    self.db.execute("UPDATE faults SET registers=? WHERE rowid=? AND core=? AND registers IS NULL",
+                    self.db.execute("UPDATE faults SET registers=? WHERE event_id=? AND core=? AND registers IS NULL",
                                     (values,self.panic_id,self.dump_core))
 
     def save(self, sample, events, latency):
@@ -173,6 +190,7 @@ class Store:
                              time.time_ns(),latency,json.dumps(sample)))
             self.db.execute("INSERT INTO receipts VALUES(?,?,?) ON CONFLICT(device,boot) DO UPDATE SET cursor=max(cursor,excluded.cursor)", (*identity,sample["cursor"]))
         self.latest = sample
+        self.sample_time = time.monotonic()
         self.panic_id = None
 
     def cursor(self, device, boot):
@@ -243,6 +261,9 @@ class Store:
         obj = json.loads(raw.split(marker,1)[1])
         if not isinstance(obj,dict):
             raise ValueError("invalid record")
+        if (self.panic_id and "device" in obj and "boot" in obj) or (
+                self.latest and (obj.get("device"),obj.get("boot")) != (self.latest["device"],self.latest["boot"])):
+            self.reset_capture()
         if obj.get("type") == "sample":
             self.save(obj,[],None)
             return ("sample",obj)

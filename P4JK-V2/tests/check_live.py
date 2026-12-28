@@ -54,15 +54,61 @@ class Live(unittest.TestCase):
         self.assertEqual(json.loads(row["snapshot"]),sample(2))
         store.accept(b"Rebooting...")
         store.accept(b"Guru Meditation Error: Core 0 panic'ed (private text).")
-        orphan, = h.db.execute("SELECT * FROM faults WHERE device IS NULL")
+        self.assertIsNone(row["boot"])
+        self.assertIsNone(row["device"])
+        self.assertTrue(row["event_id"])
+        orphan, = h.db.execute("SELECT * FROM faults WHERE snapshot IS NULL")
         self.assertIsNone(orphan["snapshot"])
         self.assertEqual(orphan["reason"],"程序异常")
         store.reset_capture()
         store.accept(b"MEPC : 0x00000000 RA : 0x00000000 SP : 0x00000000")
-        self.assertIsNone(h.db.execute("SELECT registers FROM faults WHERE device IS NULL").fetchone()[0])
+        self.assertIsNone(h.db.execute("SELECT registers FROM faults WHERE snapshot IS NULL").fetchone()[0])
         store.accept(b"abort() was called at PC 0x40012345 on core 0")
         abort = h.db.execute("SELECT core,reason FROM faults ORDER BY rowid DESC LIMIT 1").fetchone()
         self.assertEqual(tuple(abort),(0,"abort 0x40012345"))
+
+    def test_panic_boundaries(self):
+        h = History(":memory:")
+        self.addCleanup(h.db.close)
+        store = live.Store(h)
+        panic = b"Guru Meditation Error: Core 1 panic'ed (Interrupt wdt timeout on CPU1)."
+        with patch("live.time.monotonic",return_value=100) as clock:
+            for _ in range(2):
+                store.accept(panic)
+                store.accept(panic)
+                store.accept(b"Rebooting...")
+            store.save(sample(),[],None)
+            clock.return_value = 104
+            store.accept(panic)
+            store.accept(panic)
+            clock.return_value = 110
+            store.accept(panic)
+            store.save(sample(boot="a"*16),[],None)
+            stage = dict(v=1,type="stage",device=sample()["device"],boot="b"*16,stage=0,
+                         us=10,used=[1]*3,free=[1]*3,largest=[1]*3)
+            store.accept(b"@P4JK "+json.dumps(stage).encode())
+            store.accept(panic)
+            store.accept(b"@P4JK "+json.dumps(stage).encode())
+            store.accept(panic)
+            store.reset_capture()
+            store.accept(panic)
+        rows = list(h.db.execute("SELECT event_id,boot,snapshot FROM faults"))
+        self.assertEqual(len(rows),7)
+        self.assertEqual(len({r[0] for r in rows}),7)
+        self.assertTrue(all(r[0] and r[1] is None and r[2] is None for r in rows))
+
+    def test_old_fault_table(self):
+        h = History(":memory:")
+        self.addCleanup(h.db.close)
+        h.db.execute("""CREATE TABLE faults(device,boot,kind,received,firmware,image,reason,
+                     abnormal,core,registers,snapshot,UNIQUE(device,boot,kind))""")
+        with h.db:
+            for _ in range(2):
+                h.db.execute("INSERT INTO faults(kind,reason) VALUES('panic','old')")
+        live.Store(h)
+        store = live.Store(h)
+        store.accept(b"abort() was called at PC 0x40012345 on core 0")
+        self.assertEqual(tuple(h.db.execute("SELECT count(*),count(event_id) FROM faults").fetchone()),(3,1))
 
     def test_baseline_and_resume(self):
         history = History(":memory:")
@@ -290,6 +336,7 @@ class Live(unittest.TestCase):
              if isinstance(w,ttk.Checkbutton)).invoke()
         self.assertEqual(len(table.get_children()),1)
         self.assertIn("CPU1",table.item(table.focus(),"values"))
+        self.assertIn("未知·有候选",table.item(table.focus(),"values"))
         faults.destroy()
         details = next(w for w in head.winfo_children() if isinstance(w,ttk.Button)
                        and w.cget("text")=="内存明细")

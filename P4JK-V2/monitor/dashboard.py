@@ -84,8 +84,8 @@ def fault_window(root, db):
     for title, box in (("设备",device), ("固件 / 镜像",version)):
         ttk.Label(bar,text=title).pack(side="left")
         box.pack(side="left",padx=5)
-    columns = (("接收时间",165),("设备",125),("固件",140),("事件",80),
-               ("原因",165),("核心",60),("末次采样秒",100))
+    columns = (("接收时间",160),("设备 / 候选",125),("固件 / 候选",140),("事件",65),
+               ("原因",165),("核心",60),("采样秒",85),("启动归属",110))
     detail = tk.StringVar(win)
     ttk.Label(win,textvariable=detail,justify="left",padding=10).pack(side="bottom",fill="x")
     table = ttk.Treeview(win, columns=list(range(len(columns))), show="headings",
@@ -108,9 +108,11 @@ def fault_window(root, db):
         if row["kind"] == "reset":
             lines.append("本次启动报告的复位原因。接收时间为首次收到该启动采样的时间。")
         else:
+            lines = ["启动归属未知    事件编号 " + (row["event_id"] or f"旧记录 #{row['rowid']}")]
             lines.append(row["registers"] or "未收到故障核心寄存器")
             if row["snapshot"]:
                 s = json.loads(row["snapshot"])
+                lines.append(f"候选采样（未确认同次启动）    {s['device']} / {s['boot']}    {s['firmware']} / {s['image']}")
                 cpu = ["缺测" if v < 0 else f"{v/10:.1f}%" for v in s["cpu"]]
                 lines.append(f"最近采样 #{s['seq']}    CPU0 {cpu[0]}    CPU1 {cpu[1]}    " +
                              "    ".join(f"{k.upper()} {s[k][0]:,} B" for k in ("ram","dma","psram")))
@@ -121,21 +123,27 @@ def fault_window(root, db):
                 else:
                     lines.append("显示指标缺测")
             else:
-                lines.append("未收到同一连接的有效采样，无法确定设备及运行时长。")
+                lines.append("无有效候选采样，设备及运行时长未知。")
         detail.set("\n".join(lines))
 
     def refresh(*_, delta=0):
         nonlocal offset
         offset = max(0,offset+delta) if delta else 0
-        for box,expr in ((device,"device"),(version,"firmware || ' / ' || image")):
+        source = """WITH history AS (
+            SELECT rowid AS entry,*,
+              coalesce(device,json_extract(snapshot,'$.device')) AS source_device,
+              coalesce(firmware,json_extract(snapshot,'$.firmware')) AS source_version,
+              coalesce(image,json_extract(snapshot,'$.image')) AS source_image
+            FROM faults) """
+        for box,expr in ((device,"source_device"),(version,"source_version || ' / ' || source_image")):
             options = ["全部"] + [r[0] for r in db.execute(
-                f"SELECT DISTINCT {expr} FROM faults WHERE device IS NOT NULL ORDER BY 1")]
+                source + f"SELECT DISTINCT {expr} FROM history WHERE {expr} IS NOT NULL ORDER BY 1")]
             box.configure(values=options)
             if box.get() not in options:
                 box.current(0)
-        result = list(db.execute("""SELECT rowid,* FROM faults WHERE
-            (?='全部' OR device=?) AND (?='全部' OR firmware || ' / ' || image=?)
-            AND abnormal>=? ORDER BY received DESC,rowid DESC LIMIT 101 OFFSET ?""",
+        result = list(db.execute(source + """SELECT entry AS rowid,* FROM history WHERE
+            (?='全部' OR source_device=?) AND (?='全部' OR source_version || ' / ' || source_image=?)
+            AND abnormal>=? ORDER BY received DESC,entry DESC LIMIT 101 OFFSET ?""",
             (device.get(),device.get(),version.get(),version.get(),int(abnormal.get()),offset)))
         older.configure(state="normal" if len(result)>100 else "disabled")
         newer.configure(state="normal" if offset else "disabled")
@@ -147,10 +155,11 @@ def fault_window(root, db):
             rows[key] = row
             stamp = time.strftime("%Y-%m-%d %H:%M:%S",time.localtime(row["received"]/1e9))
             uptime = json.loads(row["snapshot"])["uptime"]/1e6 if row["snapshot"] else None
-            table.insert("", "end", iid=key, values=(stamp,row["device"] or "未知",
-                row["firmware"] or "未知","崩溃" if row["kind"]=="panic" else "启动",
+            status = "启动上报" if row["kind"]=="reset" else ("未知·有候选" if row["snapshot"] else "未知")
+            table.insert("", "end", iid=key, values=(stamp,row["source_device"] or "未知",
+                row["source_version"] or "未知","崩溃" if row["kind"]=="panic" else "启动",
                 row["reason"],"—" if row["core"] is None else f"CPU{row['core']}",
-                "—" if uptime is None else f"{uptime:.3f}"))
+                "—" if uptime is None else f"{uptime:.3f}",status))
         if rows:
             first = next(iter(rows))
             table.focus(first)
