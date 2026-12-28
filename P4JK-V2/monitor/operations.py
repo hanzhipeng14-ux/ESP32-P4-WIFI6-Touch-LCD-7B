@@ -95,6 +95,50 @@ def result_label(row):
     return "登记项归零" if row["remaining"] == 0 else "成功"
 
 
+def split_view(root, db):
+    import tkinter as tk
+    db.execute("CREATE TABLE IF NOT EXISTS monitor_settings(name TEXT PRIMARY KEY,value TEXT)")
+    saved = db.execute("SELECT value FROM monitor_settings WHERE name='split_ratio'").fetchone()
+    try:
+        ratio = float(saved[0]) if saved else .65
+        if not 0 < ratio < 1:
+            ratio = .65
+    except (ValueError,TypeError):
+        ratio = .65
+    split = tk.PanedWindow(root,orient="vertical",bg="#48738b",borderwidth=0,
+                           sashwidth=9,sashrelief="flat",showhandle=True,
+                           handlesize=7,handlepad=28,opaqueresize=True)
+    split.pack(fill="both",expand=True)
+    live = tk.Frame(split,bg="#101f30")
+    log = tk.Frame(split,bg="#101f30")
+    split.add(live,minsize=253,stretch="always")
+    split.add(log,minsize=218,stretch="always")
+
+    def resize():
+        if not split.winfo_exists():
+            return
+        height = split.winfo_height() - 9
+        if height >= 471:
+            split.sash_place(0,0,max(253,min(height-218,round(height*ratio))))
+
+    def remember(event):
+        nonlocal ratio
+        height = split.winfo_height()-9
+        if height < 471:
+            return
+        ratio = split.sash_coord(0)[1]/height
+        try:
+            with db:
+                db.execute("INSERT OR REPLACE INTO monitor_settings VALUES('split_ratio',?)",(str(ratio),))
+        except sqlite3.Error as error:
+            from tkinter import messagebox
+            messagebox.showwarning("未保存布局",str(error),parent=root)
+
+    split.bind("<Configure>",lambda _:split.after_idle(resize))
+    split.bind("<ButtonRelease-1>",remember)
+    return live,log
+
+
 def launch():
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
@@ -115,27 +159,26 @@ def launch():
         messagebox.showerror("历史数据库无法打开", str(error))
         root.destroy()
         return
-    live_area = tk.Frame(root,bg="#101f30")
-    live_area.pack(fill="x")
-    top = tk.Frame(root, bg="#101f30")
-    top.pack(fill="x", padx=18, pady=16)
+    live_area, timeline = split_view(root,history.db)
+    top = tk.Frame(timeline, bg="#101f30")
+    top.pack(fill="x", padx=18, pady=2)
     tk.Label(top, text="操作时间线", font=("Microsoft YaHei UI", 17, "bold"),
              bg="#101f30", fg="white").pack(side="left")
-    session_box = ttk.Combobox(top, width=61, state="readonly")
-    session_box.pack(side="left", padx=16)
-    bar = ttk.Frame(root, padding=10)
+    session_box = ttk.Combobox(top, width=28, state="readonly")
+    session_box.pack(side="left", padx=8,fill="x",expand=True)
+    bar = ttk.Frame(timeline, padding=4)
     bar.pack(fill="x", padx=18)
     filters = []
     for title in ("APP", "模块", "操作"):
         ttk.Label(bar, text=title).pack(side="left")
-        box = ttk.Combobox(bar, width=15, state="readonly")
+        box = ttk.Combobox(bar, width=11, state="readonly")
         box.pack(side="left", padx=(6,12))
         filters.append(box)
     failed = tk.BooleanVar()
-    frame = ttk.Frame(root)
-    frame.pack(fill="both", expand=True, padx=18, pady=10)
+    frame = ttk.Frame(timeline)
+    frame.pack(fill="both", expand=True, padx=18, pady=4)
     headings = ["开机秒", "编号", "上级", "APP", "模块", "操作", "耗时 ms", "结果", "RAM Δ", "DMA Δ", "PSRAM Δ"]
-    table = ttk.Treeview(frame, columns=headings, show="headings")
+    table = ttk.Treeview(frame, columns=headings, show="headings",height=1)
     for name, width in zip(headings, (100,60,60,95,90,132,95,140,90,90,100)):
         table.heading(name, text=name)
         table.column(name, width=width, minwidth=50, anchor="center")
@@ -150,9 +193,9 @@ def launch():
     scroll.grid(row=0,column=1,sticky="ns")
     slide.grid(row=1,column=0,sticky="ew")
     status = tk.StringVar(value="离线历史  ·  导入操作 JSONL 文件开始查看")
-    tk.Label(root, textvariable=status, anchor="w", bg="#101f30", fg="#81e6c5").pack(fill="x", padx=18, pady=(0,6))
-    tk.Label(root, text="Δ 为操作期间系统已用字节变化，DMA 与内部 RAM 重叠。回收检查仅覆盖已登记资源。",
-             anchor="w", bg="#101f30", fg="#c5d7e6").pack(fill="x", padx=18, pady=(0,14))
+    tk.Label(timeline, textvariable=status, anchor="w", bg="#101f30", fg="#81e6c5").pack(fill="x", padx=18, pady=(0,2))
+    tk.Label(timeline, text="Δ 为操作期间系统已用字节变化，DMA 与内部 RAM 重叠。回收检查仅覆盖已登记资源。",
+             anchor="w", bg="#101f30", fg="#c5d7e6").pack(fill="x", padx=18, pady=(0,1))
     sessions = []
     job = None
 

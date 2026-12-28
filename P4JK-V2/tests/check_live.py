@@ -130,6 +130,32 @@ class Live(unittest.TestCase):
         self.assertEqual(row[3],6)
         self.assertIsNone(row[5])
 
+    def test_split_layout(self):
+        import tkinter as tk
+        import operations
+        root = tk.Tk()
+        root.attributes("-alpha",0)
+        self.addCleanup(root.destroy)
+        h = History(":memory:")
+        self.addCleanup(h.db.close)
+        root.geometry("1280x860")
+        live_area,log = operations.split_view(root,h.db)
+        root.update()
+        split = live_area.master
+        self.assertAlmostEqual(live_area.winfo_height()/851,.65,places=2)
+        split.sash_place(0,0,470)
+        root.update()
+        split.event_generate("<ButtonRelease-1>",x=300,y=472)
+        root.update()
+        split.destroy()
+        root.geometry("1400x950")
+        live_area,log = operations.split_view(root,h.db)
+        root.update()
+        self.assertAlmostEqual(live_area.winfo_height()/941,470/851,places=2)
+        root.geometry("880x480")
+        root.update()
+        self.assertGreaterEqual(log.winfo_height(),218)
+
     def test_dashboard(self):
         import tkinter as tk
         from tkinter import ttk
@@ -151,6 +177,8 @@ class Live(unittest.TestCase):
             client.send("sample",(dict(obj,seq=2,uptime=obj["uptime"]+1000000),0))
         with patch.object(live.Client,"start",fake_start):
             dashboard.install(root,root,history,None,lambda *_:None)
+        for timer in root.tk.call("after","info"):
+            self.addCleanup(root.after_cancel,timer)
         errors = []
         root.report_callback_exception = lambda *args: errors.append(args)
         canvas = next(w for w in root.winfo_children()[1].winfo_children() if isinstance(w,tk.Canvas))

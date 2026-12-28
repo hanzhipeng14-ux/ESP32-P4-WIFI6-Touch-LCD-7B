@@ -31,9 +31,10 @@ def plot(graph, samples):
     w = max(300,graph.winfo_width())
     columns = 6 if w>=850 else 3
     top = 30 if columns==6 else 49
-    bottom = 120
+    height = max(150,graph.winfo_height())
+    bottom = top + round((height-top-43)*.62)
     peak = max(70, max(v or 0 for row in values for v in row[6:]))
-    for a,b,limit in ((top,bottom,100),(150,204,peak)):
+    for a,b,limit in ((top,bottom,100),(bottom+31,height-12,peak)):
         for t in (0,.5,1):
             y = b-t*(b-a)
             graph.create_line(33,y,w-8,y,fill="#36556c")
@@ -42,9 +43,9 @@ def plot(graph, samples):
         value = values[-1][i]
         unit = "%" if i<6 else ""
         text = "—" if value is None else f"{value:.1f}{unit}"
-        x,y = (9+i%columns*w/columns,13+19*(i//columns)) if i<6 else (9+(i-6)*w/2,135)
-        graph.create_text(x,y,text=f"{label} {text}",fill=color,anchor="w",font=("Segoe UI",9,"bold"))
-        a,b,limit = (top,bottom,100) if i<6 else (150,204,peak)
+        x,y = (9+i%columns*w/columns,13+19*(i//columns)) if i<6 else (9+(i-6)*w/2,bottom+16)
+        graph.create_text(x,y,text=f"{label} {text}",fill=color,anchor="w",font=("Segoe UI",-min(15,max(10,w//columns//9)),"bold"))
+        a,b,limit = (top,bottom,100) if i<6 else (bottom+31,height-12,peak)
         points = []
         def segment():
             if len(points)>2:
@@ -90,12 +91,17 @@ def install(root, parent, history, path, on_events):
     state = tk.StringVar(value="等待串口")
     tk.Label(head, textvariable=state,bg="#101f30",fg="#80e7ca",anchor="w").pack(side="right",padx=6)
     body = tk.Frame(parent,bg="#101f30")
-    body.pack(fill="x",padx=18)
-    graph = tk.Canvas(body,width=300,height=216,bg="#17334b",highlightthickness=0)
+    body.pack(fill="both",expand=True,padx=18)
+    graph = tk.Canvas(body,width=300,height=1,bg="#17334b",highlightthickness=0)
     graph.bind("<Configure>",lambda _:plot(graph,samples))
     numbers = tk.StringVar(value="等待设备数据")
-    tk.Label(body,textvariable=numbers,width=55,justify="left",anchor="w",
-             font=("Consolas",10),bg="#17334b",fg="white",padx=12).pack(side="right",fill="y")
+    readout = tk.Label(body,textvariable=numbers,width=54,justify="left",anchor="w",
+                       font=("Consolas",-18,"bold"),bg="#17334b",fg="white",padx=10)
+    readout.pack(side="right",fill="y")
+    def fit_readout(event):
+        size = min(23,max(12,int(event.width*.44/30)))
+        readout.configure(font=("Consolas",-size,"bold"))
+    body.bind("<Configure>",fit_readout)
     graph.pack(side="left",fill="both",expand=True,padx=(0,12))
     performance = tk.StringVar(value="等待显示性能采样")
     tk.Label(parent,textvariable=performance,bg="#101f30",fg="#e2ecf7",anchor="w").pack(fill="x",padx=18)
