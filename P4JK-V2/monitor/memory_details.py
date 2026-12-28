@@ -240,6 +240,32 @@ def open_window(root, db, current, stages, startup, versions):
                     "相邻阶段的全局变化，含并发活动。缺失前一阶段时不推算。")
     apps = table("应用回收","应用 模块 操作 编号 上级 RAM变化 DMA变化 PSRAM变化 剩余资源 结果",
                  "最近 200 条关闭和全周期记录。正值为全局净增长，需结合剩余资源复核，不能单凭增长判定泄漏。")
+    audit = table("WiFi 回收验收","退出ID 场景 内存 综合判定 三轮趋势 无线任务 登记剩余 稳定末值 基准均值 末值差 最大块差 系统常驻 临时占用 延迟释放 样本序号",
+                  "最近 12 轮，单位 B。连续 30 条取末值，差额对同镜像同启动同模式基准，最大块对基准下限。DMA 与 RAM 重叠。"
+                  "常驻为预热减冷启动，临时为运行采样峰值减末值，延迟为同条件首值减末值。全局变化不能直接归因给应用。"
+                  "连续三轮递增提示疑似泄漏，PSRAM 还须累计超过 512 B。— 表示缺测。")
+    for name,width in (("退出ID",125),("内存",78),("无线任务",215),("登记剩余",85)):
+        audit.column(name,width=width)
+    audit_note = ttk.Label(audit.master)
+    audit_note.pack(before=audit,anchor="w")
+    audit_results = queue.Queue()
+    audit_busy = False
+    audit_key = None
+
+    def replay(path, identity):
+        from pathlib import Path
+        import sqlite3
+        from contextlib import closing
+        try:
+            from recovery import report
+            with closing(sqlite3.connect(Path(path).as_uri()+"?mode=ro",uri=True)) as reader:
+                reader.row_factory = sqlite3.Row
+                reader.execute("BEGIN")
+                rows = report(reader, identity[:2], identity[2])
+            audit_results.put((identity,rows,"" if rows else "数据不足，未找到 WiFi 退出事件"))
+        except Exception as exc:
+            audit_results.put((identity,[],f"回放失败，数据不足 · {exc}"))
+
     libs = table("静态模块","RAM PSRAM Flash 其他","展开查看目标文件。按运行地址归类，静态区与动态堆分开看，Flash 节合计不等于镜像大小。",True)
     symbols = table("静态对象","变量 节 大小","按 ELF 对象大小排序，别名可能重叠。")
     symbols.column("变量",width=600)
@@ -278,10 +304,11 @@ def open_window(root, db, current, stages, startup, versions):
         tree.delete(*tree.get_children())
         for row in rows:
             tree.insert("","end",values=["—" if x is None else x for x in row],
-                        tags=("warn",) if tree is apps and (row[-1] or (row[-2] or 0)>0) else ())
+                        tags=("warn",) if (tree is apps and (row[-1] or (row[-2] or 0)>0))
+                        or (tree is audit and row[3]=="异常") else ())
 
     def refresh():
-        nonlocal active,previous,generation
+        nonlocal active,previous,generation,audit_busy,audit_key
         key = sessions.get(select.get()) or current()
         if key is None or not sessions:
             sessions.update({f"{d} / {b} / {v}":(d,b) for d,b,v in db.execute(
@@ -301,6 +328,24 @@ def open_window(root, db, current, stages, startup, versions):
         if not samples:
             return
         s = samples[0]
+        identity = (*key,s["image"])
+        if audit_key != identity:
+            audit_key = identity
+            fill(audit,[])
+            audit_note.config(text="等待读取退出记录")
+        if not audit_results.empty():
+            ticket,rows,message = audit_results.get()
+            audit_busy = False
+            if ticket == identity:
+                fill(audit,([round(v,2) if isinstance(v,float) else v for v in row] for row in rows))
+                audit_note.config(text=message)
+        if book.select()==str(audit.master) and not audit_busy:
+            path = db.execute("PRAGMA database_list").fetchone()[2]
+            if path:
+                audit_busy = True
+                threading.Thread(target=replay,args=(path,identity),daemon=True).start()
+            else:
+                audit_note.config(text="数据不足，未连接本地历史库")
         if active != s["image"]:
             active = s["image"]
             for t in (libs,symbols):

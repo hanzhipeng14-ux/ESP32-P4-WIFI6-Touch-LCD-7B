@@ -107,7 +107,8 @@ class Details(unittest.TestCase):
                 win.withdraw()
                 root.update()
                 book = next(w for w in win.winfo_children() if w.winfo_class()=="TNotebook")
-                self.assertEqual(len(book.tabs()),7)
+                self.assertEqual(len(book.tabs()),8)
+                self.assertIn("WiFi 回收验收",[book.tab(tab,"text") for tab in book.tabs()])
         finally:
             root.destroy()
 
