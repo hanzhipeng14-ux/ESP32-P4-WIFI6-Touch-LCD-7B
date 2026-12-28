@@ -11,7 +11,10 @@ NAMES = dict(manual_on="手动开启", manual_off="取消手动保持", power_do
              input="数字输入", prev="上一网络", next="下一网络", delete="删除", clear="清空",
              join="加入", retry="重试", drop="断开", back="返回", connect="连接",
              reconnect="重新连接", disconnect="断开连接", link_lost="连接丢失",
-             save_profile="保存配置", forget="忘记网络", init="初始化")
+             save_profile="保存配置", forget="忘记网络", init="初始化",
+             swipe_home="上滑回桌面", swipe_hold="上滑停留", gesture_cancel="手势取消",
+             manager_open="打开任务管理器", manager_close="关闭任务管理器",
+             manager_home="管理器返回桌面", app_suspend="挂起应用", switch_failed="切换失败")
 
 
 def validate(row):

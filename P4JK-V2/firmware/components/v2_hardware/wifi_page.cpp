@@ -83,7 +83,7 @@ void key(lv_event_t *)
         message(reason);
     };
     if (!strcmp(text, "Back")) {
-        close_wifi();
+        event.result = close_wifi(event.id());
         return;
     }
     message("");
@@ -159,19 +159,23 @@ lv_obj_t *label(int y, const char *text)
 
 bool wifi_visible() { return panel != nullptr; }
 
-void close_wifi()
+esp_err_t close_wifi(uint32_t parent)
 {
-    if (!panel) return;
-    trace::Scope close({"wifi", "page", "close"}, instance);
+    if (!panel) return ESP_OK;
+    trace::Scope close({"wifi", "page", "close"}, parent ? parent : instance);
     clear_digits();
     wifi::close_list();
     close.result = trace::release_all("wifi", owner, close.id());
-    if (close.result != ESP_OK) return;
+    if (close.result != ESP_OK) {
+        if (notice) message("Close failed - retry");
+        return close.result;
+    }
     timer = nullptr;
     panel = password = nullptr;
     selected = {};
     wifi::release(settings);
     trace::finish(lifetime, ESP_OK);
+    return ESP_OK;
 }
 
 void open_wifi(lv_event_t *)
@@ -190,6 +194,7 @@ void open_wifi(lv_event_t *)
         return;
     }
     lv_obj_remove_style_all(panel);
+    lv_obj_add_flag(panel, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_size(panel, 1024, 600);
     lv_obj_remove_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(panel, lv_color_hex(0x102333), 0);
@@ -199,7 +204,7 @@ void open_wifi(lv_event_t *)
     networks = label(68, "");
     link = label(405, "");
     password = label(212, digits);
-    notice = label(540, "");
+    notice = label(522, "");
     keys = lv_buttonmatrix_create(panel);
     if (!keys || !networks || !link || !password || !notice ||
         !label(20, "WiFi   /   networks by signal") || !label(172, "Password   /   digits") ||
@@ -210,7 +215,8 @@ void open_wifi(lv_event_t *)
     }
     lv_obj_set_pos(keys, 524, 14);
     lv_obj_set_style_text_font(keys, &lv_font_montserrat_20, LV_PART_ITEMS);
-    lv_obj_set_size(keys, 484, 572);
+    lv_obj_set_size(keys, 484, 542);
+    lv_obj_add_flag(keys, LV_OBJ_FLAG_PRESS_LOCK);
     lv_buttonmatrix_set_map(keys, map);
     lv_buttonmatrix_set_button_ctrl_all(keys, LV_BUTTONMATRIX_CTRL_NO_REPEAT);
     index_ap = 0;

@@ -2,6 +2,17 @@
 #include "v2_events.hpp"
 
 namespace v2 {
+// Bound once at page startup. Callbacks run under the LVGL lock.
+struct Desktop {
+    esp_err_t (*home)(uint32_t parent);
+    esp_err_t (*manager)(uint32_t parent);
+    void (*shutdown)();
+};
+esp_err_t start_diagnostics(Resources &, const Desktop &);
+esp_err_t leave_settings(uint32_t parent);
+void manager_visible(bool visible);
+bool manager_visible();
+void navigation_error();
 esp_err_t start_panel(Resources &);
 esp_err_t start_page(Resources &);
 esp_err_t pause_page();

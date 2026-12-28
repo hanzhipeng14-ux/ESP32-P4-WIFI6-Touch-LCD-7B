@@ -1,4 +1,5 @@
 #include "v2_monitor.hpp"
+#include "v2_diagnostics.hpp"
 #include "v2_display_stats.hpp"
 #include "v2_trace.hpp"
 #include "v2_wifi.hpp"
@@ -222,7 +223,7 @@ void tick()
         "{\"v\":1,\"type\":\"sample\",\"device\":\"%s\",\"boot\":\"%s\",\"firmware\":\"%s\","
         "\"image\":\"%s\",\"reset\":%u,\"seq\":%u,\"uptime\":%lld,\"rssi\":%d,\"cpu\":[%d,%d],"
         "\"ram\":[%zu,%zu,%zu],\"dma\":[%zu,%zu,%zu],\"psram\":[%zu,%zu,%zu],"
-        "\"flash\":[%zu,%zu,%u],\"cursor\":%u,\"scene\":[1,%u],"
+        "\"flash\":[%zu,%zu,%u],\"cursor\":%u,\"scene\":[%u,%u],"
         "\"display\":[%u,%u,%d,%u,%u,%u,%u,%u,%d],\"timing\":[%u,%u,%u,%u,%u,%u],\"monitor\":[%u,%u,%u]}",
         device, boot, app->version, image, unsigned(esp_reset_reason()), unsigned(s.sequence), (long long)s.uptime_us,
         radio.signal, int(s.cpu[0]), int(s.cpu[1]),
@@ -230,7 +231,7 @@ void tick()
         m.internal_dma.usage.used, m.internal_dma.usage.total, m.internal_dma.largest,
         m.psram.usage.used, m.psram.usage.total, m.psram.largest,
         m.flash.app.used, m.flash.app.total, unsigned(m.flash.chip_bytes), unsigned(cursor),
-        unsigned(radio.baseline), // Scene 1: diagnostics, 1024x600 RGB888, 180 degrees.
+        manager_visible() ? 2u : 1u, unsigned(radio.baseline),
         unsigned(perf.elapsed_us), unsigned(perf.frames), int(perf.syncs), unsigned(perf.draw_us),
         unsigned(perf.flush_us), unsigned(perf.pixels), unsigned(perf.slow), unsigned(perf.bytes),
         int(perf.external), unsigned(perf.handlers), unsigned(perf.handler_us),

@@ -32,6 +32,8 @@ struct Info {
 // failure the original error is returned and out still identifies the attempt.
 // If cleanup also failed, query(out, ...) exposes its error for end(out) retry.
 esp_err_t start(const Definition &definition, Id &out);
+// Suspend the current foreground before starting or resuming another instance.
+Id foreground();
 esp_err_t track(Id id, Lease &lease, void *handle, Lease::Release release, size_t bytes = 0);
 esp_err_t suspend(Id id);
 esp_err_t resume(Id id);

@@ -1,4 +1,6 @@
 #include "v2_diagnostics.hpp"
+#include "gesture.hpp"
+#include <atomic>
 #include "v2_wifi.hpp"
 #include "wifi_page.hpp"
 #include "bsp/esp32_p4_wifi6_touch_lcd_7b.h"
@@ -17,6 +19,8 @@ namespace v2 {
 void observe_display(lv_display_t *display);
 namespace {
 Events channel;
+void (*shutdown_desktop)() = nullptr;
+std::atomic<bool> overlay{false};
 lv_display_t *display = nullptr;
 lv_obj_t *page = nullptr;
 struct Row {
@@ -131,12 +135,13 @@ esp_err_t read_touch(esp_lcd_touch_handle_t tp, esp_lcd_touch_point_data_t *poin
     if (err == ESP_OK) err = esp_lcd_touch_get_data(tp, points, count, capacity);
     if (start) record_touch(uint32_t(esp_timer_get_time() - start));
     if (err != ESP_OK) *count = 0;
+    gesture::contact(*count, err != ESP_OK);
     return err;
 }
 
 void draw(lv_timer_t *)
 {
-    if (wifi_visible()) return;
+    if (wifi_visible() || manager_visible()) return;
     const auto s = channel.read();
     if (!s.sequence || s.sequence == rendered) return;
     if (!rendered) {
@@ -213,7 +218,7 @@ bool make_button(int x, const char *text, lv_event_cb_t cb, lv_event_code_t code
     if (!caption) return false;
     lv_obj_set_style_bg_color(button, lv_color_hex(0xFA862C), LV_STATE_PRESSED);
     lv_obj_set_size(button, 150, 60);
-    lv_obj_set_pos(button, x, 516);
+    lv_obj_set_pos(button, x, 496);
     lv_obj_set_style_text_font(caption, &lv_font_montserrat_20, 0);
     lv_label_set_text_static(caption, text);
     lv_obj_center(caption);
@@ -234,7 +239,11 @@ esp_err_t delete_page(void *root)
 {
     DisplayLock guard;
     if (!guard.locked) return ESP_ERR_TIMEOUT;
-    close_wifi();
+    gesture::detach();
+    if (shutdown_desktop) shutdown_desktop();
+    shutdown_desktop = nullptr;
+    const auto closed = close_wifi();
+    if (closed != ESP_OK) return closed;
     if (input) esp_lv_adapter_set_touch_callbacks(input, nullptr);
     input = nullptr;
     lv_obj_delete(static_cast<lv_obj_t *>(root));
@@ -248,6 +257,14 @@ esp_err_t delete_page(void *root)
 } // namespace
 
 Events &events() { return channel; }
+void manager_visible(bool visible) { overlay.store(visible); }
+bool manager_visible() { return overlay.load(); }
+esp_err_t leave_settings(uint32_t parent) { return close_wifi(parent); }
+void navigation_error()
+{
+    if (status) lv_label_set_text_static(status, "Navigation failed - retry");
+    ESP_LOGW("page", "Navigation failed");
+}
 
 esp_err_t start_panel(Resources &)
 {
@@ -284,7 +301,7 @@ esp_err_t start_panel(Resources &)
     return display ? ESP_OK : ESP_FAIL;
 }
 
-esp_err_t start_page(Resources &owner)
+esp_err_t start_diagnostics(Resources &owner, const Desktop &hooks)
 {
     if (!display || page || refresh) return ESP_ERR_INVALID_STATE;
     DisplayLock guard;
@@ -323,8 +340,8 @@ esp_err_t start_page(Resources &owner)
     lv_obj_set_style_text_color(cores[0], lv_color_hex(0x62D5FF), 0);
     lv_obj_set_style_text_color(cores[1], lv_color_hex(0xFFCD70), 0);
     clock_label = label_at(0, 0, "");
-    radio_status = label_at(32, 552, "");
-    status = label_at(32, 515, "1024 x 600    RGB888");
+    radio_status = label_at(32, 531, "");
+    status = label_at(32, 496, "1024 x 600    RGB888");
     if (!title || !clock_label || !status || !radio_status) return ESP_ERR_NO_MEM;
     lv_obj_set_style_text_color(title, lv_color_hex(0x5CD8BB), 0);
     lv_obj_set_size(clock_label, 360, 26);
@@ -348,6 +365,13 @@ esp_err_t start_page(Resources &owner)
             ESP_LOGW("page", "Touch timing unavailable");
             input = nullptr;
         }
+    }
+    // A missing optional strip must not take the diagnostic page offline.
+    if (!input || gesture::attach(display,hooks) != ESP_OK) {
+        ESP_LOGW("page", "System gestures unavailable");
+        lv_label_set_text_static(status, "Gestures unavailable");
+    } else {
+        shutdown_desktop = hooks.shutdown;
     }
     draw(nullptr);
     refresh = lv_timer_create(draw, 250, nullptr);

@@ -14,6 +14,14 @@ struct Slot {
 Slot slots[capacity]{};
 Id last_id = 0;
 
+bool foreground_reserved()
+{
+    for (const auto &slot : slots)
+        if (slot.id && slot.state != State::Suspended && slot.state != State::CleanupFailed)
+            return true;
+    return false;
+}
+
 Slot *find(Id id)
 {
     if (id)
@@ -59,6 +67,13 @@ esp_err_t transition(Id id, State from, State busy, State to, Hook Definition::*
 }
 }
 
+Id foreground()
+{
+    for (const auto &slot : slots)
+        if (slot.id && slot.state == State::Foreground) return slot.id;
+    return 0;
+}
+
 esp_err_t start(const Definition &definition, Id &out)
 {
     out = 0;
@@ -74,6 +89,7 @@ esp_err_t start(const Definition &definition, Id &out)
         }
     }
     if (!free_slot) return ESP_ERR_NO_MEM;
+    if (foreground_reserved()) return ESP_ERR_INVALID_STATE;
     if (last_id == UINT64_MAX) return ESP_ERR_INVALID_STATE;
     Slot &slot = *free_slot;
     slot.id = ++last_id;
@@ -102,6 +118,7 @@ esp_err_t suspend(Id id)
 
 esp_err_t resume(Id id)
 {
+    if (foreground_reserved()) return ESP_ERR_INVALID_STATE;
     return transition(id, State::Suspended, State::Resuming, State::Foreground, &Definition::resume);
 }
 

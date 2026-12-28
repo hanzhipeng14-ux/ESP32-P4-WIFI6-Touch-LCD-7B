@@ -1,4 +1,4 @@
-idf_component_register(SRCS "diagnostics.cpp" "display_stats.cpp" "wifi_page.cpp" INCLUDE_DIRS "include"
+idf_component_register(SRCS "diagnostics.cpp" "display_stats.cpp" "wifi_page.cpp" "gesture.cpp" INCLUDE_DIRS "include"
     REQUIRES v2_events PRIV_REQUIRES esp_lcd esp_timer esp_hw_support v2_trace v2_wifi)
 
 target_link_options(${COMPONENT_LIB} INTERFACE

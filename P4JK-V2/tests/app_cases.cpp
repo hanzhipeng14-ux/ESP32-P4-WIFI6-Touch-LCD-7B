@@ -62,6 +62,7 @@ int main()
     Client c;
     assert(app::list(nullptr, 0) == 0 && app::end(0) == ESP_ERR_NOT_FOUND);
     assert(app::start(definition(c), id) == ESP_OK && id);
+    assert(app::foreground() == id);
     assert(app::start(definition(c), other) == ESP_ERR_INVALID_STATE && !other);
     assert(app::query(id, info) && info.state == app::State::Foreground);
     assert(info.count == 2 && info.bytes == 30 && !std::strcmp(info.name,"fixture"));
@@ -70,6 +71,7 @@ int main()
     assert(app::query(id, info) && info.state == app::State::Foreground);
     c.busy = false;
     assert(app::suspend(id) == ESP_OK);
+    assert(!app::foreground());
     assert(app::query(id, info) && info.state == app::State::Suspended);
     assert(app::resume(id) == ESP_OK);
     assert(app::end(id) == ESP_OK && app::end(id) == ESP_OK);
@@ -103,9 +105,10 @@ int main()
     for (size_t i = 0; i < app::capacity; ++i) {
         assert(app::start(definition(clients[i]), ids[i]) == ESP_OK);
         assert(ids[i] > (i ? ids[i-1] : other));
+        if (i) assert(app::resume(ids[0]) == ESP_ERR_INVALID_STATE);
+        assert(app::suspend(ids[i]) == ESP_OK);
     }
     assert(app::list(one,1) == app::capacity && one[0].id == ids[0]);
-    assert(app::suspend(ids[0]) == ESP_OK);
     clients[0].stop_error = true;
     assert(app::end(ids[0]) == ESP_FAIL && clients[0].released == 0);
     assert(app::start(definition(clients[app::capacity]), other) == ESP_ERR_NO_MEM && !other);

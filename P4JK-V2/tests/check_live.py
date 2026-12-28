@@ -76,6 +76,14 @@ class Baselines(unittest.TestCase):
         self.feed(range(185,200),boot="b",radio=3,mode=2,cursor=2)
         self.assertEqual(self.records()[0]["first_seq"],170)
 
+    def test_manager_breaks_desktop_baseline(self):
+        self.feed(range(1,30))
+        self.feed(range(30,70),scene=[2,1])
+        self.feed(range(70,104))
+        self.assertFalse(self.records())
+        self.feed([104])
+        self.assertEqual(self.records()[0]["first_seq"],75)
+
     def test_unknown(self):
         for i in range(1,40):
             self.store.save(sample(i),[],None)
@@ -116,11 +124,14 @@ class Baselines(unittest.TestCase):
         template,args = body.split("device, boot, app->version",1)
         fmt = "".join(json.loads(x.strip().rstrip(",")) for x in template.strip().splitlines())
         values = (["a"*12,"b"*16,"test","c"*16,1,1,31000000,-45,10,20] +
-                  [10,20,5]*4 + [0,1,1000000,1,60,10,20,40,0,153600,1] + [0]*6 + [1,0,0])
+                  [10,20,5]*4 + [0,1,1,1000000,1,60,10,20,40,0,153600,1] + [0]*6 + [1,0,0])
         raw = (fmt.replace("%zu","%d").replace("%lld","%d") % tuple(values)).encode()
         self.assertLess(len(raw),int(re.search(r"char line\[(\d+)\]",src.split("void tick()",1)[1])[1]))
         self.assertIn("unsigned(radio.baseline)",args)
         self.assertEqual(self.store.accept(b"@P4JK "+raw)[1]["scene"],[1,1])
+        values[23] = 2
+        manager = (fmt.replace("%zu","%d").replace("%lld","%d") % tuple(values)).encode()
+        self.assertEqual(self.store.accept(b"@P4JK "+manager)[1]["scene"],[2,1])
         header = (base/"v2_wifi/include/v2_wifi.hpp").read_text(encoding="utf8")
         self.assertIn("{ busy, cold, warm, connected }",header)
 
