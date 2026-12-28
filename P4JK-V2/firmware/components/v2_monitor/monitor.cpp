@@ -23,7 +23,7 @@ unsigned mode, requested_stages, degraded;
 int64_t heartbeat;
 bool receiver, synced;
 unsigned next_stage;
-int cpu[2]{-1,-1};
+bool warming_up;
 
 // One writer on the existing main task. Ordinary IDF log lines are ignored by the PC.
 unsigned send_us, send_calls;
@@ -52,7 +52,7 @@ void change_mode(unsigned requested)
         cursor = requested_stages = send_calls = send_us = 0;
         synced = false;
     } else {
-        if (!mode) monitor_display(true);
+        if (!mode) { monitor_display(true); warming_up = true; }
         if (!trace::enable(true)) degraded |= 1;
         if (!details(requested == 2)) degraded |= 2;
     }
@@ -161,30 +161,39 @@ esp_err_t start(Resources &)
     return ESP_OK;
 }
 
-void tick()
+// Main-task only. Manual refreshes reuse the last reading instead of
+// turning a short button interval into a new CPU measurement.
+void sample_status(Sample &value)
 {
     static int64_t last;
     static uint32_t idle[2];
-    const auto now = esp_timer_get_time();
-    if (now >= 30000000) checkpoint(Stage::Baseline);
+    static int16_t cpu[2]{-1, -1};
+    const auto now = value.uptime_us;
     if (receiver) poll_control(now);
-    if (!mode) { last = 0; return; }
-    if (!last) {
-        cpu[0] = cpu[1] = -1;
-        last = now;
-        for (int i = 0; i < 2; ++i) idle[i] = ulTaskGetIdleRunTimeCounterForCore(i);
-        return;
-    }
-    for (int core = 0; core < 2; ++core) {
-        uint32_t value = ulTaskGetIdleRunTimeCounterForCore(core);
-        int64_t span = now - last;
-        if (last && span > 0 && span < UINT32_MAX) {
-            int busy = 1000 - int((int64_t(value - idle[core]) * 1000) / span);
-            cpu[core] = busy < 0 ? 0 : busy > 1000 ? 1000 : busy;
+    value.com_mode = uint8_t(mode);
+    const auto span = now - last;
+    if (!last || span >= 900000) {
+        for (int core = 0; core < 2; ++core) {
+            const uint32_t current = ulTaskGetIdleRunTimeCounterForCore(core);
+            cpu[core] = -1;
+            if (last && span < UINT32_MAX) {
+                const auto elapsed = uint32_t(current - idle[core]);
+                const int busy = 1000 - int(int64_t(elapsed) * 1000 / span);
+                cpu[core] = int16_t(busy < 0 ? 0 : busy);
+            }
+            idle[core] = current;
         }
-        idle[core] = value;
+        last = now;
     }
-    last = now;
+    value.cpu[0] = cpu[0];
+    value.cpu[1] = cpu[1];
+}
+
+void tick()
+{
+    if (esp_timer_get_time() >= 30000000) checkpoint(Stage::Baseline);
+    if (!mode) return;
+    if (warming_up) { warming_up = false; return; }
     // Report the preceding complete send cycle, including its sample line.
     const unsigned previous_calls = send_calls, previous_us = send_us;
     send_calls = send_us = 0;
@@ -215,7 +224,7 @@ void tick()
         "\"flash\":[%zu,%zu,%u],\"cursor\":%u,"
         "\"display\":[%u,%u,%d,%u,%u,%u,%u,%u,%d],\"timing\":[%u,%u,%u,%u,%u,%u],\"monitor\":[%u,%u,%u]}",
         device, boot, app->version, image, unsigned(s.sequence), (long long)s.uptime_us,
-        radio.signal, cpu[0], cpu[1],
+        radio.signal, int(s.cpu[0]), int(s.cpu[1]),
         m.internal.usage.used, m.internal.usage.total, m.internal.largest,
         m.internal_dma.usage.used, m.internal_dma.usage.total, m.internal_dma.largest,
         m.psram.usage.used, m.psram.usage.total, m.psram.largest,

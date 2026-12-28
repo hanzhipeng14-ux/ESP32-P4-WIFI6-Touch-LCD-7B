@@ -34,6 +34,8 @@ struct TouchStats {
     bool seen, failed, hooked;
 } touch{};
 lv_obj_t *clock_label = nullptr;
+lv_obj_t *cores[2]{}, *com_label = nullptr;
+EXT_RAM_BSS_ATTR char core_text[2][20], com_text[16];
 lv_obj_t *status = nullptr, *radio_status = nullptr;
 EXT_RAM_BSS_ATTR char radio_text[72];
 EXT_RAM_BSS_ATTR char clock_text[96], status_text[64];
@@ -202,7 +204,13 @@ void draw(lv_timer_t *)
         update(radio_status, radio_text, "%s  %d dBm", radio.ip, radio.signal);
     else lv_label_set_text_static(radio_status, radio.state ? radio.state : "WiFi starting");
     rendered = s.sequence;
-    update(clock_label, clock_text, "Up %lld s    #%lu    %lld us",
+    for (unsigned i = 0; i < 2; ++i) {
+        const int load = s.cpu[i];
+        if (load < 0) update(cores[i], core_text[i], "CPU%u  --", i);
+        else update(cores[i], core_text[i], "CPU%u  %d.%d%%", i, load / 10, load % 10);
+    }
+    update(com_label, com_text, "COM %s", s.com_mode == 2 ? "DETAIL" : s.com_mode ? "ON" : "OFF");
+    update(clock_label, clock_text, "Up %llds  #%lu  %lldus",
            static_cast<long long>(s.uptime_us / 1000000),
            static_cast<unsigned long>(s.sequence), static_cast<long long>(s.sample_us));
     show_heap(rows[0], s.memory.internal);
@@ -269,6 +277,7 @@ esp_err_t delete_page(void *root)
     lv_obj_delete(static_cast<lv_obj_t *>(root));
     for (auto &row : rows) row = {};
     clock_label = status = radio_status = page = nullptr;
+    cores[0] = cores[1] = com_label = nullptr;
     rendered = 0;
     return ESP_OK;
 }
@@ -342,13 +351,22 @@ esp_err_t start_page(Resources &owner)
     lv_obj_set_style_pad_all(page, 0, 0);
     lv_obj_remove_flag(page, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_text_font(page, &lv_font_montserrat_20, 0);
-    auto *title = label_at(32, 6, "P4JK V2   /   MEMORY   /   KiB");
+    auto *title = label_at(32, 6, "P4JK V2 / KiB");
+    cores[0] = label_at(182, 6, "CPU0  --");
+    cores[1] = label_at(333, 6, "CPU1  --");
+    com_label = label_at(484, 6, "COM OFF");
+    if (!cores[0] || !cores[1] || !com_label) return ESP_ERR_NO_MEM;
+    lv_obj_set_style_text_color(cores[0], lv_color_hex(0x62D5FF), 0);
+    lv_obj_set_style_text_color(cores[1], lv_color_hex(0xFFCD70), 0);
     touch_info = label_at(0, 0, "");
     clock_label = label_at(0, 0, "");
     radio_status = label_at(32, 552, "");
     status = label_at(32, 515, "1024 x 600    RGB888");
     if (!title || !touch_info || !clock_label || !status || !radio_status) return ESP_ERR_NO_MEM;
     lv_obj_set_style_text_color(title, lv_color_hex(0x5CD8BB), 0);
+    lv_obj_set_size(clock_label, 360, 26);
+    lv_label_set_long_mode(clock_label, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_text_align(clock_label, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_align(clock_label, LV_ALIGN_TOP_RIGHT, -32, 6);
     lv_obj_align(touch_info, LV_ALIGN_TOP_RIGHT, -32, 37);
     if (!make_row(rows[0], 73, "Internal RAM") ||

@@ -12,9 +12,14 @@ uint32_t sequence = 0;
 void sample()
 {
     const auto start = esp_timer_get_time();
-    const Memory memory = measure_memory();
     if (++sequence == 0) ++sequence;
-    events().publish({sequence, start, memory, esp_timer_get_time() - start});
+    Sample value{};
+    value.sequence = sequence;
+    value.uptime_us = start;
+    monitor::sample_status(value);
+    value.memory = measure_memory();
+    value.sample_us = esp_timer_get_time() - start;
+    events().publish(value);
 }
 
 esp_err_t ready() { return ESP_OK; }

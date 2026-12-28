@@ -9,6 +9,8 @@ struct Sample {
     int64_t uptime_us;
     Memory memory;
     int64_t sample_us;
+    int16_t cpu[2]; // tenths of a percent, -1 until a complete interval
+    uint8_t com_mode;
 };
 
 // Single writer. Consumers copy the latest snapshot and detect skipped
