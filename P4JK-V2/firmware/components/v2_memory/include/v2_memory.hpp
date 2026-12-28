@@ -23,6 +23,15 @@ struct Memory {
 };
 Memory measure_memory();
 
+// One immutable record per stage, retained for late serial readers.
+enum class Stage : uint8_t { App, Lvgl, Display, Touch, Panel, WifiBefore, WifiInit, WifiOnline, Baseline, Count };
+struct BootMemory {
+    int64_t time_us;
+    uint32_t used[3], free[3], largest[3];
+};
+void checkpoint(Stage stage);
+bool boot_memory(Stage stage, BootMemory &out);
+
 // Embedded in the owner, never shared with interrupt handlers. Stop producers
 // before draining. A failed release retains ownership for a subsequent retry.
 struct Lease {

@@ -193,6 +193,7 @@ void poll_link()
     }
     const bool just_connected = !online;
     if (just_connected) {
+        checkpoint(Stage::WifiOnline);
         trace::finish(attempt, ESP_OK);
         log_memory("got IP");
     }
@@ -292,6 +293,7 @@ void worker(void *)
 {
     auto boot = trace::begin({"wifi", "radio", "init"});
     const auto result = init();
+    if (result == ESP_OK) checkpoint(Stage::WifiInit);
     trace::finish(boot, result);
     if (result == ESP_OK) {
         state(storage ? "Ready" : "Ready - no storage");
@@ -351,6 +353,7 @@ esp_err_t start(Resources &)
         running = true;
     }
     log_memory("before WiFi task");
+    checkpoint(Stage::WifiBefore);
     if (xTaskCreate(worker, "v2_wifi", 6144, nullptr, 3, nullptr) != pdPASS) {
         Guard guard;
         running = false;

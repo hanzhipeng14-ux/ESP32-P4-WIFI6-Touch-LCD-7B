@@ -1,4 +1,4 @@
-"""Tk controls for the monitor. All network and write operations run off the UI thread."""
+"""Tk controls for the monitor. Read COM data on a worker thread."""
 from collections import deque
 import queue
 import sqlite3
@@ -6,13 +6,13 @@ import time
 import tkinter as tk
 from tkinter import ttk, messagebox
 
-from live import Client, Store
+from live import Client, Store, STAGES, ports
+import json
 
 
 def install(root, parent, history, path, on_events):
     store = Store(history)
     client = Client(path, type(history))
-    devices = {}
     session = None
     last = None
     received = 0
@@ -23,10 +23,10 @@ def install(root, parent, history, path, on_events):
              font=("Microsoft YaHei UI",14,"bold")).pack(side="left",padx=(0,14))
     address = ttk.Combobox(head, width=19)
     address.pack(side="left")
-    ip = history.db.execute("SELECT value FROM monitor_settings WHERE name='ip'").fetchone()
-    if ip:
-        address.set(ip[0])
-    state = tk.StringVar(value="自动发现中，也可以直接输入 P4 的 IP")
+    saved = history.db.execute("SELECT value FROM monitor_settings WHERE name='port'").fetchone()
+    address.set(saved[0] if saved else "COM6")
+    address.configure(postcommand=lambda: address.configure(values=ports()))
+    state = tk.StringVar(value="等待串口")
     tk.Label(head, textvariable=state,bg="#101f30",fg="#80e7ca",anchor="w").pack(side="right",padx=6)
     body = tk.Frame(parent,bg="#101f30")
     body.pack(fill="x",padx=18)
@@ -83,11 +83,51 @@ def install(root, parent, history, path, on_events):
         grid.bind("<<TreeviewSelect>>",compare)
         populate()
 
-    def start(remembered=None):
+    def startup():
+        win = tk.Toplevel(root)
+        win.title("开机内存记录 · KiB")
+        choices = list(history.db.execute("""SELECT device,boot FROM startup
+                    GROUP BY device,boot ORDER BY max(rowid) DESC"""))
+        picker = ttk.Combobox(win,state="readonly",width=42,
+                              values=[f"{d} / {b}" for d,b in choices])
+        picker.pack(pady=5)
+        labels = ("时间 s","阶段","RAM 已用","变化","DMA 已用","变化","PSRAM 已用","变化","RAM 最大","DMA 最大")
+        table = ttk.Treeview(win,columns=list(range(len(labels))),show="headings",height=10)
+        for i,title in enumerate(labels):
+            table.heading(i,text=title)
+            table.column(i,width=180 if i==1 else 96,anchor="center")
+        table.pack(fill="both",expand=True)
+        note = tk.StringVar()
+        ttk.Label(win,textvariable=note).pack(pady=6)
+        def refresh(*_):
+            if not win.winfo_exists():
+                return
+            if not choices:
+                note.set("暂无启动记录。收到设备数据后请重新打开。")
+                return
+            table.delete(*table.get_children())
+            previous = None
+            for row in history.db.execute("SELECT payload FROM startup WHERE device=? AND boot=? ORDER BY us",
+                                          tuple(choices[picker.current()])):
+                r = json.loads(row[0])
+                cells = [f"{r['us']/1e6:.3f}",STAGES[r["stage"]]]
+                for i,v in enumerate(r["used"]):
+                    cells.extend([f"{v/1024:.2f}", "—" if previous is None else f"{(v-previous[i])/1024:+.2f}"])
+                previous = r["used"]
+                cells.extend(f"{n/1024:.2f}" for n in r["largest"][:2])
+                table.insert("","end",values=cells)
+            note.set(f"已收到 {len(table.get_children())}/{len(STAGES)} 个阶段。变化相对上一条，未联网时无首次 IP 记录。")
+        if choices:
+            picker.current(0)
+        picker.bind("<<ComboboxSelected>>",refresh)
+        ttk.Button(win,text="刷新",command=refresh).pack(pady=4)
+        refresh()
+
+    def start():
         if not address.get().strip():
-            return messagebox.showinfo("连接设备","请先选择设备或输入 P4 的 IP 地址")
+            return messagebox.showinfo("连接设备","请先选择或输入 COM 端口")
         try:
-            client.start(address.get(), remembered)
+            client.start(address.get())
         except ValueError as error:
             return messagebox.showerror("无法连接", str(error))
         connect_btn.configure(state="disabled")
@@ -105,28 +145,46 @@ def install(root, parent, history, path, on_events):
     ttk.Button(head,text="断开",command=disconnect,width=6).pack(side="left")
     ttk.Button(head,text="版本对比",command=show_versions).pack(side="left",padx=5)
 
-    def draw(s,ms):
+    ttk.Button(head,text="开机内存",command=startup).pack(side="left",padx=5)
+
+    trend = ttk.Combobox(head,state="readonly",width=8,values=("CPU","RAM","DMA","PSRAM","Flash"))
+    trend.current(0)
+    trend.pack(side="left",padx=5)
+
+    def draw(s,errors):
         nonlocal session,last,received
         key = s["device"],s["boot"]
-        if session != key or not received or time.monotonic()-received>3:
+        gap = s["seq"] - last["seq"] - 1 if session == key and last else 0
+        if session != key or not received or time.monotonic()-received>3 or gap > 0:
             samples.clear()
         session = key
         received = time.monotonic()
         last = s
-        samples.append(s["cpu"])
-        state.set(f"在线  {s['rssi']} dBm   往返 {ms:.0f} ms")
+        samples.append(s)
+        state.set(f"{address.get().upper()} 在线  115200" + (f"  无效记录 {errors} 条" if errors else ""))
+        if gap > 0:
+            state.set(state.get() + f"  采样间隔 {gap} 个序号")
         graph.delete("all")
         w,h = max(graph.winfo_width(),180),max(graph.winfo_height(),100)
         for y in (28,(h+28)/2,h-5):
             graph.create_line(0,y,w,y,fill="#35556d")
+        metric = trend.get().lower()
+        def series(item, core):
+            if metric == "cpu":
+                return item["cpu"][core]
+            used,total,_ = item[metric]
+            return 1000 * used / total if total else -1
         for core,color in enumerate(("#50e1ac","#66b5ff")):
-            value = s["cpu"][core]
+            if metric != "cpu" and core:
+                break
+            value = series(s,core)
             text = "—" if value<0 else f"{value/10:.1f}%"
-            graph.create_text(12+core*w/2,13,text=f"CPU{core}   {text}",anchor="w",fill=color)
+            graph.create_text(12+core*w/2,13,text=(f"CPU{core}" if metric=="cpu" else trend.get())+"   "+text,anchor="w",fill=color)
             points = []
             for i,pair in enumerate(samples):
-                if pair[core]>=0:
-                    points.extend([w*(90-len(samples)+i)/89,h-5-pair[core]*(h-33)/1000])
+                point = series(pair,core)
+                if point >= 0:
+                    points.extend([w*(90-len(samples)+i)/89,h-5-point*(h-33)/1000])
             if len(points)>2:
                 graph.create_line(*points,fill=color,width=2)
         lines = ["             Used / Total (KiB)     Usage     Largest"]
@@ -142,19 +200,11 @@ def install(root, parent, history, path, on_events):
         try:
             for _ in range(32):
                 kind,value = client.notifications.get_nowait()
-                if kind in ("found","gone"):
-                    if kind=="found":
-                        name,ip=value
-                        devices[name]=ip
-                    else:
-                        devices.pop(value,None)
-                    client.devices = {name.lower(): ip for name,ip in devices.items()}
-                    address["values"]=sorted(set(devices.values()))
-                    if devices and not address.get():
-                        address.set(next(iter(devices.values())))
-                elif kind=="address":
+                if client.cancel.is_set() and kind != "stopped":
+                    continue
+                if kind=="address":
                     address.set(value)
-                elif kind=="state" or kind=="discovery" and not last:
+                elif kind=="state":
                     state.set(value)
                     received = 0
                 elif kind=="stopped":
@@ -163,18 +213,13 @@ def install(root, parent, history, path, on_events):
                     connect_btn.configure(state="normal")
                     address.configure(state="normal")
                     received = 0
-                elif kind=="pair":
-                    state.set(f"核对 {value} 后在 P4 点 Pair PC" if value else "另一台电脑正在配对")
-                elif kind=="confirm" and not client.cancel.is_set():
-                    if messagebox.askyesno("确认绑定",f"是否已在自己的 P4 上核对并点击 Pair PC {value}？"):
-                        client.trust.set()
-                    else:
-                        disconnect()
+                elif kind=="events":
+                    on_events(*value)
                 elif kind=="sample":
-                    s,latency,count=value
+                    s,errors=value
                     changed = session != (s["device"],s["boot"])
-                    draw(s,latency)
-                    if changed or count:
+                    draw(s,errors)
+                    if changed:
                         on_events(*session)
         except queue.Empty:
             pass
@@ -190,8 +235,5 @@ def install(root, parent, history, path, on_events):
         client.cancel.set()
         root.destroy()
     root.protocol("WM_DELETE_WINDOW",shutdown)
-    client.discover()
-    remembered = store.last_peer()
-    if ip and remembered:
-        start(remembered)
+    start()
     poll()

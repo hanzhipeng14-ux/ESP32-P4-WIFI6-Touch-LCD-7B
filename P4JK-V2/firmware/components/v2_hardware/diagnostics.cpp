@@ -1,6 +1,5 @@
 #include "v2_diagnostics.hpp"
 #include "v2_wifi.hpp"
-#include "v2_monitor.hpp"
 #include "wifi_page.hpp"
 #include "bsp/esp32_p4_wifi6_touch_lcd_7b.h"
 #include "bsp/display.h"
@@ -31,16 +30,6 @@ struct TouchStats {
 lv_obj_t *clock_label = nullptr;
 lv_obj_t *status = nullptr, *radio_status = nullptr;
 char radio_text[72];
-lv_obj_t *pair_button, *pair_label;
-uint32_t shown_code;
-char pair_text[40];
-
-void confirm_pc(lv_event_t *)
-{
-    if (shown_code) monitor::approve(shown_code);
-    lv_obj_add_flag(pair_button, LV_OBJ_FLAG_HIDDEN);
-    shown_code = 0;
-}
 char clock_text[96], status_text[64];
 lv_timer_t *refresh = nullptr;
 Lease page_lease{}, timer_lease{};
@@ -173,14 +162,6 @@ void pressed(lv_event_t *)
 void draw(lv_timer_t *)
 {
     if (wifi_visible()) return;
-    const auto code = monitor::pending_code();
-    if (code != shown_code) {
-        shown_code = code;
-        if (code) {
-            update(pair_label, pair_text, "Pair PC %06u", unsigned(code));
-            lv_obj_remove_flag(pair_button, LV_OBJ_FLAG_HIDDEN);
-        } else lv_obj_add_flag(pair_button, LV_OBJ_FLAG_HIDDEN);
-    }
     show_touch();
     const auto s = channel.read();
     if (!s.sequence || s.sequence == rendered) return;
@@ -207,7 +188,7 @@ void draw(lv_timer_t *)
     }
     const auto radio = wifi::view(0);
     if (radio.ip[0])
-        update(radio_status, radio_text, "%s  %d dBm  PC %s", radio.ip, radio.signal, monitor::status());
+        update(radio_status, radio_text, "%s  %d dBm", radio.ip, radio.signal);
     else lv_label_set_text_static(radio_status, radio.state ? radio.state : "WiFi starting");
     rendered = s.sequence;
     update(clock_label, clock_text, "Up %lld s    #%lu    %lld us",
@@ -266,7 +247,6 @@ esp_err_t delete_page(void *root)
 {
     DisplayLock guard;
     if (!guard.locked) return ESP_ERR_TIMEOUT;
-    shown_code = 0;
     close_wifi();
     if (input) {
         lv_indev_remove_event_cb_with_user_data(input, pressed, page);
@@ -316,6 +296,7 @@ esp_err_t start_panel(Resources &)
         .touch_flags = {.swap_xy = 0, .mirror_x = 0, .mirror_y = 0},
     };
     display = bsp_display_start_with_config(&config);
+    if (display) checkpoint(Stage::Panel);
     return display ? ESP_OK : ESP_FAIL;
 }
 
@@ -368,16 +349,6 @@ esp_err_t start_page(Resources &owner)
         !make_button(684, "Refresh", sample_click, LV_EVENT_CLICKED) ||
         !make_button(844, "Touch test", touch_test, LV_EVENT_PRESSING))
         return ESP_ERR_NO_MEM;
-    pair_button = lv_button_create(page);
-    if (!pair_button) return ESP_ERR_NO_MEM;
-    pair_label = lv_label_create(pair_button);
-    if (!pair_label) return ESP_ERR_NO_MEM;
-    lv_obj_set_pos(pair_button, 720, 250);
-    lv_obj_set_size(pair_button, 270, 72);
-    lv_obj_set_style_bg_color(pair_button, lv_color_hex(0x00675A), 0);
-    lv_obj_center(pair_label);
-    lv_obj_add_flag(pair_button, LV_OBJ_FLAG_HIDDEN);
-    if (!lv_obj_add_event_cb(pair_button, confirm_pc, LV_EVENT_CLICKED, nullptr)) return ESP_ERR_NO_MEM;
     dot = lv_obj_create(page);
     if (!dot) return ESP_ERR_NO_MEM;
     lv_obj_remove_style_all(dot);
@@ -414,5 +385,33 @@ esp_err_t pause_page()
     if (!guard.locked) return ESP_ERR_TIMEOUT;
     lv_timer_pause(refresh);
     return ESP_OK;
+}
+}
+
+// Observe the BSP's existing initialization sequence without taking driver ownership.
+extern "C" {
+esp_err_t __real_esp_lv_adapter_init(const esp_lv_adapter_config_t *);
+lv_display_t *__real_esp_lv_adapter_register_display(const esp_lv_adapter_display_config_t *);
+lv_indev_t *__real_esp_lv_adapter_register_touch(const esp_lv_adapter_touch_config_t *);
+
+esp_err_t __wrap_esp_lv_adapter_init(const esp_lv_adapter_config_t *cfg)
+{
+    const auto err = __real_esp_lv_adapter_init(cfg);
+    if (err == ESP_OK) v2::checkpoint(v2::Stage::Lvgl);
+    return err;
+}
+
+lv_display_t *__wrap_esp_lv_adapter_register_display(const esp_lv_adapter_display_config_t *cfg)
+{
+    auto *result = __real_esp_lv_adapter_register_display(cfg);
+    if (result) v2::checkpoint(v2::Stage::Display);
+    return result;
+}
+
+lv_indev_t *__wrap_esp_lv_adapter_register_touch(const esp_lv_adapter_touch_config_t *cfg)
+{
+    auto *result = __real_esp_lv_adapter_register_touch(cfg);
+    if (result) v2::checkpoint(v2::Stage::Touch);
+    return result;
 }
 }

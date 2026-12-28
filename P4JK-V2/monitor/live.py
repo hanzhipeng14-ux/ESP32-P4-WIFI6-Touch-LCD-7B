@@ -1,45 +1,20 @@
-"""P4JK live transport. Pairing pins a device certificate; credentials use Windows DPAPI."""
-import ctypes
-import hashlib
-import ipaddress
-import json
+"""Read-only COM telemetry. No commands, network sockets or credential handling."""
 from pathlib import Path
+import json
+import msvcrt
 import queue
 import re
-import secrets
 import sqlite3
-import ssl
-import sys
 import threading
 import time
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".cache/monitor-packages"))
-from websockets.sync.client import connect
-from zeroconf import IPVersion, ServiceBrowser, ServiceListener, Zeroconf
+import serial
+from serial.tools import list_ports
 
+CACHE = Path(__file__).resolve().parents[1] / ".cache"
+STAGES = ("app_main / PSRAM 就绪","LVGL 初始化","显示注册","触摸注册","面板就绪",
+          "WiFi 启动前","WiFi 初始化后","首次获得 IP","开机 30 秒")
 METRICS = ("cpu0", "cpu1", "ram", "dma", "psram", "flash")
-TYPE = "_p4jk._tcp.local."
-
-
-def protect(data, decrypt=False):
-    class Blob(ctypes.Structure):
-        _fields_ = [("length", ctypes.c_uint32), ("ptr", ctypes.c_void_p)]
-    buffer = ctypes.create_string_buffer(data)
-    src = Blob(len(data), ctypes.addressof(buffer))
-    out = Blob()
-    api = ctypes.windll.crypt32
-    fn = api.CryptUnprotectData if decrypt else api.CryptProtectData
-    if not fn(ctypes.byref(src), None, None, None, None, 1, ctypes.byref(out)):
-        raise ctypes.WinError()
-    try:
-        return ctypes.string_at(out.ptr, out.length)
-    finally:
-        ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(out.ptr))
-
-
-def code_for(pin, token):
-    digest = hashlib.sha256(bytes.fromhex(pin) + token.encode("ascii")).digest()
-    return int.from_bytes(digest[:4], "big") % 900000 + 100000
 
 
 def check_sample(s):
@@ -71,7 +46,9 @@ class Store:
         self.db.executescript("""
             CREATE INDEX IF NOT EXISTS op_filters ON operations(device,boot,app,module,action);
             CREATE TABLE IF NOT EXISTS monitor_settings(name TEXT PRIMARY KEY,value TEXT);
-            CREATE TABLE IF NOT EXISTS peers(pin TEXT PRIMARY KEY, secret BLOB, device TEXT);
+            CREATE TABLE IF NOT EXISTS startup(
+                device TEXT, boot TEXT, stage INTEGER, us INTEGER, payload TEXT,
+                PRIMARY KEY(device,boot,stage));
             CREATE TABLE IF NOT EXISTS samples(
                 device TEXT, boot TEXT, seq INTEGER, image TEXT, firmware TEXT, uptime INTEGER,
                 received INTEGER, latency REAL, payload TEXT, PRIMARY KEY(device,boot,seq));
@@ -96,14 +73,6 @@ class Store:
                              time.time_ns(),latency,json.dumps(sample)))
             self.db.execute("INSERT INTO receipts VALUES(?,?,?) ON CONFLICT(device,boot) DO UPDATE SET cursor=max(cursor,excluded.cursor)", (*identity,sample["cursor"]))
 
-    def last_peer(self):
-        pin = self.db.execute("SELECT value FROM monitor_settings WHERE name='last_pin'").fetchone()
-        if pin:
-            return self.db.execute("SELECT pin,device FROM peers WHERE pin=?", (pin[0],)).fetchone()
-        # Older versions saved only the address. Avoid guessing between peers.
-        peers = self.db.execute("SELECT pin,device FROM peers LIMIT 2").fetchall()
-        return peers[0] if len(peers) == 1 else None
-
     def cursor(self, device, boot):
         row = self.db.execute("SELECT cursor FROM receipts WHERE device=? AND boot=?", (device,boot)).fetchone()
         return row[0] if row else 0
@@ -126,22 +95,58 @@ class Store:
             yield row["firmware"], row["image"], row["first_seen"], len(samples), values
 
 
-class Discovery(ServiceListener):
-    def __init__(self, send):
-        self.send = send
+    def accept(self, raw):
+        marker = b"@P4JK "
+        if marker not in raw:
+            return None
+        obj = json.loads(raw.split(marker,1)[1])
+        if not isinstance(obj,dict):
+            raise ValueError("invalid record")
+        if obj.get("type") == "sample":
+            self.save(obj,[],None)
+            return ("sample",obj)
+        if obj.get("type") == "stage":
+            if (set(obj) != set("v type device boot stage us used free largest".split())
+                    or obj["v"] != 1 or not re.fullmatch("[0-9a-f]{12}",obj["device"])
+                    or not re.fullmatch("[0-9a-f]{16}",obj["boot"])
+                    or type(obj["stage"]) != int or not 0 <= obj["stage"] < len(STAGES)
+                    or type(obj["us"]) != int or not 0 <= obj["us"] < 2**63):
+                raise ValueError("invalid stage")
+            for k in ("used","free","largest"):
+                if not isinstance(obj[k],list) or len(obj[k]) != 3 or any(
+                        type(x) != int or not 0 <= x < 2**32 for x in obj[k]):
+                    raise ValueError("invalid stage memory")
+            with self.db:
+                self.db.execute("INSERT OR IGNORE INTO startup VALUES(?,?,?,?,?)",
+                                (obj["device"],obj["boot"],obj["stage"],obj["us"],json.dumps(obj)))
+            return None
+        if self.history.ingest([json.dumps(obj)]):
+            return ("events",(obj["device"],obj["boot"]))
+        return None
 
-    def update_service(self, zc, kind, name):
-        if not name.lower().startswith("p4jk-"):
-            return
-        info = zc.get_service_info(kind,name,timeout=1500)
-        if info and info.port == 8443:
-            for addr in info.parsed_addresses(IPVersion.V4Only):
-                self.send("found",(name,addr))
 
-    add_service = update_service
+def ports():
+    return [entry.device for entry in list_ports.comports() if re.fullmatch(r"COM[1-9]\d*",entry.device)]
 
-    def remove_service(self, zc, kind, name):
-        self.send("gone",name)
+
+def locate(preferred, known):
+    if not known:
+        return preferred
+    matches = [e.device for e in list_ports.comports()
+               if e.serial_number and f"{e.vid}/{e.pid}/{e.serial_number}" == known]
+    return matches[0] if len(matches) == 1 else preferred
+
+
+def flash_active(lock):
+    # Byte 0 belongs to the build/flash process. Byte 1 covers the open serial handle.
+    lock.seek(0)
+    try:
+        msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+    except PermissionError:
+        return True
+    lock.seek(0)
+    msvcrt.locking(lock.fileno(),msvcrt.LK_UNLCK,1)
+    return False
 
 
 class Client:
@@ -152,160 +157,107 @@ class Client:
         self.closing = threading.Event()
         self.cancel = threading.Event()
         self.worker = None
-        self.devices = {}
-        self.port = 8443
-        self.discovery = None
-        self.trust = threading.Event()
 
     def send(self, kind, value):
-        while not self.closing.is_set():
+        while not self.cancel.is_set() and not self.closing.is_set():
             try:
-                self.notifications.put((kind,value), timeout=.25)
+                self.notifications.put((kind,value), timeout=.1)
                 return
             except queue.Full:
                 continue
 
-    def discover(self):
-        if self.discovery and self.discovery.is_alive():
-            return
-        def search():
-            try:
-                with Zeroconf(ip_version=IPVersion.V4Only) as zc:
-                    browser = ServiceBrowser(zc,TYPE,Discovery(self.send))
-                    self.closing.wait()
-                    browser.cancel()
-            except Exception:
-                self.send("discovery","发现服务不可用，请输入 IP")
-        self.discovery = threading.Thread(target=search, daemon=True)
-        self.discovery.start()
-
-    @staticmethod
-    def local_ip(address):
-        ip = ipaddress.IPv4Address(address.strip())
-        if ip.is_multicast or ip.is_unspecified or ip.is_reserved or not ip.is_private:
-            raise ValueError("请输入局域网 IPv4 地址")
-        return str(ip)
-
-    def start(self, address, remembered=None):
-        ip = self.local_ip(address)
+    def start(self, address):
+        port = address.strip().upper()
+        if not re.fullmatch(r"COM[1-9]\d*",port):
+            raise ValueError("请输入串口名，例如 COM6")
         if self.worker and self.worker.is_alive():
             raise ValueError("请先断开当前连接")
         self.cancel.clear()
-        self.trust.clear()
-        self.worker = threading.Thread(target=self.run,args=(ip,remembered),daemon=True)
+        self.worker = threading.Thread(target=self.run,args=(port,),daemon=True)
         self.worker.start()
 
-    def run(self, address, remembered=None):
+    def receive(self, store, port, lock):
+        lock.seek(1)
+        msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+        if flash_active(lock):
+            return
+        self.send("address",port)
+        link = serial.Serial(port=None,baudrate=115200,timeout=.15)
+        link.dtr = link.rts = False
+        link.port = port
+        link.open()
+        try:
+            self.send("state",port+" 已打开，等待 P4 数据")
+            pending = bytearray()
+            last = time.monotonic()
+            verified = False
+            errors = 0
+            while not self.cancel.is_set() and not flash_active(lock):
+                pending.extend(link.read(min(2048,link.in_waiting or 1)))
+                while b"\n" in pending:
+                    raw,_,rest = pending.partition(b"\n")
+                    pending = rest
+                    try:
+                        result = store.accept(raw)
+                    except (ValueError,TypeError,OverflowError,RecursionError):
+                        errors += 1
+                        self.send("state",f"{port} 无效记录 {errors} 条，已跳过")
+                        continue
+                    if not result:
+                        continue
+                    kind,obj = result
+                    if kind == "sample":
+                        last = time.monotonic()
+                        if not verified:
+                            usb = next((f"{e.vid}/{e.pid}/{e.serial_number}" for e in list_ports.comports()
+                                        if e.device == port and e.serial_number), "")
+                            with store.db:
+                                store.db.execute("INSERT OR REPLACE INTO monitor_settings VALUES('usb',?)",(usb,))
+                                store.db.execute("INSERT OR REPLACE INTO monitor_settings VALUES('port',?)",(port,))
+                            verified = True
+                        self.send("sample",(obj,errors))
+                    else:
+                        self.send(kind,obj)
+                if len(pending)>2048:
+                    if b"@P4JK " in pending:
+                        errors += 1
+                        self.send("state","串口记录过长，已丢弃")
+                    pending.clear()
+                if time.monotonic()-last > 8:
+                    raise TimeoutError("no sample")
+        finally:
+            link.close()
+
+    def run(self, port):
         history = None
         try:
             history = self.history_class(self.path)
             store = Store(history)
-            wait = 5
-            token = secrets.token_hex(32)
-            expected_pin, device = remembered or (None, None)
-            alternate = False
+            CACHE.mkdir(exist_ok=True)
+            paused = False
+            preferred = port
             while not self.cancel.is_set():
                 try:
-                    target = address
-                    if device and alternate:
-                        candidate = self.devices.get(f"p4jk-{device}.{TYPE}".lower())
-                        if candidate:
-                            try:
-                                target = self.local_ip(candidate)
-                            except ValueError:
-                                pass
-                    alternate = not alternate
-                    self.send("state","正在连接 " + target)
-                    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-                    context.check_hostname = False
-                    # Pin the DER certificate before sending any remembered credential.
-                    context.verify_mode = ssl.CERT_NONE
-                    with connect(f"wss://{target}:{self.port}/v1/live", ssl=context, proxy=None,
-                                 compression=None, open_timeout=5, close_timeout=1,
-                                 ping_interval=None, max_size=2048, max_queue=24) as ws:
-                        pin = hashlib.sha256(ws.socket.getpeercert(binary_form=True)).hexdigest()
-                        if expected_pin and pin != expected_pin:
-                            self.send("state","证书不匹配，未发送凭据，5 秒后重试原设备")
-                            self.cancel.wait(wait)
+                    saved = dict(store.db.execute("SELECT name,value FROM monitor_settings WHERE name IN ('port','usb')"))
+                    port = locate(preferred, saved.get("usb") if saved.get("port") == preferred else None)
+                    preferred = port
+                    with (CACHE/f"flash-{port}.lock").open("a+b") as lock:
+                        if flash_active(lock):
+                            if not paused:
+                                self.send("state",port+" 已让给编译刷写，等待恢复")
+                            paused = True
+                            self.cancel.wait(.4)
                             continue
-                        expected_pin = pin
-                        peer = store.db.execute("SELECT secret,device FROM peers WHERE pin=?", (pin,)).fetchone()
-                        if device and (not peer or peer[1] != device):
-                            self.send("state","设备绑定已变更，请手动连接")
-                            return
-                        if peer:
-                            token = protect(peer[0],True).decode("ascii")
-                        code = code_for(pin,token)
-                        boot, cursor = "0"*16, 0
-                        paired = bool(peer)
-                        if not paired:
-                            self.send("pair",code)
-                        deadline = time.monotonic() + 60
-                        while not self.cancel.is_set():
-                            start = time.monotonic()
-                            ws.send(f"{token} {boot} {cursor}")
-                            events = []
-                            for _ in range(17):
-                                data = ws.recv(timeout=5)
-                                if data in ("PAIR","BUSY"):
-                                    if time.monotonic() > deadline:
-                                        self.send("state","配对超时，请重新连接")
-                                        return
-                                    self.send("pair",code if data == "PAIR" else 0)
-                                    break
-                                if data in ("TRACE_ERROR","SAVE_FAILED"):
-                                    self.send("state","设备记录读取或配对保存失败")
-                                    return
-                                obj = json.loads(data)
-                                if obj.get("type") != "sample":
-                                    events.append(obj)
-                                    continue
-                                check_sample(obj)
-                                elapsed = (time.monotonic()-start)*1000
-                                if peer and peer[1] != obj["device"]:
-                                    raise ValueError("identity")
-                                if not paired:
-                                    self.trust.clear()
-                                    self.send("confirm",code)
-                                    while not self.trust.wait(.2):
-                                        if self.cancel.is_set() or time.monotonic()>deadline:
-                                            self.send("state","绑定已取消或超时")
-                                            return
-                                    with store.db:
-                                        store.db.execute("INSERT OR REPLACE INTO peers VALUES(?,?,?)",
-                                                         (pin,protect(token.encode("ascii")),obj["device"]))
-                                    paired = True
-                                if boot != obj["boot"]:
-                                    boot = obj["boot"]
-                                    cursor = store.cursor(obj["device"],boot)
-                                store.save(obj,events,elapsed)
-                                cursor = max(cursor,obj["cursor"])
-                                if device is None or target != address or remembered:
-                                    device = obj["device"]
-                                    address = target
-                                    remembered = None
-                                    with store.db:
-                                        store.db.executemany("INSERT OR REPLACE INTO monitor_settings VALUES(?,?)",
-                                                             [("ip",address),("last_pin",pin)])
-                                    self.send("address",address)
-                                alternate = True
-                                deadline = time.monotonic() + 60
-                                self.send("sample",(obj,elapsed,len(events)))
-                                break
-                            else:
-                                raise ValueError("batch")
-                            self.cancel.wait(max(0,1-(time.monotonic()-start)))
-                except sqlite3.Error:
-                    raise
-                except (KeyError,TypeError,ValueError,AttributeError,OverflowError):
-                    self.send("state","设备数据或身份无效，已停止接收")
-                    return
-                except Exception:
-                    self.send("state",f"连接中断，数据过期，{wait} 秒后重试")
-                    self.cancel.wait(wait)
-        except sqlite3.Error:
-            self.send("state","数据库读写失败，已停止接收")
+                        paused = False
+                        self.receive(store,port,lock)
+                except OSError as exc:
+                    reason = "未收到 P4 采样" if isinstance(exc,TimeoutError) else "串口不可用或被占用"
+                    self.send("state",f"{port} {reason}，5 秒后重试")
+                    self.cancel.wait(5)
+        except (sqlite3.Error,OSError):
+            self.send("state","数据库或串口锁不可用，监控已停止")
         finally:
             if history:
                 history.db.close()
-            self.send("stopped",None)
+            if not self.closing.is_set():
+                self.notifications.put(("stopped",None))

@@ -1,2 +1,1 @@
-websockets>=15,<16
-zeroconf>=0.140,<1
+pyserial==3.5

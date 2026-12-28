@@ -107,13 +107,24 @@ def main():
                 with (cache / "flash-COM6.lock").open("a+b") as lock:
                     lock.seek(0)
                     try:
-                        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                        try:
+                            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                        except PermissionError:
+                            # The monitor briefly probes this byte during reads.
+                            time.sleep(.05)
+                            lock.seek(0)
+                            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
                     except PermissionError:
                         message = f"已有编译刷写任务正在运行（{PORT}）。本次未启动，请查看原窗口。"
                         print(message)
                         (out / "error.txt").write_text(message, encoding="utf-8")
                         (out / "任务失败").touch(exist_ok=False)
                         return 1
+                    # Hold byte 0 to request release. Wait until the monitor has
+                    # closed COM6 and released byte 1 before probing the device.
+                    print(f"Waiting for monitor to release {PORT}")
+                    lock.seek(1)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
                     run(stamp)
                 print(f"Application verified, reset requested. Total {time.monotonic()-start:.1f}s")
                 stream.flush()

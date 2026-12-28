@@ -42,14 +42,15 @@ esp_err_t boot()
     if (err == ESP_OK) err = runtime.add(panel);
     if (err == ESP_OK) err = runtime.add(metrics, &panel);
     if (err == ESP_OK) err = runtime.add(diagnostics, &metrics);
+    if (err == ESP_OK) err = runtime.add(telemetry, &metrics);
     if (err == ESP_OK) err = runtime.add(radio, &diagnostics);
-    if (err == ESP_OK) err = runtime.add(telemetry, &radio);
     return err == ESP_OK ? runtime.start() : err;
 }
 } // namespace
 
 extern "C" void app_main()
 {
+    v2::checkpoint(v2::Stage::App);
     BROOKESIA_LOGI("P4JK V2 baseline boot");
     const auto err = boot();
     if (err == ESP_OK) {
