@@ -1,4 +1,4 @@
-# V2 owns the transport lifetime. Do not edit managed components or IDF.
+# Keep the official Hosted constructor and destructor. Adapt only the OS port.
 function(v2_hosted)
     if(NOT CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM OR NOT CONFIG_ESP_HOSTED_SDIO_HOST_INTERFACE)
         message(FATAL_ERROR "V2 requires SDIO and external task stack support")
@@ -49,8 +49,7 @@ function(v2_hosted)
     set(adapted "${prefix}${create}${suffix}")
     set(dst "${CMAKE_CURRENT_BINARY_DIR}/v2_psram/port_esp_hosted_host_os.c")
     file(CONFIGURE OUTPUT "${dst}" CONTENT "@adapted@" @ONLY)
-    # The removed translation unit contains only automatic init and deinit.
-    list(REMOVE_ITEM files "${init}" "${os}")
+    list(REMOVE_ITEM files "${os}")
     list(APPEND files "${dst}")
     set_property(TARGET "${lib}" PROPERTY SOURCES "${files}")
 endfunction()

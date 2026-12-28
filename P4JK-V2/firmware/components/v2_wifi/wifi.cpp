@@ -5,7 +5,6 @@
 #include "esp_netif.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
-#include "esp_hosted.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
@@ -35,7 +34,7 @@ struct Command {
 Command pending{};
 View info{};
 Network *list = nullptr;
-bool running, stopping, ready, enabled, hosted;
+bool running, stopping, ready, enabled;
 esp_err_t shutdown_result = ESP_OK;
 Demand manual;
 uint32_t session = 1;
@@ -287,9 +286,7 @@ esp_err_t init()
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return err;
     err = esp_event_loop_create_default();
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return err;
-    err = esp_hosted_init();
-    if (err != ESP_OK) return err;
-    hosted = true;
+    // Hosted stays up across WiFi sessions under its official constructor/destructor.
     netif = esp_netif_create_default_wifi_sta();
     if (!netif) return ESP_ERR_NO_MEM;
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
@@ -355,7 +352,6 @@ void worker(void *)
     }
     if (initialized) cleanup = esp_wifi_deinit();
     if (netif) esp_netif_destroy_default_wifi(netif);
-    if (hosted && cleanup == ESP_OK) cleanup = esp_hosted_deinit();
     if (storage) nvs_close(storage);
     wipe(saved);
     wipe(target);
@@ -394,7 +390,7 @@ esp_err_t acquire(Demand &client)
         client.session = session;
         ++users;
         if (running) return ESP_OK;
-        hosted = started = initialized = online = trying = save_pending = want = false;
+        started = initialized = online = trying = save_pending = want = false;
         netif = nullptr;
         storage = 0;
         deadline = check_signal = 0;
