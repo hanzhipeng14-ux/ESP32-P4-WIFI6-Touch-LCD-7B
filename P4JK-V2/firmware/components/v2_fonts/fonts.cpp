@@ -39,6 +39,40 @@ struct Glyph {
     uint8_t w,h,advance;
     int8_t left,bottom;
 };
+// Immutable A4 subset, generated with the same FreeType flags as raster().
+extern const uint8_t builtin_pixels[] asm("_binary_first_frame_a4_start");
+constexpr Glyph builtin[]={
+#include "first_frame.inc"
+};
+constexpr unsigned builtin_count=sizeof(builtin)/sizeof(*builtin);
+constexpr bool ordered()
+{
+    for (unsigned i=1;i<builtin_count;++i) {
+        const auto a=builtin[i-1].key,b=builtin[i].key;
+        if (a.role>b.role || (a.role==b.role && a.cp>=b.cp)) return false;
+    }
+    return true;
+}
+static_assert(ordered());
+unsigned find_builtin(Key key)
+{
+    // Alias only matching size and weight. Preserve the original role for TF misses.
+    switch (Role(key.role)) {
+        case Role::Status: key.role=unsigned(Role::Detail); break;
+        case Role::Body: key.role=unsigned(Role::Button); break;
+        case Role::Selected: key.role=unsigned(Role::Section); break;
+        default: break;
+    }
+    unsigned lo=0,hi=builtin_count;
+    while (lo<hi) {
+        const unsigned mid=lo+(hi-lo)/2;
+        const auto k=builtin[mid].key;
+        if (k.role==key.role && k.cp==key.cp) return mid;
+        if (k.role<key.role || (k.role==key.role && k.cp<key.cp)) lo=mid+1;
+        else hi=mid;
+    }
+    return builtin_count;
+}
 constexpr unsigned limit=768;
 constexpr unsigned budget=256*1024;
 // gray_raster_render alone needs 16,512 bytes on P4, plus its callers.
@@ -80,11 +114,10 @@ bool equal(Key a,Key b) { return a.cp==b.cp && a.role==b.role; }
 
 bool describe(const lv_font_t *face,lv_font_glyph_dsc_t *out,uint32_t cp,uint32_t)
 {
-    if (cp<32 || (cp>=0xe000 && cp<=0xf8ff) || dormant || retiring) return false;
+    if (cp<32 || (cp>=0xe000 && cp<=0xf8ff)) return false;
     Key key{cp,unsigned(face-faces)};
-    for (unsigned i=0;i<count;++i) {
-        const Glyph &g=cache->glyphs[i];
-        if (!equal(g.key,key)) continue;
+    const unsigned index=find_builtin(key);
+    auto publish=[out](const Glyph &g,unsigned id) {
         if (!g.advance) return false;
         out->adv_w=g.advance;
         out->box_w=g.w;
@@ -94,8 +127,14 @@ bool describe(const lv_font_t *face,lv_font_glyph_dsc_t *out,uint32_t cp,uint32_
         out->format=LV_FONT_GLYPH_FORMAT_A8;
         out->stride=0;
         out->is_placeholder=0;
-        out->gid.index=i;
+        out->gid.index=id;
         return true;
+    };
+    if (index<builtin_count) return publish(builtin[index],limit+index);
+    if (dormant || retiring) return false;
+    for (unsigned i=0;i<count;++i) {
+        const Glyph &g=cache->glyphs[i];
+        if (equal(g.key,key)) return publish(g,i);
     }
     if (queued==batch || count==limit) return false;
     for (unsigned i=0;i<queued;++i) if (equal(requests[i],key)) return false;
@@ -104,10 +143,12 @@ bool describe(const lv_font_t *face,lv_font_glyph_dsc_t *out,uint32_t cp,uint32_
 }
 const void *bitmap(lv_font_glyph_dsc_t *d,lv_draw_buf_t *buf)
 {
-    if (!buf || d->gid.index>=count) return nullptr;
-    const auto &g=cache->glyphs[d->gid.index];
+    const unsigned id=d->gid.index;
+    const bool fixed=id>=limit;
+    if (!buf || (fixed?id-limit>=builtin_count:!cache || id>=count)) return nullptr;
+    const auto &g=fixed?builtin[id-limit]:cache->glyphs[id];
     if (buf->header.stride<g.w || buf->header.h<g.h) return nullptr;
-    const uint8_t *src=cache->pixels+g.offset;
+    const uint8_t *src=(fixed?builtin_pixels:cache->pixels)+g.offset;
     for (unsigned y=0;y<g.h;++y) {
         auto *dst=buf->data+y*buf->header.stride;
         for (unsigned x=0;x<g.w;++x)
