@@ -12,6 +12,8 @@ struct Operation {
     Snapshot before;
     uint32_t generation;
 };
+// Timestamped observation without heap snapshots. False while capture is disabled.
+bool point(Tag tag, int64_t at, uint32_t parent, esp_err_t result, int32_t value);
 Operation begin(Tag tag, uint32_t parent = 0);
 void finish(Operation &op, esp_err_t result, int32_t remaining = -1);
 class Scope {

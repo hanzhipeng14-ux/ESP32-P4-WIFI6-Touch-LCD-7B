@@ -87,6 +87,18 @@ uint32_t unavailable_through()
     return result;
 }
 
+bool point(Tag tag, int64_t at, uint32_t parent, esp_err_t result, int32_t value)
+{
+    portENTER_CRITICAL(&lock);
+    const bool active = ring != nullptr;
+    if (active) {
+        if (++ids == 0) ++ids;
+        ring[written++ % capacity] = Event{tag, at, at, ids, parent, {}, result, value};
+    }
+    portEXIT_CRITICAL(&lock);
+    return active;
+}
+
 Operation begin(Tag tag, uint32_t parent)
 {
     portENTER_CRITICAL(&lock);

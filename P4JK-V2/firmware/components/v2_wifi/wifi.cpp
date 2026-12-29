@@ -67,6 +67,57 @@ wifi_event_sta_disconnected_t disconnected{};
 uint32_t origin;
 trace::Operation attempt{};
 
+// Preserve early boot events until the PC enables tracing. Only the worker drains.
+struct Mark { int64_t at; const char *name; uint32_t parent; esp_err_t result; int32_t value; };
+Mark phase_marks[12];
+unsigned first, count;
+uint32_t phase_parent;
+int32_t dropped;
+esp_event_handler_instance_t sta_watch, ip_watch;
+
+void mark(const char *name, esp_err_t result = ESP_OK, int32_t value = -1)
+{
+    Guard guard;
+    if (count == 12) {
+        first = (first + 1) % 12;
+        --count;
+        if (dropped < INT32_MAX) ++dropped;
+    }
+    phase_marks[(first + count++) % 12] = {esp_timer_get_time(), name, phase_parent, result, value};
+}
+
+void publish_marks()
+{
+    for (unsigned i = 0; i < 12; ++i) {
+        Guard guard;
+        if (!count) return;
+        const auto &m = phase_marks[first];
+        if (dropped) {
+            if (!trace::point({"wifi","radio","phase_lost"}, m.at, 0, ESP_FAIL, dropped)) return;
+            dropped = 0;
+        }
+        if (!trace::point({"wifi","radio",m.name}, m.at, m.parent, m.result, m.value)) return;
+        first = (first + 1) % 12;
+        --count;
+    }
+}
+
+void observe(void *, esp_event_base_t base, int32_t id, void *data)
+{
+    if (base == IP_EVENT) {
+        if (data && static_cast<ip_event_got_ip_t *>(data)->esp_netif == netif) mark("sta_ip");
+    } else if (id == WIFI_EVENT_STA_START) mark("sta_start");
+    else if (id == WIFI_EVENT_STA_CONNECTED) mark("sta_assoc");
+    else if (id == WIFI_EVENT_STA_DISCONNECTED && data)
+        mark("sta_leave", ESP_OK, static_cast<wifi_event_sta_disconnected_t *>(data)->reason);
+}
+
+esp_err_t local_leave()
+{
+    mark("sta_local");
+    return esp_wifi_disconnect();
+}
+
 void wipe(Profile &p)
 {
     volatile char *d = p.digits;
@@ -174,6 +225,7 @@ void retry(const char *why)
 void connect_target()
 {
     attempt = trace::begin({"wifi", "radio", "connect"}, origin);
+    { Guard guard; phase_parent = attempt.id; }
     wifi_config_t cfg{};
     memcpy(cfg.sta.ssid, target.name, sizeof(cfg.sta.ssid));
     memcpy(cfg.sta.password, target.digits, sizeof(cfg.sta.password));
@@ -184,7 +236,11 @@ void connect_target()
     volatile uint8_t *bytes = cfg.sta.password;
     for (size_t i = 0; i < sizeof(cfg.sta.password); ++i) bytes[i] = 0;
     clear_disconnect();
-    if (err == ESP_OK) err = esp_wifi_connect();
+    if (err == ESP_OK) {
+        mark("sta_call");
+        err = esp_wifi_connect();
+        mark("sta_return", err);
+    } else mark("sta_config", err);
     if (err != ESP_OK) {
         trace::finish(attempt, err);
         retry("Connect failed - retrying");
@@ -232,12 +288,18 @@ void poll_link()
          reason == WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY ||
          reason == WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD ||
          reason == WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD);
-    if (ap_status != ESP_OK ||
-        strncmp(reinterpret_cast<const char *>(ap.ssid), target.name, 32) ||
-        !esp_netif_is_netif_up(netif) || esp_netif_get_ip_info(netif, &addr) != ESP_OK ||
-        !addr.ip.addr) {
+    // Same short-circuit order and RPC count as the original link check.
+    const char *blocked = nullptr;
+    auto status = ap_status;
+    if (ap_status != ESP_OK) blocked = "sta_no_ap";
+    else if (strncmp(reinterpret_cast<const char *>(ap.ssid), target.name, 32)) blocked = "sta_other";
+    else if (!esp_netif_is_netif_up(netif)) blocked = "sta_down";
+    else if ((status = esp_netif_get_ip_info(netif, &addr)) != ESP_OK) blocked = "sta_ip_err";
+    else if (!addr.ip.addr) blocked = "sta_no_ip";
+    if (blocked) {
         if (online || failed || now >= deadline) {
-            esp_wifi_disconnect();
+            mark(blocked, status == ESP_OK ? ESP_FAIL : status, reason);
+            local_leave();
             if (online) {
                 trace::Scope lost({"wifi", "radio", "link_lost"}, origin);
                 lost.result = ESP_FAIL;
@@ -278,7 +340,7 @@ void execute(const Command &cmd)
     trace::finish(attempt, ESP_ERR_INVALID_STATE);
     if (cmd.action == Action::scan) {
         if (trying) {
-            esp_wifi_disconnect();
+            local_leave();
             trying = false;
             deadline = 0;
         }
@@ -289,7 +351,7 @@ void execute(const Command &cmd)
     trace::Scope event({"wifi", "radio", cmd.action == Action::forget ? "forget" :
                         cmd.action == Action::disconnect ? "disconnect" :
                         cmd.action == Action::join ? "join" : "reconnect"}, origin);
-    const auto disconnect_result = esp_wifi_disconnect();
+    const auto disconnect_result = local_leave();
     want = trying = online = save_pending = false;
     wipe(target);
     if (cmd.action == Action::forget) {
@@ -381,11 +443,23 @@ esp_err_t init()
     if (!netif) return ESP_ERR_NO_MEM;
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     cfg.nvs_enable = 0;
-    if ((err = esp_wifi_init(&cfg)) != ESP_OK) return err;
+    err = esp_wifi_init(&cfg);
+    mark("sta_init", err);
+    if (err != ESP_OK) return err;
     initialized = true;
+    if (!sta_watch) {
+        err = esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, observe, nullptr, &sta_watch);
+        if (err != ESP_OK) mark("sta_watch", err);
+    }
+    if (!ip_watch) {
+        err = esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, observe, nullptr, &ip_watch);
+        if (err != ESP_OK) mark("ip_watch", err);
+    }
     if ((err = esp_wifi_set_storage(WIFI_STORAGE_RAM)) != ESP_OK ||
-        (err = esp_wifi_set_mode(WIFI_MODE_STA)) != ESP_OK ||
-        (err = esp_wifi_start()) != ESP_OK) return err;
+        (err = esp_wifi_set_mode(WIFI_MODE_STA)) != ESP_OK) return err;
+    err = esp_wifi_start();
+    mark("sta_ready", err);
+    if (err != ESP_OK) return err;
     started = true;
     const auto registered = esp_event_handler_instance_register(
         WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, on_disconnect, nullptr, &disconnect_handler);
@@ -399,6 +473,7 @@ esp_err_t init()
 void worker(void *)
 {
     auto boot = trace::begin({"wifi", "radio", "init"});
+    { Guard guard; phase_parent = boot.id; }
     const auto result = init();
     if (result == ESP_OK) checkpoint(Stage::WifiInit);
     trace::finish(boot, result);
@@ -437,6 +512,7 @@ void worker(void *)
                 if (stopping) break;
             }
             poll_link();
+            publish_marks();
             clock::network(online);
             vTaskDelay(pdMS_TO_TICKS(150));
         }
@@ -456,6 +532,17 @@ void worker(void *)
     trace::finish(attempt, ESP_ERR_INVALID_STATE);
     // No new commands or scan results can be published during teardown.
     esp_err_t cleanup = ESP_OK;
+    if (sta_watch) {
+        const auto rc = esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, sta_watch);
+        if (rc == ESP_OK) sta_watch = nullptr;
+        else mark("sta_watch", rc);
+    }
+    if (ip_watch) {
+        const auto rc = esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, ip_watch);
+        if (rc == ESP_OK) ip_watch = nullptr;
+        else mark("ip_watch", rc);
+    }
+    publish_marks();
     if (disconnect_handler) {
         cleanup = esp_event_handler_instance_unregister(
             WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, disconnect_handler);

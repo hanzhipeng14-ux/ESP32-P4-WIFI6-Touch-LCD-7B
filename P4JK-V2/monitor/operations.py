@@ -107,7 +107,18 @@ def validate(row):
         raise ValueError("回收检查缺少资源数")
 
 
-MEASURED = ("net_pool","net_available","cva_blend","map_peak","net_lane1","net_lane2","net_lane3",
+NAMES.update(sta_init="WiFi 初始化返回", sta_ready="启动接口返回", sta_start="收到 STA 启动事件",
+             sta_call="发起连接", sta_return="连接接口返回", sta_config="连接配置失败",
+             sta_assoc="已关联热点", sta_ip="收到 IPv4 事件", sta_leave="收到断开事件",
+             sta_local="本机请求断开", sta_no_ap="关联查询失败", sta_other="热点不匹配",
+             sta_down="网络接口未就绪", sta_ip_err="读取地址失败", sta_no_ip="IPv4 仍为空",
+             sta_watch="WiFi 事件监听异常", ip_watch="IP 事件监听异常", phase_lost="阶段记录丢失")
+WIFI_REASONS = {1:"未指定", 2:"认证过期", 3:"离开认证", 4:"关联超时", 5:"接入设备过多",
+                8:"离开关联", 9:"关联未认证", 15:"四次握手超时", 16:"组密钥更新超时",
+                200:"信标超时", 201:"未找到热点", 202:"认证失败", 203:"关联失败",
+                204:"握手超时", 205:"连接失败", 208:"关联等待过长", 210:"安全模式不兼容",
+                211:"认证模式不达标", 212:"信号低于阈值"}
+MEASURED = ("sta_leave","phase_lost","sta_no_ap","sta_other","sta_down","sta_ip_err","sta_no_ip","net_pool","net_available","cva_blend","map_peak","net_lane1","net_lane2","net_lane3",
             "map_l1","map_needed","map_l2_hit","map_tf_read","map_tf_batch","map_tf_khz",
             "map_tf_queue","map_tf_count","map_tf_peak")
 
@@ -170,6 +181,13 @@ class History:
 
 def result_label(row):
     action=row["action"]
+    if action=="phase_lost": return f"丢失 {row['remaining']} 条"
+    if action in ("sta_leave","sta_no_ap","sta_other","sta_down","sta_ip_err","sta_no_ip"):
+        n=row["remaining"]
+        reason=f"{n} {WIFI_REASONS.get(n,'未知原因')}" if n else "无原因码"
+        if action=="sta_leave": return reason
+        err=row["result"]
+        return (f"错误 {err} · " if err!=-1 else "") + reason
     if not row["result"]:
         n=row["remaining"]
         if action=="net_available": return f"{n} 秒"

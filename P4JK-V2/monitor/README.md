@@ -127,6 +127,8 @@ PC 和固件需一起升级。应用启动时切换 UART0 至 921600，保留引
 
 - page 记录 open、close 和 lifetime（从创建前到成功回收或创建失败），resources 记录 close_audit。登记页面树与刷新定时器。扫描结果另由 WiFi 服务按代次释放，需实机核查扫描中退出。后台联网服务不属于页面私有资源。
 - ui 记录 prev、next、rescan、input、clear、delete、join、retry、drop、forget、back。十个数字共用 input，不记录按键编号、输入值、SSID 或触点位置。
+- WiFi 启动排查按开机秒对照 radio 时间点（零耗时，不采堆差额）。sta_init / sta_ready 是初始化及启动接口返回，sta_start 是启动事件，sta_call / sta_return 为连接调用，sta_config 表示配置失败，sta_assoc 为关联，sta_ip 为 IPv4 事件。上级编号为事件到达时的初始化或最近连接，迟到事件不能仅凭上级判因。
+- sta_leave 保留驱动原因码，结合 sta_local 本机断开请求判断先后。终止前依次区分 sta_no_ap、sta_other、sta_down、sta_ip_err、sta_no_ip，附当轮匹配的原因码。sta_watch / ip_watch 表示监听失败，phase_lost 表示 12 条缓冲溢出。看完整时间线，不能只看异常。
 - radio 记录 init、scan、join、connect、link_lost、disconnect、reconnect、forget，storage 记录 save_profile。UI 请求成功与实际连接成功分开看。连接超时和取消保留错误码。
 - P4 在线暂存最近 64 条完成事件，每次最多发送 8 条。PC 按设备和启动确认已落库进度，不跨越未解释的缺口，重试按序号去重。未接 TF 卡，当前重启会丢失缓冲，覆盖时返回 lost。接口缓冲不足返回错误，不输出半条记录。
 - v=1，device、boot、firmware 标识来源，seq 按完成顺序递增，id 和 parent 关联操作。start、end 为开机微秒，result 为 ESP 错误码。ram、dma、psram 为这段时间系统已用字节差额，DMA 是内部 RAM 的子集。remaining 为已登记的剩余项数，非检查事件使用 -1。并发操作的差额有重叠，不能累加或直接判定泄漏。

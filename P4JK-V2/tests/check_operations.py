@@ -25,6 +25,16 @@ class Operations(unittest.TestCase):
         self.h = History(":memory:")
         self.addCleanup(self.h.db.close)
 
+    def test_wifi_phases(self):
+        self.h.ingest([line(i, module="radio", action=a, remaining=n, result=r, end=i*10)
+                       for i,(a,n,r) in enumerate([("sta_start",-1,0),("sta_leave",201,0),
+                           ("sta_no_ap",0,12289),("sta_leave",254,0),("phase_lost",2,-1)],1)])
+        session=self.h.sessions()[0]
+        rows=list(self.h.events(session))
+        self.assertEqual([result_label(r) for r in rows[1:]],
+                         ["201 未找到热点","错误 12289 · 无原因码","254 未知原因","丢失 2 条"])
+        self.assertEqual([r["seq"] for r in self.h.events(session,failed=True)],[3,5])
+
     def test_https_pool(self):
         for code, text in [(1,"1/3 空闲"),(7,"3/3 下载中"),(8,"0/3 建立连接"),
                            (12,"0/3 离线"),(16,"0/3 等待校时"),(20,"0/3 等待重连"),
