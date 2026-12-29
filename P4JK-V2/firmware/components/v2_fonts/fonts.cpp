@@ -1,10 +1,12 @@
 #include "v2_fonts.hpp"
+#ifndef TF_FONT_LINK_ONLY
 #include "v2_storage.hpp"
 #include "v2_trace.hpp"
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "sdkconfig.h"
+#endif
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_MODULE_H
@@ -24,6 +26,25 @@ extern const FT_Driver_ClassRec_ tt_driver_class;
 extern const FT_Renderer_Class_ ft_smooth_renderer_class;
 }
 
+#ifdef TF_FONT_LINK_ONLY
+// Constant relocations only. No constructors, callbacks, TF access or task creation.
+struct FontLinkProbe {
+    decltype(&FT_New_Library) library;
+    decltype(&FT_Add_Module) add;
+    decltype(&FT_New_Face) open;
+    decltype(&FT_Set_Pixel_Sizes) size;
+    decltype(&FT_Get_Char_Index) index;
+    decltype(&FT_Load_Glyph) glyph;
+    decltype(&FT_Done_Face) close;
+    decltype(&FT_Done_Library) done;
+    const void *modules[4];
+};
+extern "C" const FontLinkProbe p4_font_link_probe = {
+    &FT_New_Library, &FT_Add_Module, &FT_New_Face, &FT_Set_Pixel_Sizes,
+    &FT_Get_Char_Index, &FT_Load_Glyph, &FT_Done_Face, &FT_Done_Library,
+    {&psnames_module_class, &sfnt_module_class, &tt_driver_class, &ft_smooth_renderer_class}
+};
+#else
 namespace v2::fonts {
 namespace {
 constexpr unsigned roles=unsigned(Role::Count);
@@ -299,3 +320,4 @@ void poll()
     }
 }
 }
+#endif
