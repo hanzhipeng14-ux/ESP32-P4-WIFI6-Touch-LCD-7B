@@ -30,7 +30,7 @@ void draw_fix(lv_event_t *event)
     };
     disk(22,color,LV_OPA_30);
     if (view.heading>=0) {
-        const float angle=view.heading*0.01745329252f;
+        const float angle=(view.heading-view.bearing)*0.01745329252f;
         const float dx=std::sin(angle),dy=-std::cos(angle);
         lv_draw_triangle_dsc_t d;
         lv_draw_triangle_dsc_init(&d);
@@ -45,10 +45,26 @@ void draw_fix(lv_event_t *event)
 }
 }
 
+void View::orient(int degrees)
+{
+    bearing=degrees;
+    cs=std::cos(degrees*0.017453292519943295);
+    sn=std::sin(degrees*0.017453292519943295);
+    if (marker) lv_obj_invalidate(marker);
+}
+void View::position(lv_obj_t *image,int x,int y)
+{
+    // Rotate the tile origin around the viewport, then pixels about the tile origin.
+    lv_image_set_rotation(image,((360-bearing)%360)*10);
+    lv_obj_set_pos(image,512+int(std::round(cs*(x-512)+sn*(y-278))),
+                         278+int(std::round(cs*(y-278)-sn*(x-512))));
+}
 void View::place(Camera center)
 {
-    int x=512+int(std::round(std::remainder(point.x-center.x,1.0)*world(center.z)));
-    int y=278+int(std::round((point.y-center.y)*world(center.z)));
+    double dx=std::remainder(point.x-center.x,1.0)*world(center.z);
+    double dy=(point.y-center.y)*world(center.z);
+    int x=512+int(std::round(cs*dx+sn*dy));
+    int y=278+int(std::round(cs*dy-sn*dx));
     if (!quality || x<0 || x>=1024 || y<0 || y>=556) {
         if (mx!=-100) lv_obj_add_flag(marker,LV_OBJ_FLAG_HIDDEN);
         mx=-100;
@@ -190,7 +206,7 @@ void View::update(Cache &c)
             lv_image_set_src(img,&d);
             lv_image_set_pivot(img,0,0);
             lv_image_set_antialias(img,false);
-            lv_obj_set_pos(img,slot.tile.left,slot.tile.top);
+            position(img,slot.tile.left,slot.tile.top);
             lv_obj_move_to_index(img,prior?1:0);
             ++shown;
         }
@@ -320,7 +336,7 @@ esp_err_t transfer(void *client,const uint8_t *src,int sw,int sh,int sx,int sy,i
 // attached until all source rows have been copied. Never write a visible sheet.
 void View::pack(Cache &c)
 {
-    if (sheet || fallback || failed || !shown || !c.done || c.cancel ||
+    if (c.rotate || sheet || fallback || failed || !shown || !c.done || c.cancel ||
         shown!=c.count || c.ready!=shown) return;
     if (!packed) {
         if (!buffer) {
@@ -441,7 +457,7 @@ void View::show_prior(Cache &c,Camera target)
         lv_obj_move_to_index(prior,0);
     }
     if (lv_image_get_scale_x(prior)!=int(scale*512)) lv_image_set_scale(prior,int(scale*512));
-    lv_obj_set_pos(prior,x,y);
+    position(prior,x,y);
 }
 void View::prepare(Cache &c,Camera target)
 {
@@ -532,7 +548,7 @@ void View::preview(Cache &c,Camera target)
     for (int i=0;i<shown;++i) {
         auto t=c.slots[i].tile;
         if (lv_image_get_scale_x(objects[i])!=int(scale*256)) lv_image_set_scale(objects[i],int(scale*256));
-        lv_obj_set_pos(objects[i],512+dx+int((t.left-512)*scale),278+dy+int((t.top-278)*scale));
+        position(objects[i],512+dx+int((t.left-512)*scale),278+dy+int((t.top-278)*scale));
     }
 }
 void View::remove_tiles()

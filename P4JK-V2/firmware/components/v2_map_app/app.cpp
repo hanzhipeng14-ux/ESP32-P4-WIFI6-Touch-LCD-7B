@@ -1,4 +1,5 @@
 #include "map_app.hpp"
+#include "map_config.hpp"
 #include "map_render.hpp"
 #include "v2_app.hpp"
 #include "v2_trace.hpp"
@@ -11,6 +12,12 @@
 #include "navigation.hpp"
 namespace v2::maps {
 namespace {
+constexpr bool auto_return(uint32_t elapsed,bool moving,bool touching)
+{
+    return elapsed>=8000 && moving && !touching;
+}
+static_assert(!auto_return(7999,true,false) && auto_return(8000,true,false));
+static_assert(!auto_return(9000,false,false) && !auto_return(9000,true,true));
 struct Session {
     Style selected{};
     Cache cache;
@@ -21,6 +28,11 @@ struct Session {
     bool dirty{},force{},follow=true;
     uint32_t planned{},changed{},poll{},receiver_try{};
     int fix_state{-1};
+    uint32_t browse{},motion_start{};
+    int64_t first_sample{};
+    Camera filtered{};
+    int forward_x{},forward_y{};
+    bool tracking{},moving{},filtered_valid{};
     bool receiver{},paused{},restart{};
 };
 Lease registered;
@@ -40,12 +52,15 @@ void touch(int n,int x,int y,int u,int v)
     auto *s=session();
     if (!s || s->paused || s->restart) return;
     bool moving=s->nav.drag || s->nav.pinch;
-    bool commit=s->nav.input(n,x,y,u,v,s->target,s->cache.parent);
+    bool commit=s->nav.input(n,x,y,u,v,s->target,s->cache.parent,s->view.cs,s->view.sn);
     s->cache.touching=s->nav.active;
     if (moving || s->nav.drag || s->nav.pinch)
         s->cache.labels_after=uint32_t(esp_timer_get_time()/1000)+350;
     if (commit) {
+        s->browse=lv_tick_get();
         s->follow=false;
+        s->forward_x=s->forward_y=0;
+        trace::Scope pause({"map","gps","map_browse"},s->cache.parent);
         s->view.mode="手动浏览";
         s->dirty=true;
         s->changed=lv_tick_get()-120;
@@ -114,10 +129,18 @@ esp_err_t show(Session &s,uint32_t parent)
         s.receiver=sensors::detect_open(gps.id(),true);
         if (!s.receiver) gps.result=ESP_ERR_INVALID_STATE;
     }
+    s.cache.rotate=course_up(t.id());
+    if (s.cache.rotate && heap_caps_get_free_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)<14*1024*1024) {
+        trace::Scope low({"map","render","map_dir_low"},t.id());
+        low.result=ESP_ERR_NO_MEM;
+        s.cache.rotate=false;
+    }
     s.cache.style=s.selected;
     s.view.highlight(s.selected);
     gesture::observer=touch;
     s.nav={};
+    s.tracking=s.moving=s.filtered_valid=false;
+    s.forward_x=s.forward_y=0;
     s.planned=0;
     s.receiver_try=lv_tick_get();
     s.poll=s.receiver_try-300;
@@ -136,23 +159,90 @@ void follow(Session &s)
         if (!s.receiver) gps.result=ESP_ERR_INVALID_STATE;
     }
     auto p=sensors::position();
-    bool live=s.receiver && p.state>=3 && p.state<=5;
+    bool live=s.receiver && p.known && p.state>=3 && p.state<=5;
     int mode=live?2:p.known?1:0;
     Camera fix=p.known?project(p.last.lon/1e7,p.last.lat/1e7,s.target.z):Camera{};
     int heading=-1;
     sensors::Snapshot sample{};
-    if (live && sensors::read(sensors::gps,esp_timer_get_time()/1000,sample) &&
-        sample.state==sensors::State::Valid && (sample.valid&sensors::Course) &&
-        sample.values.course_deg>=0 && sample.values.course_deg<=360)
-        heading=int(std::round(sample.values.course_deg))%360;
+    const bool valid=live && sensors::read(sensors::gps,esp_timer_get_time()/1000,sample) &&
+        sample.state==sensors::State::Valid;
+    if (valid && (sample.valid&sensors::Course) && sample.values.course_deg>=0 &&
+        sample.values.course_deg<=360) heading=int(std::round(sample.values.course_deg))%360;
+    const float speed=valid && (sample.valid&sensors::Speed)?sample.values.speed_mps:0;
+    if (!(speed>=(s.moving?0.6f:1.0f))) {
+        s.tracking=s.moving=false;
+    } else if (!s.tracking) {
+        s.tracking=true;
+        s.motion_start=lv_tick_get();
+        s.first_sample=sample.sample_ms;
+    } else if (lv_tick_elaps(s.motion_start)>=1000 && sample.sample_ms>s.first_sample) {
+        s.moving=true;
+    }
+    // Filter only the displayed point. Never feed smoothed coordinates back to GPS.
+    if (live && s.filtered_valid && s.filtered.z==fix.z) {
+        double dx=std::remainder(fix.x-s.filtered.x,1.0),dy=fix.y-s.filtered.y;
+        double distance=std::hypot(dx,dy)*world(fix.z);
+        if (distance<180) {
+            double k=(!s.moving && distance<2)?0.0:distance<=0.5?1.0:0.55;
+            fix.x=s.filtered.x+k*dx;
+            fix.x-=std::floor(fix.x);
+            fix.y=s.filtered.y+k*dy;
+        }
+    }
+    s.filtered=fix;
+    s.filtered_valid=live;
     s.view.locate(s.nav.active?s.nav.preview:s.target,mode,fix,heading,s.cache.parent);
-    if (!s.follow || s.nav.active || (mode==s.fix_state && !live)) return;
+    if (!s.follow) {
+        if (!auto_return(lv_tick_elaps(s.browse),s.moving,s.nav.active)) return;
+        trace::Scope resume({"map","gps","map_auto_follow"},s.cache.parent);
+        s.follow=true;
+        s.fix_state=-1;
+    }
+    if (s.nav.active || (mode==s.fix_state && !live)) return;
+    if (s.cache.rotate && s.moving && heading>=0) {
+        int delta=(heading-s.view.bearing+540)%360-180;
+        if (std::abs(delta)>=4) {
+            trace::Scope turn({"map","gps","map_turn"},s.cache.parent);
+            s.view.orient(heading%360);
+            s.nav.redraw=true;
+        }
+    }
     Camera next=p.known?fix:project(116.3974,39.9093,s.target.z);
-    if (mode==s.fix_state && (!s.cache.done || s.dirty ||
-        (std::abs(next.x-s.target.x)*world(next.z)<32 && std::abs(next.y-s.target.y)*world(next.z)<32))) return;
+    s.forward_x=s.forward_y=0;
+    if (s.moving && heading>=0) {
+        // North-up: reserve space along the course, not always towards north.
+        const double angle=(s.cache.rotate?s.view.bearing:heading)*0.017453292519943295;
+        const double east=std::sin(angle),south=-std::cos(angle);
+        const double lead=std::fmin(110.0,36.0+speed*3.0);
+        next=move(fix,int(std::round(east*lead)),int(std::round(south*lead)),0,0,fix.z);
+        if (std::abs(east)>=std::abs(south)) s.forward_x=east>0?1:-1;
+        else s.forward_y=south>0?1:-1;
+    }
+    if (mode==s.fix_state) {
+        if (s.dirty) return;
+        double dx=std::remainder(next.x-s.target.x,1.0)*world(next.z);
+        double dy=(next.y-s.target.y)*world(next.z);
+        const double distance=std::hypot(dx,dy);
+        if (distance<(s.moving?2:8)) return;
+        if (distance<240 && distance>6) {
+            next.x=s.target.x+0.45*dx/world(next.z);
+            next.x-=std::floor(next.x);
+            next.y=s.target.y+0.45*dy/world(next.z);
+        }
+        // Reposition an already packed sheet without cancelling a download.
+        if (s.view.covers(s.cache,next) || (s.cache.rotate && s.cache.count &&
+            s.cache.camera.z==next.z &&
+            std::abs(std::remainder(next.x-s.cache.camera.x,1.0)*world(next.z))<24 &&
+            std::abs((next.y-s.cache.camera.y)*world(next.z))<24)) {
+            s.target=next;
+            s.nav.redraw=true;
+            return;
+        }
+        if (!s.cache.done) return;
+    }
     trace::Scope t({"map","gps","map_position"},s.cache.parent);
     if (!p.known) t.result=ESP_ERR_NOT_FOUND;
-    s.view.mode=live?"GPS 跟随":p.known?"上次位置":"北京示例区";
+    s.view.mode=live?(s.cache.rotate?"航向跟随":"GPS 跟随"):p.known?"上次位置":"北京示例区";
     s.fix_state=mode;
     if (next.x!=s.target.x || next.y!=s.target.y) {
         s.target=next;
@@ -178,6 +268,16 @@ void tick(lv_timer_t *timer)
             app::suspend(current);
         }
         return;
+    }
+    if (s.cache.rotate && s.cache.done && !s.nav.active &&
+        (s.cache.step==Step::Memory || s.view.failed)) {
+        trace::Scope low({"map","render","map_dir_low"},s.cache.parent);
+        low.result=ESP_ERR_NO_MEM;
+        s.cache.rotate=false;
+        s.view.orient(0);
+        s.fix_state=-1;
+        s.nav.redraw=true;
+        refresh(s);
     }
     if (lv_tick_elaps(s.poll)>=250) { s.poll=lv_tick_get(); follow(s); }
     auto &c=s.cache;
@@ -215,7 +315,11 @@ void tick(lv_timer_t *timer)
         } else {
             auto op=trace::begin({"map","cache",early?(zooming?"map_early_zoom":"map_early_pan"):"map_settle"},c.parent);
             c.ahead_x=c.ahead_y=0;
-            if (!zooming && c.count && (dx || dy) && (moving || !s.follow)) {
+            if (!moving && s.follow && (s.forward_x || s.forward_y)) {
+                trace::Scope ahead({"map","gps","map_course_plan"},op.id);
+                c.ahead_x=s.forward_x;
+                c.ahead_y=s.forward_y;
+            } else if (!zooming && c.count && (dx || dy) && (moving || !s.follow)) {
                 if (std::abs(dx)>=std::abs(dy)) c.ahead_x=dx>0?1:-1;
                 else c.ahead_y=dy>0?1:-1;
             }

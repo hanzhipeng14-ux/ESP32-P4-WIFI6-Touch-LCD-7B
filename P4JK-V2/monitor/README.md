@@ -147,7 +147,7 @@ PC 和固件需一起升级。应用启动时切换 UART0 至 921600，保留引
 | cache | map_load、map_scratch、map_tile、map_pixels、map_tmp_free、map_cancel、map_free |
 | download | vec_get 底图、cva_get 中文注记。HTTP 结果按 0x50000 加状态码保存 |
 | decode / render | vec_png、cva_png、vec_bgr、cva_blend、map_open、map_show。显示耗时到 LVGL 提交，屏幕刷新单独测 |
-| ui / gps / cache | map_pan、map_pinch 按次记录，map_follow 恢复跟随，map_hit 表示本批复用瓦片。下载和取消看 map_load、map_cancel |
+| ui / gps / cache | map_pan、map_pinch 按次记录，map_browse 暂停跟随、map_follow 手动回位、map_auto_follow 移动自动回位、map_turn 航向旋转、map_course_plan 前方预取规划（执行见 map_prefetch）、map_direction / map_dir_read / map_course_up / map_north_up 方向设置与读写、map_dir_low 内存不足回退北向上，map_hit 表示本批复用瓦片。下载和取消看 map_load、map_cancel |
 | system / gps | gps_restore、gps_save、gps_status。仅设备本地 NVS 保留上次位置，串口不传坐标。采集结束以 sensor_session 为准 |
 | ui / resources | map_retry、map_alloc、close_audit、cleanup_failed。登记为会话持有，瓦片增量看 map_pixels，回收看 map_free |
 

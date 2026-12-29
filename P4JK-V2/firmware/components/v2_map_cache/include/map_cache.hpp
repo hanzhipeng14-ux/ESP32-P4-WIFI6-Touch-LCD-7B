@@ -22,7 +22,7 @@ struct Cache {
     Preview prior;
     store::Store disk;
     std::atomic<bool> touching{};
-    bool bypass{};
+    bool bypass{},rotate{};
     Style style{};
     std::atomic<int> saved{};
     std::atomic<int> active{},opening{},workers{};

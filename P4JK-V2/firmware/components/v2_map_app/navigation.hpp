@@ -21,7 +21,7 @@ struct Navigation {
     {
         return x>=0 && x<1024 && y>=44 && y<564 && !(x>=876 && y<178) && !(x>=660 && y>=490);
     }
-    bool input(int n,int x,int y,int u,int v,Camera &target,uint32_t parent)
+    bool input(int n,int x,int y,int u,int v,Camera &target,uint32_t parent,double cs,double sn)
     {
         if (!n) {
             if (!active) { blocked=false; return false; }
@@ -38,8 +38,15 @@ struct Navigation {
             cancel();
             return false;
         }
-        y-=44;
-        v-=44;
+        // Hit testing stays in screen coordinates. Undo the displayed rotation
+        // before calculating the drag vector and the pinch anchor.
+        auto unrotate=[&](int &px,int &py) {
+            int dx=px-512,dy=py-44-278;
+            px=512+int(std::round(cs*dx-sn*dy));
+            py=278+int(std::round(sn*dx+cs*dy));
+        };
+        unrotate(x,y);
+        if (n==2) unrotate(u,v);
         if (!active) { active=true; preview=target; ax=x; ay=y; }
         if (n==2) {
             int span=int(std::hypot(float(x-u),float(y-v)));

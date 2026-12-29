@@ -3,7 +3,7 @@ bool map_tab=false;
 struct MapEditor {
     maps::Key key{};
     unsigned length{};
-    bool waiting{},upper{};
+    bool waiting{},upper{},course{},direction{};
     const char *message{};
     char count[20]{},lines[2][17]{};
 };
@@ -15,6 +15,7 @@ struct MapPad {
     static constexpr int row_y(int i) { return i<16?112+i/4*76:435; }
     static constexpr int hit(int x,int y)
     {
+        if (x>=626 && x<854 && y>=17 && y<64) return 20;
         int dx=x-left;
         if (dx<0 || dx>=4*pitch || dx%pitch>=width) return -1;
         for (int i=0;i<=16;i+=4)
@@ -68,6 +69,7 @@ void enter_map()
     pad={};
     map_tab=true;
     editor={};
+    editor.course=maps::course_up(t.id());
     maps::Key saved{};
     editor.waiting=maps::saving();
     if (!editor.waiting) {
@@ -80,6 +82,8 @@ void enter_map()
 void paint_map(Painter &p)
 {
     p.section(266,27,"地图设置");
+    p.rect(626,17,228,47,12,pad.down==20?0x02839b:0x203553,0x4177a0);
+    p.text(642,29,editor.course?"方向  行驶方向向上":"方向  北向上",aqua);
     p.rect(250,78,758,427,18,0x112442,0x35516e);
     p.text(277,101,"天地图  /  矢量底图和中文注记",aqua);
     p.text(277,162,"API Key",muted);
@@ -111,7 +115,12 @@ void paint_map(Painter &p)
 }
 void map_commit(int key)
 {
-    if (key<16) {
+    if (key==20) {
+        trace::Scope t({"map","config","map_direction"});
+        t.result=maps::save_course(!editor.course,t.id());
+        editor.waiting=editor.direction=!t.result;
+        if (t.result) editor.message="保存失败，请重试";
+    } else if (key<16) {
         if (editor.length==32) editor.message="已满 32 位，请先退格";
         else {
             editor.key[editor.length++]=(editor.upper?"0123456789ABCDEF":"0123456789abcdef")[key];
@@ -147,6 +156,7 @@ void map_touch(lv_event_t *event)
     }
     if (old!=pad.down) {
         const int i=old>=0?old:pad.down;
+        if (i==20) { lv_obj_invalidate(page); return; }
         const int x=MapPad::left+i%4*MapPad::pitch+content_dx,y=MapPad::row_y(i)+top;
         lv_area_t area{x,y,x+MapPad::width-1,y+MapPad::height-1};
         lv_obj_invalidate_area(page,&area);
@@ -157,7 +167,13 @@ void poll_map()
 {
     if (editor.waiting && !maps::saving()) {
         editor.waiting=false;
-        if (!maps::saved()) { editor={}; editor.message="已保存"; }
+        const bool dir=editor.direction;
+        editor.direction=false;
+        if (!maps::saved()) {
+            if (!dir) editor={};
+            editor.course=maps::course_up(0);
+            editor.message=dir?"方向已保存，重新打开地图生效":"已保存";
+        }
         else editor.message="保存失败，请重试";
         lv_obj_invalidate(page);
     }

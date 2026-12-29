@@ -492,8 +492,9 @@ void prefetch(Cache &c,Lane *jobs,int n,Decoder &decoder,uint32_t parent)
             if (tile.top>278 || tile.top+side<=278) continue;
             step=tile.left<=0?-1:1;
         }
-        if ((step<0 && tile.left>0) || (step>0 && tile.left+side<1024) ||
-            (dy<0 && tile.top>0) || (dy>0 && tile.top+side<556)) continue;
+        const int px=c.rotate?rotation_radius-512:0,py=c.rotate?rotation_radius-278:0;
+        if ((step<0 && tile.left>-px) || (step>0 && tile.left+side<1024+px) ||
+            (dy<0 && tile.top>-py) || (dy>0 && tile.top+side<556+py)) continue;
         tile.x=(tile.x+width+step)%width;
         tile.y+=dy;
         if (tile.y<0 || tile.y>=width) continue;
@@ -784,7 +785,7 @@ esp_err_t start(Cache &c,Camera camera,bool force)
 {
     trace::Scope t({"map","core","map_plan"},c.parent);
     Tile tiles[limit];
-    int n=plan(camera,tiles),hits=0;
+    int n=plan(camera,tiles,c.rotate),hits=0;
     // Partition hits ahead of misses without copying pixel buffers.
     for (int i=0;i<n;++i) {
         int found=-1;

@@ -7,6 +7,10 @@ struct View {
     lv_image_dsc_t images[limit]{};
     lv_obj_t *marker{};
     Camera point{};
+    int bearing{};
+    double cs=1,sn=0;
+    void orient(int degrees);
+    void position(lv_obj_t *image,int x,int y);
     int heading{-1},quality{},mx{-100},my{-100};
     void locate(Camera center,int status,Camera fix,int course,uint32_t parent);
     void place(Camera center);
