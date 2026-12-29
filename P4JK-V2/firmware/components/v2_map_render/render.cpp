@@ -118,7 +118,7 @@ bool View::create(lv_event_cb_t retry,lv_event_cb_t locate)
     }
     return true;
 }
-void View::update(const Cache &c)
+void View::update(Cache &c)
 {
     int ready=c.ready;
     while (shown<ready && !failed) {
@@ -142,6 +142,24 @@ void View::update(const Cache &c)
             ++shown;
         }
     }
+    int index=c.handoff;
+    if (index>=0 && (index<shown || failed) && c.handoff.compare_exchange_strong(index,-2)) {
+        auto &s=c.slots[index];
+        trace::Scope t({"map","render","map_label_show"},c.replacement.parent);
+        auto original=s;
+        s=c.replacement;
+        c.replacement=original;
+        if (index<shown) {
+            auto &d=images[index];
+#if LV_CACHE_DEF_SIZE || LV_IMAGE_HEADER_CACHE_DEF_CNT
+            lv_image_cache_drop(&d);
+#endif
+            d.data=s.pixels;
+            lv_image_set_src(objects[index],&d);
+            lv_obj_invalidate(objects[index]);
+        } else t.result=ESP_ERR_NO_MEM;
+        c.handoff=-1;
+    }
     const bool done=c.done;
     const auto step=c.step.load();
     const char *msg="加载中";
@@ -149,7 +167,7 @@ void View::update(const Cache &c)
     case Step::Key: msg=done?"请到设置中心的地图设置检查 API Key":"正在读取配置"; break;
     case Step::Network: msg=done?"请检查无线网络":"等待无线网络"; break;
     case Step::Clock: msg=done?"时间未同步，请重试":"等待系统校时"; break;
-    case Step::Loading: msg=c.count?"加载中":"获取定位"; break;
+    case Step::Loading: msg=c.count && shown==c.count?"加载中文注记":"加载中"; break;
     case Step::Labels: msg="中文注记加载不完整"; break;
     case Step::Base: msg="底图加载失败"; break;
     case Step::Memory: msg="内存不足"; break;

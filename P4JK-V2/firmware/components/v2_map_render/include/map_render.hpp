@@ -33,7 +33,7 @@ struct View {
     bool failed{};
     char line[152]{};
     bool create(lv_event_cb_t retry,lv_event_cb_t locate);
-    void update(const Cache &cache);
+    void update(Cache &cache);
     void destroy(Cache &);
 };
 }

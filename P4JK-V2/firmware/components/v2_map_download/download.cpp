@@ -47,9 +47,11 @@ bool transport_failure(esp_http_client_handle_t h,uint32_t parent)
     return !flags && error!=ESP_ERR_NO_MEM;
 }
 }
-Download::~Download()
+Download::~Download() { close(); }
+void Download::close()
 {
     if (handle) esp_http_client_cleanup(static_cast<esp_http_client_handle_t>(handle));
+    handle=nullptr;
 }
 esp_err_t Download::get(const Tile &t,bool labels,const char *key,uint8_t *out,
                         size_t capacity,size_t &size,const std::atomic<bool> &cancel,uint32_t parent)
@@ -97,6 +99,7 @@ esp_err_t Download::get(const Tile &t,bool labels,const char *key,uint8_t *out,
         const auto e=esp_http_client_open(h,0);
         if (!e) {
             if (!reused) trace::finish(connect,ESP_OK);
+            else { trace::Scope hit({"map","https","net_keep"},parent); }
             break;
         }
         const auto id=reused?parent:connect.id;
@@ -131,6 +134,7 @@ esp_err_t Download::get(const Tile &t,bool labels,const char *key,uint8_t *out,
     }
     if (!size || !esp_http_client_is_complete_data_received(h))
         return fail(size==capacity?ESP_ERR_INVALID_SIZE:ESP_ERR_INVALID_RESPONSE,"net_read");
+    if (!esp_http_client_is_persistent_connection(h)) reset();
     return ESP_OK;
 }
 }

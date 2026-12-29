@@ -13,6 +13,10 @@ struct Cache {
     static constexpr int capacity=48;
     Slot slots[capacity]{};
     int retained{};
+    // 0 stopped, 1 handling a batch, 2 idle with reusable HTTPS sessions.
+    std::atomic<int> service{},handoff{-1};
+    std::atomic<bool> shutdown{};
+    Slot replacement{};
     std::atomic<int> ready{},count{};
     std::atomic<bool> cancel{},done{true};
     std::atomic<Step> step{Step::Key};

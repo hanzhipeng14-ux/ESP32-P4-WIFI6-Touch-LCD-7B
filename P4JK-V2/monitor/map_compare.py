@@ -37,7 +37,29 @@ def summarize(db, boot):
         data=[r[key] for r in frames if r.get("scene",[0])[0]==3]
         if data:
             out.append(f"{key} 地图场景峰值 {max(v[0] for v in data)} B 最大连续块最低值 {min(v[2] for v in data)} B")
-    for name in ("map_fast","map_fast_free","map_cpu1","map_cpu1_end","vec_png","cva_png",
+    opens=actions("map_open")
+    shows=actions("map_show")
+    if opens and shows:
+        start=opens[0][0]
+        first=min((b for a,b,_ in shows if a>=start),default=None)
+        if first is not None:
+            out.append(f"首次打开至首条底图提交记录 {(first-start)/1e6:.2f} s")
+    visible=[]
+    for a,b,_ in loads:
+        ends=[e for t,e,_ in actions("map_labels") if a<=t<=e<=b]
+        if ends:
+            visible.append(max(ends)-a)
+    if visible:
+        out.append(f"加载开始至可视区注记完成 {len(visible)}批 中位 {median(visible)/1e6:.2f} s")
+    for name in ("net_lane1","net_lane2","net_lane3"):
+        downloads=actions(name)
+        total=sum(n for _,_,n in downloads)
+        elapsed=sum(b-a for a,b,_ in downloads)
+        if elapsed:
+            out.append(f"{name} {len(downloads)} 张 {total} B 有效速率 {total*1e6/1024/elapsed:.1f} KiB/s")
+    for name in ("map_first","map_bases","map_labels","map_prefetch","net_connect","net_keep",
+                 "net_close","net_retry1","net_retry2","vec_retry","cva_retry","net_lane1","net_lane2",
+                 "net_lane3","map_fast","map_fast_free","map_cpu1","map_cpu1_end","vec_png","cva_png",
                  "vec_bgr","cva_blend","map_ppa","map_ppa_fail","map_pack","map_scale","map_ppa_free"):
         durations=[b-a for a,b,_ in actions(name)]
         failures=sum(1 for k,a,b,e,n in ops if k==name and e)

@@ -54,6 +54,14 @@ class Operations(unittest.TestCase):
             self.assertEqual(row["parent"],50)
             self.assertIn(expected,result_label(row))
 
+    def test_download_lane_bytes(self):
+        self.h.ingest([line(i, app="map", module="download",action=f"net_lane{i}",
+                            remaining=1024 if i<3 else -1,result=0 if i<3 else 263,
+                            start=i*1000000,end=(i+1)*1000000) for i in range(1,4)])
+        session=self.h.sessions()[0]
+        self.assertIn("1.0 KiB/s", result_label(next(self.h.events(session))))
+        self.assertEqual([r["seq"] for r in self.h.events(session,failed=True)],[3])
+
     def test_map_memory(self):
         self.h.ingest([line(i,app="map",module="resources",action=action,remaining=n,result=e)
                        for i,(action,n,e) in enumerate([("map_peak",3932160,0),

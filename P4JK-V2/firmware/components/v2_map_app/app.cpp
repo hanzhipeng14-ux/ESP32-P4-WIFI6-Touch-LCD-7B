@@ -135,7 +135,7 @@ void tick(lv_timer_t *timer)
 {
     auto &s=*static_cast<Session *>(lv_timer_get_user_data(timer));
     if (s.paused || s.restart) {
-        if (!s.cache.done) {
+        if (!s.cache.done || s.cache.service) {
             if (s.restart && s.view.line[0]) {
                 lv_label_set_text_static(s.view.info,"正在停止上次加载");
                 s.view.line[0]=0;
@@ -208,16 +208,17 @@ esp_err_t pause(app::Id,void *)
     }
     s->paused=true;
     s->restart=false;
+    s->cache.shutdown=true;
     s->cache.cancel=true;
     stop_gps(*s);
     if (s->view.page) lv_obj_add_flag(s->view.page,LV_OBJ_FLAG_HIDDEN);
-    if (s->cache.done) discard(*s);
+    if (s->cache.done && !s->cache.service) discard(*s);
     return ESP_OK;
 }
 esp_err_t restore(app::Id,void *)
 {
     auto &s=*session();
-    if (!s.cache.done) {
+    if (!s.cache.done || s.cache.service) {
         s.paused=false;
         if (s.view.page) lv_obj_remove_flag(s.view.page,LV_OBJ_FLAG_HIDDEN);
         s.restart=true;
@@ -229,7 +230,7 @@ esp_err_t restore(app::Id,void *)
 esp_err_t stop(app::Id id,void *p)
 {
     pause(id,p);
-    return session() && !session()->cache.done ? ESP_ERR_INVALID_STATE : ESP_OK;
+    return session() && (!session()->cache.done || session()->cache.service) ? ESP_ERR_INVALID_STATE : ESP_OK;
 }
 }
 bool owns(uint64_t id) { return id && current==id; }

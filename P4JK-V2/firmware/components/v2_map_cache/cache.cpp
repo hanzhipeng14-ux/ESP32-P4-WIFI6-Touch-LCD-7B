@@ -11,6 +11,8 @@
 #include "freertos/task.h"
 #include "freertos/idf_additions.h"
 #include <ctime>
+#include <cstring>
+#include <cstdlib>
 namespace v2::maps {
 namespace {
 constexpr size_t bytes=side*side*3;
@@ -115,18 +117,283 @@ struct Decoder {
         task=nullptr;
     }
 };
-esp_err_t layer(Cache &c,Slot &slot,Download &net,const Key &key,uint8_t *tmp,bool label,Decoder &decoder)
-{
-    size_t size=0;
+struct Pool {
+    Download clients[3];
+    wifi::Demand token{};
+    bool acquired{};
+    char ip[16]{},ssid[33]{};
+    void trim(int keep,uint32_t parent)
     {
-        trace::Scope t({"map","download",label?"cva_get":"vec_get"},slot.parent);
-        t.result=net.get(slot.tile,label,key,tmp,input_limit,size,c.cancel,t.id());
-        if (t.result) return t.result;
+        for (int i=keep;i<3;++i) if (clients[i].handle) {
+            trace::Scope close({"map","https","net_close"},parent);
+            clients[i].close();
+        }
+        if (!keep && acquired) {
+            trace::Scope t({"map","wifi","map_release"},parent);
+            wifi::release(token);
+            acquired=false;
+        }
+    }
+    bool online() const
+    {
+        auto r=wifi::view(0);
+        return r.ip[0] && !strcmp(r.ip,ip) && !strcmp(r.connected,ssid);
+    }
+};
+
+// Each lane owns one client and one response buffer. Only the coordinator
+// allocates pixels and sends jobs to the single CPU1 decoder.
+struct Lane {
+    Download *net{};
+    Cache *cache{};
+    const char *key{};
+    uint8_t *tmp{};
+    TaskHandle_t task{};
+    std::atomic<int> state{}; // idle, request, response, stop, stopped
+    Tile tile{};
+    int index{},number{};
+    bool label{};
+    size_t size{};
+    uint32_t parent{};
+    esp_err_t result{};
+    void request()
+    {
+        auto lane=trace::begin({"map","download",number==0?"net_lane1":number==1?"net_lane2":"net_lane3"},parent);
+        auto get=[&]() {
+            trace::Scope t({"map","download",label?"cva_get":"vec_get"},lane.id);
+            auto err=net->get(tile,label,key,tmp,input_limit,size,cache->cancel,t.id());
+            t.result=err;
+            return err;
+        };
+        const bool warm=net->handle;
+        result=get();
+        if (!cache->cancel && (result==ESP_ERR_TIMEOUT ||
+            (result>=0x50000+500 && result<0x50000+600) ||
+            (warm && result==ESP_ERR_INVALID_RESPONSE))) {
+            trace::Scope retry({"map","download",label?"cva_retry":"vec_retry"},lane.id);
+            net->close();
+            result=retry.result=get();
+        }
+        trace::finish(lane,result,result?-1:int(size));
+    }
+    static void loop(void *arg)
+    {
+        auto &l=*static_cast<Lane *>(arg);
+        for (;;) {
+            ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
+            if (l.state==3) break;
+            if (l.state!=1) continue;
+            l.request();
+            l.state=2;
+        }
+        l.state=4;
+        vTaskDeleteWithCaps(nullptr);
+    }
+    void submit()
+    {
+        if (!task) { request(); state=2; return; }
+        state=1;
+        xTaskNotifyGive(task);
+    }
+    void close()
+    {
+        if (task) {
+            state=3;
+            xTaskNotifyGive(task);
+            while (state!=4) vTaskDelay(1);
+        }
+        cache->memory.drop(tmp,work);
+    }
+};
+int lanes(Cache &c,Pool &pool,Lane *jobs,const Key &key,int wanted,uint32_t parent)
+{
+    int n=0;
+    for (;n<wanted && n<3;++n) {
+        if (n && (heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<(144+n*48)*1024u ||
+            heap_caps_get_free_size(MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL)<(112+n*48)*1024u ||
+            !c.memory.room(work+bytes))) break;
+        auto &l=jobs[n];
+        l.cache=&c;
+        l.number=n;
+        l.net=&pool.clients[n];
+        l.key=key;
+        l.tmp=allocate(c,work);
+        if (!l.tmp) break;
+        if (xTaskCreatePinnedToCoreWithCaps(Lane::loop,"tdt_http",12288,&l,2,&l.task,0,
+                MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)!=pdPASS) {
+            l.task=nullptr;
+            if (!n) return 1;
+            l.close();
+            break;
+        }
+    }
+    if (n<wanted && n<3) pool.trim(n?n:1,parent);
+    return n;
+}
+
+// Publish ready bases in completion order. Labels use a single copy-on-write
+// slot. The UI acknowledges the exchange before the loader recycles old pixels.
+esp_err_t publish(Cache &c,Lane &l,Decoder &decoder,uint32_t parent)
+{
+    if (l.result) return l.result;
+    Slot out{};
+    out.parent=parent;
+    out.tile=l.tile;
+    {
+        trace::Scope alloc({"map","cache","map_pixels"},parent);
+        out.pixels=allocate(c,bytes);
+        if (!out.pixels) return alloc.result=ESP_ERR_NO_MEM;
+    }
+    if (l.label) memcpy(out.pixels,c.slots[l.index].pixels,bytes);
+    auto err=decoder.run(out,l.tmp,l.size,l.label);
+    if (!err && !c.cancel) {
+        if (!l.label) {
+            int at=c.ready;
+            c.slots[at]=out;
+            c.ready=at+1;
+            return ESP_OK;
+        }
+        out.complete=true;
+        c.replacement=out;
+        c.handoff=l.index;
+        while (c.handoff!=-1) {
+            int expected=l.index;
+            if (c.cancel && c.handoff.compare_exchange_strong(expected,-1)) {
+                err=ESP_ERR_INVALID_STATE;
+                break;
+            }
+            vTaskDelay(1);
+        }
+        out=c.replacement;
+        c.replacement={};
+    }
+    c.memory.drop(out.pixels,bytes);
+    return err;
+}
+
+esp_err_t phase(Cache &c,Lane *jobs,int n,Decoder &decoder,bool label,uint32_t parent,trace::Operation *first=nullptr)
+{
+    trace::Scope stage({"map","cache",label?"map_labels":"map_bases"},parent);
+    const int count=label?c.ready.load():c.count.load();
+    int next=label?0:c.ready.load(),busy=0;
+    esp_err_t error=ESP_OK;
+    trace::Operation ops[3]{};
+    while (busy || (!c.cancel && next<count)) {
+        bool progressed=false;
+        for (int i=0;i<n;++i) {
+            auto &l=jobs[i];
+            if (l.state==2) {
+                auto e=c.cancel?ESP_ERR_INVALID_STATE:publish(c,l,decoder,ops[i].id);
+                if (first && first->id && c.ready) trace::finish(*first,ESP_OK);
+                trace::finish(ops[i],e);
+                if (e && (!error || e==ESP_ERR_NO_MEM)) error=e;
+                l.state=0;
+                --busy;
+                progressed=true;
+            }
+            if (l.state!=0 || c.cancel) continue;
+            while (label && next<count && c.slots[next].complete) ++next;
+            if (next>=count) continue;
+            ops[i]=trace::begin({"map","cache",label?"map_label_tile":"map_tile"},stage.id());
+            l.parent=ops[i].id;
+            l.index=next++;
+            l.tile=c.slots[l.index].tile;
+            l.label=label;
+            l.submit();
+            ++busy;
+            progressed=true;
+        }
+        if (!progressed && busy) vTaskDelay(1);
+    }
+    if (first && first->id) trace::finish(*first,c.cancel?ESP_ERR_INVALID_STATE:error);
+    return stage.result=c.cancel?ESP_ERR_INVALID_STATE:error;
+}
+
+// Optional one base on either side of the visible center row. Never displace
+// visible pixels, open another connection, or fetch labels speculatively.
+void prefetch(Cache &c,Lane *jobs,int n,Decoder &decoder,uint32_t parent)
+{
+    int count=c.count;
+    if (c.cancel || !count || count!=c.ready || c.retained+count>=Cache::capacity) return;
+    int edge[2]={0,0},row=0;
+    for (int i=1;i<count;++i) {
+        auto &tile=c.slots[i].tile;
+        if (tile.left<c.slots[edge[0]].tile.left) edge[0]=i;
+        if (tile.left>c.slots[edge[1]].tile.left) edge[1]=i;
+        if (std::abs(tile.top-150)<std::abs(c.slots[row].tile.top-150)) row=i;
+    }
+    int active=0;
+    for (int i=0;i<2 && active<n && count+c.retained+active<Cache::capacity;++i) {
+        if (c.cancel || !c.memory.room((active+1)*bytes)) break;
+        Tile tile=c.slots[row].tile;
+        int width=1<<tile.z;
+        tile.x=(c.slots[edge[i]].tile.x+width+(i?1:-1))%width;
+        bool cached=false;
+        for (int j=count;j<count+c.retained;++j) {
+            auto &old=c.slots[j].tile;
+            if (old.z==tile.z && old.x==tile.x && old.y==tile.y) cached=true;
+        }
+        if (cached || !jobs[active].net->handle) continue;
+        auto &l=jobs[active++];
+        l.tile=tile;
+        l.label=false;
+        l.parent=parent;
+        l.submit();
+    }
+    for (int i=0;i<active;++i) {
+        auto &l=jobs[i];
+        while (l.state!=2) vTaskDelay(1);
+        if (!c.cancel && !l.result) {
+            Slot s{};
+            s.tile=l.tile;
+            s.parent=parent;
+            s.pixels=c.memory.take(bytes);
+            if (s.pixels) {
+                if (!decoder.run(s,l.tmp,l.size,false)) c.slots[count+c.retained++]=s;
+                else c.memory.drop(s.pixels,bytes);
+            }
+        }
+        l.state=0;
+    }
+}
+
+esp_err_t load_tiles(Cache &c,const Key &key,uint32_t parent,Pool &pool,int count)
+{
+    Lane jobs[3]{};
+    int n=0,missing=count-c.ready;
+    for (int i=0;i<c.ready;++i) if (!c.slots[i].complete) ++missing;
+    {
+        trace::Scope alloc({"map","cache","map_scratch"},parent);
+        n=lanes(c,pool,jobs,key,missing,alloc.id());
+        if (!n) { c.step=Step::Memory; return alloc.result=ESP_ERR_NO_MEM; }
+    }
+    c.memory.acquire_fast(parent);
+    Decoder decoder(c);
+    decoder.open(parent);
+    if (n==1 && missing>1) { trace::Scope single({"map","cache","map_single"},parent); }
+    auto first=trace::begin({"map","cache","map_first"},parent);
+    if (c.ready) trace::finish(first,ESP_OK);
+    auto base=phase(c,jobs,n,decoder,false,parent,&first);
+    esp_err_t labels=ESP_OK;
+    if (!c.cancel && c.ready) labels=phase(c,jobs,n,decoder,true,parent);
+    if (!base && !labels && !c.cancel && !c.shutdown) {
+        trace::Scope t({"map","cache","map_prefetch"},parent);
+        prefetch(c,jobs,n,decoder,t.id());
+        if (c.cancel) t.result=ESP_ERR_INVALID_STATE;
+    }
+    decoder.close(parent);
+    {
+        trace::Scope t({"map","cache","map_tmp_free"},parent);
+        for (int i=0;i<n;++i) jobs[i].close();
+        c.memory.release_fast(parent);
     }
     if (c.cancel) return ESP_ERR_INVALID_STATE;
-    return decoder.run(slot,tmp,size,label);
+    auto error=base?base:labels;
+    c.step=error==ESP_ERR_NO_MEM?Step::Memory:base?Step::Base:labels?Step::Labels:Step::Complete;
+    return error;
 }
-esp_err_t fetch(Cache &c,const Key &key,uint32_t parent)
+
+esp_err_t fetch(Cache &c,const Key &key,uint32_t parent,Pool &pool)
 {
     c.step=Step::Network;
     {
@@ -150,92 +417,61 @@ esp_err_t fetch(Cache &c,const Key &key,uint32_t parent)
     const int count=c.count;
     if (c.cancel) return ESP_ERR_INVALID_STATE;
     c.step=Step::Loading;
-    uint8_t *tmp;
-    {
-        trace::Scope t({"map","cache","map_scratch"},parent);
-        tmp=allocate(c,work);
-        if (!tmp) { c.step=Step::Memory; return t.result=ESP_ERR_NO_MEM; }
-    }
-    c.memory.acquire_fast(parent);
-    Decoder decoder(c);
-    decoder.open(parent);
-    Download net{};
-    esp_err_t error=ESP_OK;
-    bool labels=true;
-    for (int i=c.ready;i<count && !c.cancel;++i) {
-        trace::Scope t({"map","cache","map_tile"},parent);
-        auto &slot=c.slots[i];
-        slot.parent=t.id();
-        {
-            trace::Scope alloc({"map","cache","map_pixels"},slot.parent);
-            slot.pixels=allocate(c,bytes);
-            if (!slot.pixels) { c.step=Step::Memory; error=t.result=alloc.result=ESP_ERR_NO_MEM; break; }
-        }
-        auto e=layer(c,slot,net,key,tmp,false,decoder);
-        if (e) {
-            c.memory.drop(slot.pixels,bytes);
-            c.step=Step::Base;
-            error=t.result=e;
-            break;
-        }
-        if (!c.cancel) {
-            e=layer(c,slot,net,key,tmp,true,decoder);
-            if (!c.cancel && (e==ESP_ERR_TIMEOUT ||
-                              (e>=0x50000+500 && e<0x50000+600))) {
-                trace::Scope retry({"map","download","cva_retry"},slot.parent);
-                e=retry.result=layer(c,slot,net,key,tmp,true,decoder);
-            }
-            if (e) {
-                error=t.result=e;
-                labels=false; // Preserve readable base tiles when annotation service fails.
-            }
-        }
-        slot.complete=!e && !c.cancel;
-        c.ready=i+1;
-        vTaskDelay(1);
-    }
-    decoder.close(parent);
-    {
-        trace::Scope t({"map","cache","map_tmp_free"},parent);
-        c.memory.drop(tmp,work);
-        c.memory.release_fast(parent);
-    }
-    if (c.cancel) return ESP_ERR_INVALID_STATE;
-    if (c.ready==count) c.step=labels?Step::Complete:Step::Labels;
-    return error;
+    auto radio=wifi::view(0);
+    memcpy(pool.ip,radio.ip,sizeof pool.ip);
+    memcpy(pool.ssid,radio.connected,sizeof pool.ssid);
+    return load_tiles(c,key,parent,pool,count);
 }
-esp_err_t run(Cache &c,uint32_t parent)
+esp_err_t run(Cache &c,uint32_t parent,Pool &pool)
 {
     Key key{};
     auto err=load(key,parent);
     if (err || c.cancel) return err?err:ESP_ERR_INVALID_STATE;
-    wifi::Demand token{};
+    if (pool.acquired && !pool.online()) pool.trim(0,parent);
     c.step=Step::Network;
-    {
+    if (!pool.acquired) {
         trace::Scope t({"map","wifi","map_acquire"},parent);
-        err=t.result=wifi::acquire(token);
+        err=t.result=wifi::acquire(pool.token);
+        if (err) return err;
+        pool.acquired=true;
     }
-    if (err) return err;
-    err=fetch(c,key,parent);
-    {
-        trace::Scope t({"map","wifi","map_release"},parent);
-        wifi::release(token);
-    }
-    return err;
+    return fetch(c,key,parent,pool);
 }
 void worker(void *arg)
 {
     auto &c=*static_cast<Cache *>(arg);
-    {
-        trace::Scope t({"map","cache","map_load"},c.parent);
-        c.result=t.result=run(c,t.id());
-        if (c.cancel) {
-            c.step=Step::Cancelled;
-            trace::Scope stop({"map","cache","map_cancel"},t.id());
+    Pool pool{};
+    for (;;) {
+        {
+            trace::Scope t({"map","cache","map_load"},c.parent);
+            c.result=t.result=run(c,t.id(),pool);
+            if (c.cancel) {
+                c.step=Step::Cancelled;
+                trace::Scope stop({"map","cache","map_cancel"},t.id());
+            }
+        }
+        c.service=2;
+        c.done=true;
+        const auto since=esp_timer_get_time();
+        int checks=0;
+        while (c.service==2) {
+            auto age=esp_timer_get_time()-since;
+            if (c.shutdown || age>=120000000 || !pool.acquired ||
+                (!pool.clients[0].handle && !pool.clients[1].handle && !pool.clients[2].handle) ||
+                (!(checks++%10) && (!pool.online() ||
+                 heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<96*1024))) {
+                pool.trim(0,c.parent);
+                int idle=2;
+                if (c.service.compare_exchange_strong(idle,0)) {
+                    vTaskDeleteWithCaps(nullptr);
+                    return;
+                }
+                break;
+            }
+            if (age>=30000000) pool.trim(1,c.parent);
+            vTaskDelay(pdMS_TO_TICKS(30));
         }
     }
-    c.done=true;
-    vTaskDeleteWithCaps(nullptr);
 }
 }
 esp_err_t start(Cache &c,Camera camera,bool force)
@@ -248,7 +484,7 @@ esp_err_t start(Cache &c,Camera camera,bool force)
         int found=-1;
         if (!force) for (int j=hits;j<c.count.load()+c.retained;++j) {
             auto &s=c.slots[j];
-            if (s.complete && s.tile.z==camera.z && s.tile.x==tiles[i].x && s.tile.y==tiles[i].y) {
+            if (s.pixels && s.tile.z==camera.z && s.tile.x==tiles[i].x && s.tile.y==tiles[i].y) {
                 found=j;
                 break;
             }
@@ -266,7 +502,7 @@ esp_err_t start(Cache &c,Camera camera,bool force)
     for (int i=hits;i<Cache::capacity;++i) {
         auto &old=c.slots[i];
         if (!old.pixels) continue;
-        if (force || !old.complete || n+keep>=Cache::capacity)
+        if (force || n+keep>=Cache::capacity)
             c.memory.drop(old.pixels,bytes);
         else c.slots[hits+keep++]=old;
     }
@@ -283,12 +519,16 @@ esp_err_t start(Cache &c,Camera camera,bool force)
     while (c.retained && !c.memory.room((n-hits)*bytes+work)) evict(c);
     c.result=ESP_OK;
     c.cancel=false;
-    if (hits==n) { c.step=Step::Complete; return ESP_OK; }
+    bool complete=hits==n;
+    for (int i=0;i<hits;++i) complete=complete && c.slots[i].complete;
+    if (complete) { c.step=Step::Complete; return ESP_OK; }
     c.step=Step::Key;
     c.done=false;
+    if (c.service.exchange(1)==2) return ESP_OK;
     if (xTaskCreatePinnedToCoreWithCaps(worker,"map_load",12288,&c,2,nullptr,0,
             MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)==pdPASS) return ESP_OK;
     c.step=Step::Memory;
+    c.service=0;
     c.done=true;
     return t.result=c.result=ESP_ERR_NO_MEM;
 }

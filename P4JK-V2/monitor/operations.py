@@ -15,7 +15,10 @@ NAMES = dict(net_connect="地图建立连接", net_retry1="地图重新连接 1"
              home_map="桌面打开地图", map_settings="地图设置", map_submit="提交地图配置",
              map_key_save="保存地图密钥", map_key_read="读取地图密钥", map_leave="退出地图设置",
              map_discard="放弃未保存的输入", map_open="创建地图视图", map_alloc="登记地图资源",
-             map_decode="地图解码任务", map_cpu1="启动 CPU1 解码", map_cpu1_end="停止 CPU1 解码",
+             net_lane1="地图线路 1", net_lane2="地图线路 2", net_lane3="地图线路 3",
+             map_prefetch="周边底图预载", map_single="单路降级", net_keep="复用地图连接", net_close="关闭地图连接", vec_retry="重试底图",
+             map_first="首张底图就绪", map_bases="底图阶段", map_labels="注记阶段", map_label_tile="处理单张注记",
+             map_label_show="提交中文注记", map_decode="地图解码任务", map_cpu1="启动 CPU1 解码", map_cpu1_end="停止 CPU1 解码",
              map_fast="申请解码内存", map_fast_free="归还解码内存", map_ppa="注册地图加速",
              map_scale="硬件缩放预览", map_ppa_fail="硬件拼接回退", map_ppa_free="释放地图加速",
              map_sheet_hit="复用拖动画布", map_canvas="申请地图画布", map_pack="拼接地图瓦片", map_sheet="启用拖动画布",
@@ -128,7 +131,7 @@ class History:
                 sql += f" AND {key}=?"
                 params.append(value)
         if failed:
-            sql += " AND (result<>0 OR (remaining>0 AND action NOT IN ('cva_blend','map_peak')))"
+            sql += " AND (result<>0 OR (remaining>0 AND action NOT IN ('cva_blend','map_peak','net_lane1','net_lane2','net_lane3')))"
         if recent:
             sql = "SELECT * FROM (" + sql + " ORDER BY seq DESC LIMIT 200)"
         order = " ORDER BY start DESC,seq DESC" if newest else " ORDER BY start,seq"
@@ -136,6 +139,10 @@ class History:
 
 
 def result_label(row):
+    if row["action"] in ("net_lane1","net_lane2","net_lane3") and not row["result"]:
+        size=row["remaining"]
+        dt=row["end"]-row["start"]
+        return f"{size:,} B · {size*1e6/1024/dt:.1f} KiB/s" if dt else f"{size:,} B"
     if row["action"] in ("map_peak","map_left"):
         return f"{row['remaining']:,} B"
     if row["action"]=="cva_blend" and not row["result"]:
@@ -314,7 +321,7 @@ def launch():
                     break
                 r = current
                 count += 1
-                residual = -1 if r["action"] in ("cva_blend","map_peak") else r["remaining"]
+                residual = -1 if r["action"] in ("cva_blend","map_peak","net_lane1","net_lane2","net_lane3") else r["remaining"]
                 tag = "fail" if r["result"] or residual>0 else "audit" if residual==0 else ""
                 last = table.insert("", "end", tags=(tag,), values=(
                     "%.3f"%(r["start"]/1e6), r["id"], r["parent"] or "—", r["app"], r["module"],

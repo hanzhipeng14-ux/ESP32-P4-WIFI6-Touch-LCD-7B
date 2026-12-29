@@ -174,3 +174,9 @@ map_canvas 申请画布，map_pack 分片拼接，map_sheet 启用，map_sheet_h
 map_fast、map_fast_free 对应每批 96 KiB 内部 RAM 解压工作区，按申请时可用 RAM 和 DMA 设门槛，失败沿用 PSRAM。map_cpu1、map_cpu1_end 对应临时 CPU1 任务启动和停止交接。实际解码与合成看 vec_png、cva_png、vec_bgr、cva_blend。任务栈 8 KiB 不计入 PSRAM 缓冲峰值。任务停止交接后检查明细中 map_decode 是否退出。
 
 map_ppa、map_ppa_free 是独立 SRM 客户端注册和注销。map_pack 记录每张拼接，map_ppa_fail 为拼接回退，map_scale 为硬件缩放尝试。无事件可能是画布未就绪、裁剪越界、未触发或记录缺失。回放仍用 map_compare.py，采样窗 CPU 峰值不能替代每任务占用。
+
+### 地图多路下载和分层显示
+
+- 同时最多三个 HTTPS 客户端。net_lane1、net_lane2、net_lane3 成功时 remaining 记录响应正文大小，PC 按整次请求耗时计算有效速率，包含连接和重试。net_keep 指复用 HTTP 客户端发送请求，不能单独证明服务器维持了原 TCP 连接。net_close 表示会话池主动清理。空闲约 30 秒保留第一路，约 120 秒关闭，网络变化、挂起和内存紧张可提前关闭。无线需求在连接清理后释放。连接池空闲期间协调任务保留 12 KiB 栈。
+- map_first 从底图调度开始计到首张可用（含缓存），不含联网和校时。map_bases、map_labels 分别计两阶段，map_show、map_label_show 是 LVGL 提交。map_prefetch 在可视区完成后尝试最多两张相邻底图。map_load 含预取，和旧版总耗时口径有差别。首屏速度另核对进入地图到首次 map_show 的时间差。
+- 实机测试冷启动、连续拖动、快速缩放、断网恢复、挂起和退出。检查线路数、连接重建、地图底图先出现、注记逐张补全、map_left 与 close_audit。完整观测空闲回收需另留连续 120 秒无新批次。序号缺失时不作完整验收。
