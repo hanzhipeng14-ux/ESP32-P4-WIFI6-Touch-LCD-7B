@@ -7,6 +7,7 @@
 #include "esp_attr.h"
 #include "esp_cpu.h"
 #include "esp_log.h"
+#include "esp_private/systimer.h"
 #include "soc/soc.h"
 #include "soc/systimer_reg.h"
 #include "soc/interrupt_core1_reg.h"
@@ -18,10 +19,44 @@
 namespace v2::monitor::probe {
 namespace {
 constexpr unsigned limit = 6;
+static_assert(SYSTIMER_ALARM_OS_TICK_CORE1==1 && SYSTIMER_COUNTER_OS_TICK==1);
+constexpr uint32_t alarm1=SYSTIMER_TARGET1_INT_ENA;
+constexpr uint32_t other_alarms=SYSTIMER_TARGET0_INT_ENA|SYSTIMER_TARGET2_INT_ENA;
+constexpr bool missing_tick_irq(uint32_t ena,uint32_t raw,uint32_t status)
+{
+    return (ena & (other_alarms|alarm1))==other_alarms &&
+           (raw & SYSTIMER_TARGET1_INT_RAW) && !(status & SYSTIMER_TARGET1_INT_ST);
+}
+static_assert(missing_tick_irq(5,2,0) && !missing_tick_irq(7,2,0) &&
+              !missing_tick_irq(5,0,0) && !missing_tick_irq(5,2,2) &&
+              !missing_tick_irq(1,2,0));
 struct Point {
     uint32_t us, ticks[2], visits[2], idle[2];
     uint32_t timer[9], local[11];
 };
+
+// Called once from the main task, after both schedulers and esp_timer have
+// started. Leave the pending bit intact for the normal FreeRTOS tick ISR.
+bool restore_tick_irq(const Point &p)
+{
+    constexpr uint32_t running=SYSTIMER_TIMER_UNIT1_WORK_EN|SYSTIMER_TARGET1_WORK_EN;
+    constexpr uint32_t mode=SYSTIMER_TARGET1_TIMER_UNIT_SEL|SYSTIMER_TARGET1_PERIOD_MODE;
+    const uint32_t period=uint32_t(systimer_us_to_ticks(1000000UL/configTICK_RATE_HZ));
+    if (!period || period>SYSTIMER_TARGET1_PERIOD || (p.timer[0]&running)!=running ||
+        (p.timer[2]&(mode|SYSTIMER_TARGET1_PERIOD))!=(mode|period) ||
+        // Limit this workaround to the CPU1 route observed on the failing P4.
+        (p.timer[7]&63u)!=17 || !missing_tick_irq(p.timer[4],p.timer[5],p.timer[6]))
+        return false;
+
+    // Recheck the live peripheral. No hard-coded enable word or repeated feed.
+    const uint32_t before=REG_READ(SYSTIMER_INT_ENA_REG);
+    if (before!=p.timer[4] || !missing_tick_irq(before,REG_READ(SYSTIMER_INT_RAW_REG),
+                                               REG_READ(SYSTIMER_INT_ST_REG))) return false;
+    REG_SET_BIT(SYSTIMER_INT_ENA_REG,SYSTIMER_TARGET1_INT_ENA);
+    const uint32_t after=REG_READ(SYSTIMER_INT_ENA_REG);
+    ESP_LOGW("probe","CPU1 Tick enable %08x -> %08x",unsigned(before),unsigned(after));
+    return true;
+}
 struct Record {
     uint64_t id;
     uint32_t mask, count;
@@ -167,7 +202,7 @@ void sample(int64_t now, const uint32_t *idle)
     }
     Point &p = retained.points[retained.count];
     p.us = uint32_t(now);
-    // Read the already latched counter only. No UPDATE, alarm clear or interrupt writes.
+    // Preserve the original snapshot before any startup correction.
     p.timer[0]=REG_READ(SYSTIMER_CONF_REG);
     p.timer[1]=REG_READ(SYSTIMER_UNIT1_VALUE_LO_REG);
     p.timer[2]=REG_READ(SYSTIMER_TARGET1_CONF_REG);
@@ -187,6 +222,14 @@ void sample(int64_t now, const uint32_t *idle)
     }
     ++retained.count;
     __atomic_store_n(&retained.seal,checksum(retained),__ATOMIC_RELEASE);
+    static bool attempted=false;
+    if (retained.count==1 && retained.mask==15 && !p.ticks[1])
+        attempted=restore_tick_irq(p);
+    if (retained.count==2 && attempted) {
+        const bool recovered=(p.timer[4]&alarm1) && p.ticks[0] && p.ticks[1];
+        if (!recovered) ESP_LOGE("probe","CPU1 Tick not restored, watchdog unchanged");
+        else ESP_LOGI("probe","CPU1 Tick resumed: %u",unsigned(p.ticks[1]));
+    }
     if (retained.count == 2 && retained.mask == 15) {
         const auto state = __atomic_load_n(&guard_state,__ATOMIC_ACQUIRE);
         ESP_LOGI("probe","CPU1 WFI guard: %s, ticks=%u/%u",
