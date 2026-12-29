@@ -10,6 +10,7 @@ struct DisplayStats {
     uint32_t handlers, handler_us, touches, touch_us;
 };
 bool monitoring_display();
+int last_display_hz();
 void monitor_display(bool on);
 void record_touch(uint32_t elapsed);
 DisplayStats display_stats();

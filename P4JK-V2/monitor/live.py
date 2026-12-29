@@ -99,7 +99,7 @@ def condition(s):
         return None, "旧数据 · 条件未知"
     layout,radio = s["scene"]
     mode,flags,_ = s["monitor"]
-    if layout != 1:
+    if layout not in (1,4):
         return None, "未识别的显示场景"
     if not radio:
         return None, SCENES[0]
@@ -110,7 +110,7 @@ def condition(s):
     if "display" not in s or s["display"][8] < 0 or not s["display"][7]:
         return None, "绘制缓冲配置缺测"
     size,ext = s["display"][7:]
-    label = f"{SCENES[radio]} · {('普通','明细')[mode-1]} · 诊断页 1024×600 RGB888 180° · "
+    label = f"{SCENES[radio]} · {('普通','明细')[mode-1]} · {'桌面' if layout == 4 else '诊断页'} 1024×600 RGB888 180° · "
     return (layout,radio,mode,size,ext), label + f"{'PSRAM' if ext else '内部'} {size} B"
 
 

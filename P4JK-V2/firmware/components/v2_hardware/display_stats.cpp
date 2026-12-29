@@ -10,6 +10,7 @@
 namespace {
 portMUX_TYPE gate = portMUX_INITIALIZER_UNLOCKED;
 uint32_t pulses;
+std::atomic<int> latest_hz{-1};
 std::atomic<unsigned> active{0};
 static_assert(std::atomic<unsigned>::is_always_lock_free);
 bool connected;
@@ -115,6 +116,7 @@ extern "C" uint32_t __wrap_lv_timer_handler(void)
 }
 
 namespace v2 {
+int last_display_hz() { return latest_hz.load(); }
 bool monitoring_display() { return active.load(std::memory_order_relaxed); }
 
 void monitor_display(bool on)
@@ -157,6 +159,8 @@ DisplayStats display_stats()
     totals.bytes = out.bytes;
     totals.external = out.external;
     portEXIT_CRITICAL(&gate);
+    latest_hz.store(monitoring_display() && out.syncs >= 0 && out.elapsed_us >= 100000 ?
+        int((int64_t(out.syncs)*1000000 + out.elapsed_us/2)/out.elapsed_us) : -1);
     return out;
 }
 }

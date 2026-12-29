@@ -6,4 +6,5 @@ namespace v2::taskmgr {
 esp_err_t home(uint32_t parent);
 esp_err_t open(uint32_t parent);
 esp_err_t shutdown();
+esp_err_t launch(uint32_t parent);
 }

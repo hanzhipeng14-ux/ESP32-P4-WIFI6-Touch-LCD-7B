@@ -3,16 +3,21 @@
 #include <atomic>
 #include "v2_wifi.hpp"
 #include "wifi_page.hpp"
+#include "launcher.hpp"
+#ifndef P4_SIM
 #include "bsp/esp32_p4_wifi6_touch_lcd_7b.h"
 #include "bsp/display.h"
 #include "lvgl.h"
 #include "esp_lv_adapter.h"
 #include "esp_log.h"
 #include "esp_attr.h"
-#include <cstdio>
-#include <cstring>
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#else
+#include "sim_panel.hpp"
+#endif
+#include <cstdio>
+#include <cstring>
 #include "v2_display_stats.hpp"
 
 namespace v2 {
@@ -39,7 +44,9 @@ EXT_RAM_BSS_ATTR char radio_text[72];
 EXT_RAM_BSS_ATTR char clock_text[96];
 lv_timer_t *refresh = nullptr;
 Lease page_lease{}, timer_lease{};
+#ifndef P4_SIM
 bool attempted = false;
+#endif
 uint32_t rendered = 0;
 
 class DisplayLock {
@@ -125,6 +132,7 @@ void show_heap(Row &r, const HeapStats &h)
            h.minimum / 1024, h.largest / 1024);
 }
 
+#ifndef P4_SIM
 // Same read sequence as the official adapter. No extra bus polling or task.
 esp_err_t read_touch(esp_lcd_touch_handle_t tp, esp_lcd_touch_point_data_t *points,
                      uint8_t *count, uint8_t capacity, void *)
@@ -139,10 +147,15 @@ esp_err_t read_touch(esp_lcd_touch_handle_t tp, esp_lcd_touch_point_data_t *poin
     return err;
 }
 
+#endif
 void draw(lv_timer_t *)
 {
     if (wifi_visible() || desktop_scene() == 2) return;
     const auto s = channel.read();
+    if (launcher::layout()!=1) {
+        if (desktop_scene()!=3) launcher::draw(s,wifi::view(0).ip[0]!=0);
+        return;
+    }
     if (!s.sequence || s.sequence == rendered) return;
     if (!rendered) {
         Row &chip = rows[3], &r = rows[4];
@@ -247,6 +260,7 @@ esp_err_t delete_page(void *root)
     }
     shutdown_desktop = nullptr;
     gesture::detach();
+    launcher::reset();
     if (input) esp_lv_adapter_set_touch_callbacks(input, nullptr);
     input = nullptr;
     lv_obj_delete(static_cast<lv_obj_t *>(root));
@@ -264,8 +278,17 @@ void manager_visible(bool visible, bool resident)
 {
     scene.store(visible ? 2u : resident ? 3u : 1u);
 }
-unsigned desktop_scene() { return scene.load(); }
-esp_err_t leave_settings(uint32_t parent) { return close_wifi(parent); }
+unsigned desktop_scene()
+{
+    const auto state = scene.load();
+    return state == 1 ? launcher::layout() : state;
+}
+esp_err_t leave_settings(uint32_t parent)
+{
+    const auto result = close_wifi(parent);
+    if (result == ESP_OK) launcher::back();
+    return result;
+}
 void navigation_error()
 {
     if (status) lv_label_set_text_static(status, "Navigation failed - retry");
@@ -274,6 +297,9 @@ void navigation_error()
 
 esp_err_t start_panel(Resources &)
 {
+#ifdef P4_SIM
+    display = lv_display_get_default();
+#else
     // The BSP owns the boot-lifetime adapter, panel and touch device.
     // Never initialize a second adapter after a partial vendor startup.
     if (display) return ESP_OK;
@@ -304,6 +330,7 @@ esp_err_t start_panel(Resources &)
     };
     display = bsp_display_start_with_config(&config);
     if (display) checkpoint(Stage::Panel);
+#endif
     return display ? ESP_OK : ESP_FAIL;
 }
 
@@ -365,12 +392,14 @@ esp_err_t start_diagnostics(Resources &owner, const Desktop &hooks)
         return ESP_ERR_NO_MEM;
     input = bsp_display_get_input_dev();
     if (input) {
+#ifndef P4_SIM
         esp_lv_adapter_touch_callbacks_t callbacks{};
         callbacks.custom_touch_read = read_touch;
         if (esp_lv_adapter_set_touch_callbacks(input, &callbacks) != ESP_OK) {
             ESP_LOGW("page", "Touch timing unavailable");
             input = nullptr;
         }
+#endif
     }
     // A missing optional strip must not take the diagnostic page offline.
     if (!input || gesture::attach(display,hooks) != ESP_OK) {
@@ -378,6 +407,10 @@ esp_err_t start_diagnostics(Resources &owner, const Desktop &hooks)
         lv_label_set_text_static(status, "Gestures unavailable");
     } else {
         shutdown_desktop = hooks.shutdown;
+        if (!launcher::mount(page,hooks)) {
+            launcher::reset();
+            return ESP_ERR_NO_MEM;
+        }
     }
     draw(nullptr);
     refresh = lv_timer_create(draw, 250, nullptr);
@@ -401,6 +434,7 @@ esp_err_t pause_page()
 }
 }
 
+#ifndef P4_SIM
 // Observe the BSP's existing initialization sequence without taking driver ownership.
 extern "C" {
 esp_err_t __real_esp_lv_adapter_init(const esp_lv_adapter_config_t *);
@@ -442,3 +476,5 @@ lv_indev_t *__wrap_esp_lv_adapter_register_touch(const esp_lv_adapter_touch_conf
     return result;
 }
 }
+
+#endif

@@ -123,6 +123,14 @@ class Baselines(unittest.TestCase):
         self.assertEqual(self.records()[0]["first_seq"],39)
         self.assertEqual(json.loads(self.records()[0]["summary"])["慢帧"][0],30)
 
+    def test_desktop_isolated_from_diagnostics(self):
+        desktop, label = live.condition(measured(60,scene=[4,1]))
+        diagnostics, _ = live.condition(measured(60))
+        self.assertEqual(desktop[0],4)
+        self.assertIn("桌面",label)
+        self.assertNotEqual(desktop,diagnostics)
+        self.assertIsNone(live.condition(measured(60,scene=[5,1]))[0])
+
     def test_firmware_scene_frame(self):
         import re
         base = Path(__file__).resolve().parents[1]/"firmware/components"

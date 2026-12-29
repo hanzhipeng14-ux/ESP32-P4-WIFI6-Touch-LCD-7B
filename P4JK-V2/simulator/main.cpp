@@ -1,0 +1,186 @@
+#include "lvgl.h"
+#include "gesture.hpp"
+#include "launcher.hpp"
+#include "v2_app.hpp"
+#include "wifi_page.hpp"
+#include <windows.h>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+
+extern "C" {
+uint8_t backdrop[1024*600*3];
+uint8_t sim_pixels[44390];
+}
+
+namespace {
+constexpr int W=1024,H=600;
+uint8_t frame[H][W*3];
+alignas(64) uint8_t buffer[W*3*50];
+lv_point_t pointer{};
+bool down;
+HWND window;
+BITMAPINFO bitmap{};
+uint32_t ticks;
+
+void flush(lv_display_t *d,const lv_area_t *area,uint8_t *data)
+{
+    const int bytes=lv_area_get_width(area)*3;
+    for (int y=area->y1;y<=area->y2;++y,data+=bytes)
+        std::memcpy(frame[y]+3*area->x1,data,bytes);
+    if (window) {
+        RECT r{area->x1,area->y1,area->x2+1,area->y2+1};
+        InvalidateRect(window,&r,FALSE);
+    }
+    lv_display_flush_ready(d);
+}
+
+void read_pointer(lv_indev_t *,lv_indev_data_t *data)
+{
+    v2::gesture::contact(down ? 1 : 0,false);
+    data->point=pointer;
+    data->state=down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+}
+
+LRESULT CALLBACK process(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
+{
+    switch (msg) {
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        auto dc=BeginPaint(hwnd,&paint);
+        SetDIBitsToDevice(dc,0,0,W,H,0,0,0,H,frame,&bitmap,DIB_RGB_COLORS);
+        EndPaint(hwnd,&paint);
+        return 0;
+    }
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONUP:
+    case WM_MOUSEMOVE:
+        pointer={short(LOWORD(lp)),short(HIWORD(lp))};
+        if (msg==WM_LBUTTONDOWN) { SetCapture(hwnd); down=true; }
+        if (msg==WM_LBUTTONUP) { down=false; ReleaseCapture(); }
+        if (msg!=WM_MOUSEMOVE) lv_indev_read(lv_indev_get_next(nullptr));
+        return 0;
+    case WM_CAPTURECHANGED: down=false; return 0;
+    case WM_DESTROY: PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(hwnd,msg,wp,lp);
+}
+
+void run_window()
+{
+    SetProcessDPIAware();
+    WNDCLASSW wc{};
+    wc.hInstance=GetModuleHandleW(nullptr);
+    wc.lpfnWndProc=process;
+    wc.lpszClassName=L"P4Simulator";
+    wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
+    if (!RegisterClassW(&wc)) throw std::runtime_error("Window registration failed");
+    DWORD style=WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    RECT r{0,0,W,H};
+    AdjustWindowRect(&r,style,FALSE);
+    window=CreateWindowW(wc.lpszClassName,L"P4  1024 × 600   |   LVGL   |   模拟数据 · 无硬件连接",
+        style,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,
+        nullptr,nullptr,wc.hInstance,nullptr);
+    if (!window) throw std::runtime_error("Window creation failed");
+    ShowWindow(window,SW_SHOW);
+    MSG m{};
+    for (;;) {
+        while (PeekMessageW(&m,nullptr,0,0,PM_REMOVE)) {
+            if (m.message==WM_QUIT) return;
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        ticks=GetTickCount();
+        lv_timer_handler();
+        Sleep(5);
+    }
+}
+
+void advance(unsigned ms)
+{
+    for (unsigned i=0;i<ms;i+=5) { ticks+=5; lv_timer_handler(); }
+}
+void tap(int x,int y)
+{
+    pointer={x,y}; down=true; advance(90); down=false; advance(160);
+}
+void swipe(bool hold)
+{
+    pointer={810,584}; down=true; advance(80);
+    pointer.y=450; advance(hold?550:80);
+    down=false; advance(180);
+}
+void check(bool ok,const char *message)
+{
+    if (!ok) throw std::runtime_error(message);
+}
+void snapshot(const char *file)
+{
+    std::ofstream out(file,std::ios::binary);
+    BITMAPFILEHEADER header{0x4d42,DWORD(54+sizeof(frame)),0,0,54};
+    out.write(reinterpret_cast<char *>(&header),14);
+    out.write(reinterpret_cast<char *>(&bitmap.bmiHeader),40);
+    out.write(reinterpret_cast<char *>(frame),sizeof(frame));
+    out.close();
+    check(bool(out),"Snapshot failed");
+}
+void verify()
+{
+    using namespace v2;
+    advance(450);
+    check(desktop_scene()==4,"Home");
+    snapshot("home.bmp");
+    tap(620,190); check(desktop_scene()==5,"Settings");
+    snapshot("settings.bmp");
+    tap(730,174); check(wifi_visible(),"Settings WiFi");
+    swipe(false); check(!wifi_visible() && desktop_scene()==4,"Leave WiFi");
+    tap(860,190); check(desktop_scene()==1,"Monitor");
+    swipe(false); check(desktop_scene()==4,"Leave monitor");
+    tap(615,416); check(wifi_visible(),"WiFi");
+    swipe(false);
+    tap(870,405); const auto id=app::foreground();
+    check(id!=0,"Launch test");
+    swipe(true); check(desktop_scene()==2 && !app::foreground(),"Manager");
+    tap(875,200); check(app::foreground()==id,"Restore");
+    swipe(false); check(!app::foreground(),"Suspend");
+    swipe(true); tap(870,360);
+    check(!app::list(nullptr,0) && desktop_scene()==4,"End all");
+    tap(495,22); check(desktop_scene()==1,"Status");
+    swipe(false); check(desktop_scene()==4,"Return");
+}
+}
+
+int main(int argc,char **argv)
+try {
+    using namespace v2;
+    auto dir=std::filesystem::absolute(argv[0]).parent_path();
+    auto load=[&](const char *name,auto &bytes) {
+        std::ifstream in(dir/name,std::ios::binary);
+        in.read(reinterpret_cast<char *>(bytes),sizeof(bytes));
+        check(in.good() && in.peek()==EOF,name);
+    };
+    load("gemini.bgr",backdrop);
+    load("faces.a4",sim_pixels);
+    bitmap.bmiHeader={40,W,-H,1,24,BI_RGB};
+    lv_init();
+    lv_tick_set_cb([]() -> uint32_t { return ticks; });
+    auto *d=lv_display_create(W,H);
+    lv_display_set_color_format(d,LV_COLOR_FORMAT_RGB888);
+    lv_display_set_buffers(d,buffer,nullptr,sizeof(buffer),LV_DISPLAY_RENDER_MODE_PARTIAL);
+    lv_display_set_flush_cb(d,flush);
+    auto *in=lv_indev_create();
+    lv_indev_set_type(in,LV_INDEV_TYPE_POINTER);
+    lv_indev_set_read_cb(in,read_pointer);
+    Resources owner;
+    check(start_panel(owner)==ESP_OK && start_page(owner)==ESP_OK,"Start");
+    const bool test=argc==2 && !std::strcmp(argv[1],"--verify");
+    if (test) verify(); else run_window();
+    check(owner.drain()==ESP_OK && !owner.count(),"Shutdown");
+    if (test) std::puts("PASS P4 simulator");
+    return 0;
+} catch (const std::exception &err) {
+    std::fprintf(stderr,"FAIL: %s\n",err.what());
+    return 1;
+}

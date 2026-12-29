@@ -24,7 +24,11 @@ struct Batch {
     trace::Operation op;
     lv_timer_t *timer;
 };
+#ifdef P4_SIM
+static_assert(sizeof(Batch) <= 160); // x64 pointers and size_t
+#else
 static_assert(sizeof(Batch) <= 128);
+#endif
 Batch batch{};
 
 esp_err_t desktop(uint32_t parent)
@@ -340,6 +344,14 @@ bool build(lv_obj_t *root)
     return ui.create && ui.prev && ui.next && ui.restore && ui.end &&
            ui.all && ui.retry && ui.home;
 }
+}
+
+esp_err_t launch(uint32_t parent)
+{
+    if (panel || batch.timer || app::foreground()) return ESP_ERR_INVALID_STATE;
+    const auto result = test_app::launch(parent);
+    manager_visible(false,app::list(nullptr,0) != 0);
+    return result;
 }
 
 esp_err_t home(uint32_t parent)
