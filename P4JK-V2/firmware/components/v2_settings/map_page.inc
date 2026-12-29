@@ -5,9 +5,53 @@ struct MapEditor {
     unsigned length{};
     bool waiting{},upper{};
     const char *message{};
-    char count[20]{};
+    char count[20]{},lines[2][17]{};
 };
 MapEditor editor;
+
+// One LVGL press owns a key until release. Leaving it cancels the entire press.
+struct MapPad {
+    static constexpr int left=718, width=64, pitch=74, height=60;
+    static constexpr int row_y(int i) { return i<16?112+i/4*76:435; }
+    static constexpr int hit(int x,int y)
+    {
+        int dx=x-left;
+        if (dx<0 || dx>=4*pitch || dx%pitch>=width) return -1;
+        for (int i=0;i<=16;i+=4)
+            if (y>=row_y(i) && y<row_y(i)+height) return i+dx/pitch;
+        return -1;
+    }
+    int down=-1;
+    bool captured=false,guard=false;
+    uint32_t released=0;
+    constexpr void press(int key,uint32_t now)
+    {
+        captured=key>=0 || (guard && now-released<140);
+        down=guard && now-released<140 ? -1 : key;
+    }
+    constexpr void move(int key) { if (key!=down) down=-1; }
+    constexpr int finish(int key,uint32_t now)
+    {
+        move(key);
+        const int result=down;
+        down=-1;
+        if (captured) { released=now; guard=true; }
+        return result;
+    }
+};
+MapPad pad;
+static_assert(MapPad::hit(750,218)==4 && MapPad::hit(784,218)==-1);
+static_assert(MapPad::hit(792,218)==5 && MapPad::hit(940,435)==19);
+static_assert([]{
+    MapPad p;
+    p.press(4,0);
+    p.move(5);
+    if (p.finish(4,100)!=-1) return false;
+    p.press(5,125);
+    if (p.finish(5,150)!=-1) return false;
+    p.press(4,300);
+    return p.finish(4,400)==4 && p.finish(4,401)==-1;
+}());
 void leave_map()
 {
     if (!map_tab) return;
@@ -21,6 +65,7 @@ void enter_map()
     if (map_tab) return;
     trace::Scope t({"map","config","map_settings"});
     if (sensor_view) sensor_leave();
+    pad={};
     map_tab=true;
     editor={};
     maps::Key saved{};
@@ -36,45 +81,46 @@ void paint_map(Painter &p)
 {
     p.section(266,27,"地图设置");
     p.rect(250,78,758,427,18,0x112442,0x35516e);
-    p.text(277,100,"天地图  /  矢量底图和中文注记",aqua);
-    p.text(277,143,"API Key",muted);
-    p.rect(366,130,508,49,9,0x091730);
-    p.text(382,145,editor.key);
+    p.text(277,101,"天地图  /  矢量底图和中文注记",aqua);
+    p.text(277,162,"API Key",muted);
     snprintf(editor.count,sizeof editor.count,"%u / 32",editor.length);
-    p.text(894,145,editor.count,muted);
-    p.text(275,205,editor.waiting?"正在保存":editor.message,aqua);
-    const char *keys=editor.upper?"0123456789ABCDEF":"0123456789abcdef";
-    for (int i=0;i<16;i++) {
-        int x=746+i%4*66,y=201+i/4*59;
-        p.rect(x,y,60,50,10,0x213e60,0x386185);
-        static char letters[32][2]{};
-        auto &s=letters[i+(editor.upper?16:0)];
-        s[0]=keys[i];
-        p.text(x+24,y+15,s);
+    p.text(593,162,editor.count,muted);
+    p.rect(274,191,414,88,12,0x091730,0x35516e);
+    auto &lines=editor.lines;
+    for (unsigned row=0;row<2;++row) {
+        for (unsigned j=0;j<16;++j) lines[row][j]=editor.key[16*row+j];
+        p.text(292,206+row*32,lines[row]);
     }
-    p.text(275,246,"输入 32 位十六进制密钥",muted);
-    p.text(275,278,"保存后重新打开地图",muted);
+    p.text(277,304,editor.waiting?"正在保存":editor.message,aqua);
+    p.text(277,369,"输入 32 位十六进制密钥",muted);
+    p.text(277,405,"保存后重新打开地图",muted);
+    const char *keys=editor.upper?"0123456789ABCDEF":"0123456789abcdef";
     const char *actions[]={"大小写","退格","清空","保存"};
-    for (int i=0;i<4;i++) {
-        int x=746+i*66;
-        p.rect(x,440,60,50,10,i==3?0x037995:0x20405d,0x4177a0);
-        p.text(x+7,454,actions[i]);
+    for (int i=0;i<20;++i) {
+        const int x=MapPad::left+i%4*MapPad::pitch,y=MapPad::row_y(i);
+        const bool active=pad.down==i;
+        const uint32_t base=i==19?0x037995:i==18?0x653642:0x213e60;
+        p.rect(x,y,MapPad::width,MapPad::height,12,active?0x02839b:base,active?aqua:0x4177a0);
+        if (i<16) {
+            static char letters[32][2]{};
+            auto &s=letters[i+(editor.upper?16:0)];
+            s[0]=keys[i];
+            p.text(x+26,y+20,s);
+        } else p.text(x+(i==16?8:16),y+20,actions[i-16]);
     }
 }
-void map_click(int x,int y)
+void map_commit(int key)
 {
-    if (editor.waiting || x<746 || x>=1010 || (x-746)%66>=60) return;
-    int col=(x-746)/66;
-    if (y>=201 && y<437 && (y-201)%59<50) {
+    if (key<16) {
         if (editor.length==32) editor.message="已满 32 位，请先退格";
         else {
-            editor.key[editor.length++]=(editor.upper?"0123456789ABCDEF":"0123456789abcdef")[(y-201)/59*4+col];
+            editor.key[editor.length++]=(editor.upper?"0123456789ABCDEF":"0123456789abcdef")[key];
             editor.message="编辑中";
         }
-    } else if (y>=440 && y<490) {
-        if (col==0) editor.upper=!editor.upper;
-        else if (col==1) { if (editor.length) editor.key[--editor.length]=0; }
-        else if (col==2) { editor.length=0; editor.key[0]=0; editor.message="输入已清空"; }
+    } else {
+        if (key==16) editor.upper=!editor.upper;
+        else if (key==17) { if (editor.length) editor.key[--editor.length]=0; }
+        else if (key==18) { editor.length=0; for (auto &ch:editor.key) ch=0; editor.message="输入已清空"; }
         else {
             trace::Scope t({"map","config","map_submit"});
             t.result=maps::save(editor.key,t.id());
@@ -84,6 +130,29 @@ void map_click(int x,int y)
     }
     lv_obj_invalidate(page);
 }
+void map_touch(lv_event_t *event)
+{
+    const auto code=lv_event_get_code(event);
+    auto *input=lv_indev_active();
+    lv_point_t point{};
+    if (input) lv_indev_get_point(input,&point);
+    const int key=input && !editor.waiting && code!=LV_EVENT_PRESS_LOST ?
+        MapPad::hit(point.x-content_dx,point.y-top):-1;
+    const int old=pad.down;
+    if (code==LV_EVENT_PRESSED) pad.press(key,lv_tick_get());
+    else if (code==LV_EVENT_PRESSING) pad.move(key);
+    else {
+        const int accepted=pad.finish(key,lv_tick_get());
+        if (accepted>=0) { map_commit(accepted); return; }
+    }
+    if (old!=pad.down) {
+        const int i=old>=0?old:pad.down;
+        const int x=MapPad::left+i%4*MapPad::pitch+content_dx,y=MapPad::row_y(i)+top;
+        lv_area_t area{x,y,x+MapPad::width-1,y+MapPad::height-1};
+        lv_obj_invalidate_area(page,&area);
+    }
+}
+bool map_captured() { return pad.captured; }
 void poll_map()
 {
     if (editor.waiting && !maps::saving()) {
@@ -97,6 +166,7 @@ void poll_map()
 void leave_map() {}
 void enter_map() {}
 void paint_map(Painter &) {}
-void map_click(int,int) {}
+void map_touch(lv_event_t *) {}
+bool map_captured() { return false; }
 void poll_map() {}
 #endif

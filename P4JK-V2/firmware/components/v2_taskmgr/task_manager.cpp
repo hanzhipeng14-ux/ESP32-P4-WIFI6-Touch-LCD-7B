@@ -5,7 +5,6 @@
 #include "v2_app.hpp"
 #include "v2_trace.hpp"
 #include "lvgl.h"
-#include "test_app.hpp"
 #ifndef P4_SIM
 #include "map_app.hpp"
 #endif
@@ -17,7 +16,7 @@ namespace {
 lv_obj_t *panel;
 struct Widgets {
     lv_obj_t *card, *title, *state, *preview, *resources, *position, *notice;
-    lv_obj_t *prev, *next, *restore, *end, *create, *empty;
+    lv_obj_t *prev, *next, *restore, *end, *empty;
     lv_obj_t *all, *retry, *home, *hint;
     app::Id selected;
     CardInput input;
@@ -35,13 +34,40 @@ static_assert(sizeof(Batch) <= 128);
 #endif
 Batch batch{};
 
+const char *tag(app::Id id)
+{
+#ifndef P4_SIM
+    if (maps::owns(id)) return "map";
+#else
+    (void)id;
+#endif
+    return "app";
+}
+
+esp_err_t finish(app::Id id, uint32_t parent)
+{
+    const auto *name = tag(id);
+    trace::Scope close({name,"lifecycle","close"},parent);
+    auto audit = trace::begin({name,"resources","close_audit"},close.id());
+    close.result = app::end(id);
+    app::Info info{};
+    const bool retained = app::query(id,info);
+    if (retained && close.result == ESP_OK) close.result = ESP_ERR_INVALID_STATE;
+    if (retained) {
+        auto failed = trace::begin({name,"resources","cleanup_failed"},close.id());
+        trace::finish(failed,close.result,int32_t(info.count));
+    }
+    trace::finish(audit,close.result,int32_t(info.count));
+    return close.result;
+}
+
 esp_err_t desktop(uint32_t parent)
 {
     const auto result = leave_settings(parent);
     if (result != ESP_OK) return result;
     const auto id = app::foreground();
     if (!id) return ESP_OK;
-    trace::Scope op({test_app::tag(id),"manager","app_suspend"},parent);
+    trace::Scope op({tag(id),"manager","app_suspend"},parent);
     op.result = app::suspend(id);
     return op.result;
 }
@@ -101,7 +127,6 @@ void refresh(int step = 0)
     visible(ui.prev,n > 1);
     visible(ui.next,n > 1);
     visible(ui.end,n);
-    visible(ui.create,n < app::capacity);
     lv_label_set_text_static(ui.notice,"");
     if (!n) {
         ui.selected = 0;
@@ -125,10 +150,10 @@ void refresh(int step = 0)
     lv_label_set_text_static(ui.title,item.name);
     lv_label_set_text_static(ui.state,item.state == app::State::Suspended ? "PAUSED" :
         item.state == app::State::CleanupFailed ? "CLEANUP FAILED" : "BUSY");
-    uint32_t count = 0;
     if (failed) lv_label_set_text_fmt(ui.preview,"Cleanup error %d",int(item.cleanup_error));
-    else if (test_app::preview(item.id,count))
-        lv_label_set_text_fmt(ui.preview,"Count   %u     /     64 KiB PSRAM",unsigned(count));
+#ifndef P4_SIM
+    else if (maps::owns(item.id)) lv_label_set_text_static(ui.preview,"TianDiTu   /   Map");
+#endif
     else lv_label_set_text_static(ui.preview,"No preview available");
     lv_label_set_text_fmt(ui.resources,"%u resources    /    %u B registered",
                           unsigned(item.count),unsigned(item.bytes));
@@ -139,15 +164,15 @@ esp_err_t finish_one(app::Id id, uint32_t parent, bool failed_only)
     app::Info item{};
     if (!app::query(id,item)) return ESP_OK;
     const bool retry = item.state == app::State::CleanupFailed;
-    trace::Scope op({test_app::tag(id),"manager",retry ? "retry_cleanup" : "end_instance"},parent);
+    trace::Scope op({tag(id),"manager",retry ? "retry_cleanup" : "end_instance"},parent);
     if (failed_only && !retry) return op.result = ESP_ERR_INVALID_STATE;
-    return op.result = test_app::finish(id,op.id());
+    return op.result = finish(id,op.id());
 }
 
 void lock_controls(bool busy)
 {
     ui.input.active = false;
-    lv_obj_t *controls[] = {ui.card,ui.prev,ui.next,ui.restore,ui.end,ui.create,
+    lv_obj_t *controls[] = {ui.card,ui.prev,ui.next,ui.restore,ui.end,
                             ui.all,ui.retry,ui.home};
     for (auto *obj : controls) {
         if (busy) lv_obj_add_state(obj,LV_STATE_DISABLED);
@@ -233,7 +258,7 @@ void perform(Choice choice)
         return;
     }
     {
-        trace::Scope resume({test_app::tag(item.id),"lifecycle","app_resume"},op.id());
+        trace::Scope resume({tag(item.id),"lifecycle","app_resume"},op.id());
         op.result = resume.result = app::resume(item.id);
     }
     if (op.result == ESP_OK) close_panel(op.id());
@@ -248,16 +273,7 @@ void choose(lv_event_t *event)
         start_batch(target == ui.retry);
         return;
     }
-    if (target == ui.create) {
-        trace::Scope click({"system","manager","new_test"});
-        click.result = test_app::launch(click.id());
-        if (click.result == ESP_OK) close_panel(click.id());
-        else {
-            refresh();
-            lv_label_set_text_static(ui.notice,click.result == ESP_ERR_NO_MEM ?
-                                     "No slot or memory available" : "Test app start failed");
-        }
-    } else if (target == ui.prev) perform(Choice::Previous);
+    if (target == ui.prev) perform(Choice::Previous);
     else if (target == ui.next) perform(Choice::Next);
     else if (target == ui.restore) perform(Choice::Restore);
     else if (target == ui.end) perform(Choice::End);
@@ -337,7 +353,6 @@ bool build(lv_obj_t *root)
     lv_obj_set_style_text_color(ui.state,lv_color_hex(0x5cd8bb),0);
     lv_obj_set_style_text_color(hint,lv_color_hex(0xb0c7d9),0);
     if (!lv_obj_add_event_cb(ui.card,card_event,LV_EVENT_ALL,nullptr)) return false;
-    ui.create = control(root,768,8,220,"New Test",0x146b62);
     ui.prev = control(root,768,81,104,"Prev",0x28506a);
     ui.next = control(root,884,81,104,"Next",0x28506a);
     ui.restore = control(root,768,154,220,"Restore",0x166797);
@@ -345,7 +360,7 @@ bool build(lv_obj_t *root)
     ui.all = control(root,768,300,220,"End All",0xa63b42);
     ui.retry = control(root,768,373,220,"Retry All",0x89551c);
     ui.home = control(root,768,446,220,"Home",0x28506a,return_home);
-    return ui.create && ui.prev && ui.next && ui.restore && ui.end &&
+    return ui.prev && ui.next && ui.restore && ui.end &&
            ui.all && ui.retry && ui.home;
 }
 }
@@ -361,14 +376,6 @@ esp_err_t launch_map(uint32_t parent)
 #endif
 
 bool foreground() { return app::foreground()!=0; }
-
-esp_err_t launch(uint32_t parent)
-{
-    if (panel || batch.timer || app::foreground()) return ESP_ERR_INVALID_STATE;
-    const auto result = test_app::launch(parent);
-    manager_visible(false,app::list(nullptr,0) != 0);
-    return result;
-}
 
 esp_err_t home(uint32_t parent)
 {
@@ -416,11 +423,10 @@ esp_err_t shutdown()
         lock_controls(false);
         refresh();
     }
-#ifndef P4_SIM
-    const auto map_result=maps::shutdown();
-    if (map_result!=ESP_OK) return map_result;
-#endif
-    const auto result = test_app::shutdown();
+    app::Info items[app::capacity]{};
+    const size_t n=app::list(items,app::capacity);
+    esp_err_t result=ESP_OK;
+    for (size_t i=0;i<n && result==ESP_OK;++i) result=finish(items[i].id,0);
     if (result == ESP_OK) {
         close_panel(0);
         manager_visible(false,app::list(nullptr,0) != 0);

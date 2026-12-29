@@ -35,7 +35,7 @@ add_executable(P4Simulator main.cpp devices.cpp "${CMAKE_CURRENT_BINARY_DIR}/lea
     "${C}/v2_statusbar/statusbar.cpp" "${H}/diagnostics.cpp" "${H}/launcher.cpp" "${H}/home_fonts.c"
     "${C}/v2_file_server/server.cpp" "${C}/v2_file_server/http.cpp"
     "${C}/v2_storage/storage.cpp" "${C}/v2_settings/tf_page.cpp" "${C}/v2_settings/settings_font.c"
-    "${H}/wifi_page.cpp" "${H}/gesture.cpp" "${T}/task_manager.cpp" "${T}/test_app.cpp")
+    "${H}/wifi_page.cpp" "${H}/gesture.cpp" "${T}/task_manager.cpp")
 target_include_directories(P4Simulator PRIVATE "${C}/v2_statusbar/include")
 target_link_libraries(P4Simulator PRIVATE lv user32 gdi32 ws2_32)
 configure_file("${C}/v2_settings/settings.a4" "${CMAKE_CURRENT_BINARY_DIR}/settings.a4" COPYONLY)

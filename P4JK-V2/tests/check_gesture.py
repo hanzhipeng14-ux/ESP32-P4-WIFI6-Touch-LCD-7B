@@ -36,14 +36,15 @@ for source,name in [(page,"button"),(wifi,"keys")]:
         return int(match[1])
     assert coords("pos") + coords("size") <= 564
 controls = re.findall(r'control\(root,(\d+),(\d+),(\d+),"([^"]+)"',manager)
-assert {c[3] for c in controls} == {"Prev","Next","New Test","End","Home","Restore","End All","Retry All"}
+assert {c[3] for c in controls} == {"Prev","Next","End","Home","Restore","End All","Retry All"}
 assert all(int(x)>=512 and int(x)+int(w)<=1024 and int(y)+64<=564 for x,y,w,_ in controls)
 cleanup = page.split("esp_err_t delete_page",1)[1].split("lv_obj_delete",1)[0]
 assert cleanup.index("close_wifi()") < cleanup.index("return closed") < cleanup.index("shutdown_desktop()") < cleanup.index("gesture::detach()")
-fixture = read(components / "v2_taskmgr/test_app.cpp")
-assert "MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT" in fixture
-assert fixture.index("app::track(id,c.buffer") < fixture.index("app::track(id,c.view")
-assert "app::end(id)" in fixture and "app::query(id,info)" in fixture
+fixture = read(components / "v2_map_app/app.cpp")
+assert not (components / "v2_taskmgr/test_app.cpp").exists()
+assert "new_test" not in manager and "ui.create" not in manager
+assert "app::track(id,registered" in fixture
+assert "app::end(id)" in manager and "app::query(id,info)" in manager
 assert "lv_snapshot_take" not in fixture and "xTaskCreate" not in fixture
 assert "gesture::distance" not in manager
 assert "resident ? 3u : 1u" in page
@@ -52,10 +53,10 @@ assert "app::suspend" in manager and "app::resume" in manager
 assert "No running apps" in manager and "leave_settings(parent)" in manager
 for action in ("swipe_home","swipe_hold","gesture_cancel","manager_home",
                "manager_open","manager_close","app_suspend","switch_failed",
-               "new_test","test_alloc","increment","app_start","app_resume","card_prev",
+               "app_start","app_resume","card_prev",
                "card_next","card_restore","card_end","card_cancel","close_audit",
                "end_all","end_instance","retry_cleanup","retry_all","cleanup_failed",
-               "batch_complete","fault_mode","fault_normal","fault_stop","fault_view","fault_buffer"):
+               "batch_complete","map_open","map_free"):
     assert action in NAMES and f'"{action}"' in gesture+manager+fixture
 batch = read(components / "v2_taskmgr/batch_cleanup.hpp")
 assert "app::list(items,app::capacity)" in batch and "ids[j-1] < item.id" in batch
@@ -65,7 +66,6 @@ assert "if (!app::query(id,item)) return ESP_OK" in manager
 assert "queue.record(finish_one(" in manager and "if (queue.next < queue.total)" in manager
 assert manager.count("if (batch.timer) return") >= 4
 assert not re.search(r"vTaskDelete|wifi::|runtime::|ota::",batch+manager+fixture)
-assert fixture.index("inject(c,Fault::View)") < fixture.index("lv_obj_delete(")
-assert fixture.index("inject(c,Fault::Buffer)") < fixture.index("heap_caps_free(")
-assert "resume_client,stop_client" in fixture and "c.fault = Fault::Normal" in fixture
+assert "open,pause,restore,stop" in fixture
+assert "s->cache.cancel=true" in fixture and "clear(s.cache)" in fixture
 print("PASS: gesture wiring, layout bounds, trace names and scene isolation (source only)")

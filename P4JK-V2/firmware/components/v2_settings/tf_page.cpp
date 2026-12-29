@@ -389,6 +389,7 @@ void approve()
 
 void hold(lv_event_t *e)
 {
+    if (map_tab) { map_touch(e); return; }
     if (!dialog || choice!=Action::Format) return;
     const auto code=lv_event_get_code(e);
     auto *in=lv_indev_active();
@@ -417,7 +418,7 @@ void hold(lv_event_t *e)
 void click(lv_event_t *e)
 {
     auto *in=lv_indev_active();
-    if (!in || !route) return;
+    if (!in || !route || (map_tab && map_captured())) return;
     lv_point_t point{};
     lv_indev_get_point(in,&point);
     const int y=point.y-top;
@@ -445,7 +446,7 @@ void click(lv_event_t *e)
         return;
     }
     if (y>=17 && y<64 && x>=869 && x<1008) { route(Route::Home); return; }
-    if (map_tab) { map_click(x,y); return; }
+    if (map_tab) return;
     if (sensor_view) { sensor_click(x,y); return; }
     if (y>=17 && y<64 && x>=735 && x<859) { route(Route::Wifi); return; }
     if (data.busy() || data.state==State::CleanupFailed) return;

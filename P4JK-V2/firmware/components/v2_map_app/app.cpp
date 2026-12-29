@@ -151,8 +151,4 @@ esp_err_t launch(uint32_t parent)
     app::Id id{};
     return t.result=app::start({"Map",&registered,open,pause,restore,stop},id);
 }
-esp_err_t shutdown()
-{
-    return current?app::end(current):ESP_OK;
-}
 }

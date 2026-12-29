@@ -4,6 +4,10 @@
 namespace v2 {
 esp_err_t start_page(Resources &owner)
 {
-    return start_diagnostics(owner, {taskmgr::home, taskmgr::open, taskmgr::shutdown, taskmgr::launch, taskmgr::foreground, taskmgr::launch_map});
+    return start_diagnostics(owner, {taskmgr::home, taskmgr::open, taskmgr::shutdown, taskmgr::foreground
+#ifndef P4_SIM
+        , taskmgr::launch_map
+#endif
+    });
 }
 }

@@ -2,6 +2,7 @@
 #include "v2_fonts.hpp"
 #endif
 #include "launcher.hpp"
+#include "src/draw/lv_draw_triangle.h"
 #include "v2_settings.hpp"
 #include "wifi_page.hpp"
 #include "v2_statusbar.hpp"
@@ -57,8 +58,8 @@ struct Screen {
 Screen ui{};
 lv_image_dsc_t image{};
 std::atomic<unsigned> current{1};
-enum Action { Settings, Monitor, Wifi, Test, Back, Map };
-const char *const names[] = {"home_settings","home_monitor","home_wifi","home_test","home_back","home_map"};
+enum Action { Settings, Monitor, Wifi, Map, Back };
+const char *const names[] = {"home_settings","home_monitor","home_wifi","home_map","home_back"};
 
 void hide(lv_obj_t *obj, bool hidden)
 {
@@ -91,10 +92,7 @@ void enter(Action action)
         if (!wifi_visible()) op.result = ESP_FAIL;
         break;
     case Map:
-        op.result=ui.hooks.map?ui.hooks.map(op.id()):ESP_ERR_NOT_SUPPORTED;
-        break;
-    case Test:
-        op.result = ui.hooks.launch(op.id());
+        op.result=ui.hooks.map?ui.hooks.map(op.id()):ESP_ERR_INVALID_STATE;
         break;
     case Back:
         back();
@@ -212,14 +210,69 @@ void move_hands(int seconds)
     ui.seconds=seconds;
 }
 
+// Cover the old raster tile completely, including its pressed state.
+void draw_map(lv_event_t *event)
+{
+    auto *layer=lv_event_get_layer(event);
+    lv_area_t a;
+    lv_obj_get_coords(lv_event_get_target_obj(event),&a);
+    auto triangle=[&](int x,int y,int u,int v,int w,int h,uint32_t color) {
+        lv_draw_triangle_dsc_t d;
+        lv_draw_triangle_dsc_init(&d);
+        d.p[0].x=a.x1+x; d.p[0].y=a.y1+y;
+        d.p[1].x=a.x1+u; d.p[1].y=a.y1+v;
+        d.p[2].x=a.x1+w; d.p[2].y=a.y1+h;
+        d.color=lv_color_hex(color);
+        lv_draw_triangle(layer,&d);
+    };
+    auto fold=[&](int x,int y,int dy,uint32_t color) {
+        triangle(x,y,x+32,y+dy,x+32,y+dy+60,color);
+        triangle(x,y,x+32,y+dy+60,x,y+60,color);
+    };
+    fold(55,67,-12,0x53dbb0);
+    fold(87,55,12,0x27a5d6);
+    fold(119,67,-12,0x82dfa1);
+    triangle(55,93,87,77,87,87,0xf1ffce);
+    triangle(55,93,87,87,55,102,0xf1ffce);
+    triangle(119,92,151,76,151,85,0xffedb5);
+    triangle(119,92,151,85,119,101,0xffedb5);
+    triangle(84,70,122,70,103,101,0xff5360);
+    auto circle=[&](int r,uint32_t color) {
+        lv_draw_rect_dsc_t d;
+        lv_draw_rect_dsc_init(&d);
+        d.bg_color=lv_color_hex(color);
+        d.radius=LV_RADIUS_CIRCLE;
+        lv_area_t area{a.x1+103-r,a.y1+60-r,a.x1+103+r,a.y1+60+r};
+        lv_draw_rect(layer,&d,&area);
+    };
+    circle(22,0xff5360);
+    circle(10,0xfffaf1);
+}
+
 bool button(lv_obj_t *parent,int x,int y,int w,int h,Action action,const char *text=nullptr)
 {
     auto *obj = box(parent,x,y,w,h,text ? 0x183253 : 0x9ceaff,text ? 14 : 26);
     if (!obj) return false;
-    if (!text) lv_obj_set_style_bg_opa(obj,0,0);
+    if (action==Map) {
+        lv_obj_set_style_bg_color(obj,lv_color_hex(0x202e4b),0);
+        lv_obj_set_style_bg_grad_color(obj,lv_color_hex(0x091431),0);
+        lv_obj_set_style_bg_grad_dir(obj,LV_GRAD_DIR_VER,0);
+        lv_obj_set_style_border_width(obj,1,0);
+        lv_obj_set_style_border_color(obj,lv_color_hex(0x40516c),0);
+        lv_obj_set_style_bg_color(obj,lv_color_hex(0x28517a),LV_STATE_PRESSED);
+        if (!lv_obj_add_event_cb(obj,draw_map,LV_EVENT_DRAW_MAIN,nullptr)) return false;
+        auto *caption=label(obj,0,0,"地图");
+        if (!caption) return false;
+#ifdef P4_SIM
+        lv_obj_set_style_text_font(caption,&settings_title,0);
+#else
+        lv_obj_set_style_text_font(caption,fonts::face(fonts::Role::Menu,&settings_title),0);
+#endif
+        lv_obj_align(caption,LV_ALIGN_CENTER,0,56);
+    } else if (!text) lv_obj_set_style_bg_opa(obj,0,0);
 #ifndef P4_SIM
-    if (!text && unsigned(action)<4) {
-        static const char *const captions[]={"设置","系统监控","无线网络","测试应用"};
+    if (!text && unsigned(action)<3) {
+        static const char *const captions[]={"设置","系统监控","无线网络"};
         auto *strip=box(obj,27,140,152,38,0x091431,6);
         if (!strip) return false;
         auto *caption=label(strip,0,0,captions[unsigned(action)]);
@@ -228,7 +281,7 @@ bool button(lv_obj_t *parent,int x,int y,int w,int h,Action action,const char *t
         lv_obj_center(caption);
     }
 #endif
-    lv_obj_set_style_bg_opa(obj,LV_OPA_30,LV_STATE_PRESSED);
+    if (action!=Map) lv_obj_set_style_bg_opa(obj,LV_OPA_30,LV_STATE_PRESSED);
     lv_obj_add_flag(obj,LV_OBJ_FLAG_CLICKABLE);
     if (text) {
         auto *caption = label(obj,0,0,text);
@@ -298,24 +351,6 @@ bool mount(lv_obj_t *page, const Desktop &hooks)
     }
     for (int i=0;i<4;++i)
         if (!button(root,530+234*(i%2),92+230*(i/2),206,206,Action(i))) return false;
-#ifndef P4_SIM
-    if (hooks.map) {
-        auto *entry=box(root,530,47,440,42,0x123858,15);
-        if (!entry) return false;
-        auto *icon=lv_label_create(entry);
-        if (!icon) return false;
-        lv_obj_set_style_text_font(icon,&lv_font_montserrat_20,0);
-        lv_obj_set_style_text_color(icon,lv_color_hex(0x55edce),0);
-        lv_label_set_text_static(icon,LV_SYMBOL_GPS);
-        lv_obj_align(icon,LV_ALIGN_CENTER,-48,0);
-        auto *title=label(entry,0,0,"地图");
-        if (!title) return false;
-        lv_obj_set_style_text_font(title,fonts::face(fonts::Role::Menu,&settings_title),0);
-        lv_obj_center(title);
-        lv_obj_add_flag(entry,LV_OBJ_FLAG_CLICKABLE);
-        if (!lv_obj_add_event_cb(entry,click,LV_EVENT_CLICKED,reinterpret_cast<void *>(uintptr_t(Map)))) return false;
-    }
-#endif
     ui.error = label(root,155,522,"无法打开 请重试",Face::Text,0xffaa88);
     if (!ui.error) return false;
     back();
