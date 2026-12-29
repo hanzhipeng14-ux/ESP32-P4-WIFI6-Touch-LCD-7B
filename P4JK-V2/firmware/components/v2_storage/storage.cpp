@@ -1,6 +1,8 @@
 #include "v2_storage.hpp"
 #include "v2_trace.hpp"
-#ifndef P4_SIM
+#ifdef P4_SIM
+#include <mutex>
+#else
 #include "card.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -11,8 +13,8 @@
 namespace v2::storage {
 namespace {
 #ifdef P4_SIM
-// Simulator completes pending operations explicitly on its UI thread.
-struct Guard { ~Guard() {} };
+std::mutex sim_lock;
+struct Guard { std::lock_guard<std::mutex> guard{sim_lock}; };
 bool inserted=true, readable=true, full, cleaned, formatted;
 #else
 portMUX_TYPE lock=portMUX_INITIALIZER_UNLOCKED;
@@ -22,7 +24,7 @@ struct Guard {
 };
 #endif
 View status{};
-bool enabled;
+bool enabled, files_held;
 trace::Operation pending{};
 
 void finish(View result, esp_err_t err)
@@ -57,7 +59,7 @@ void execute()
     if (result.state==State::Mounting) {
 #ifdef P4_SIM
         if (!inserted) err=ESP_ERR_TIMEOUT;
-        else { result.width=4; result.khz=20000; }
+        else { result.width=4; result.khz=40000; }
 #else
         err=tf_mount(&result.width,&result.khz);
 #endif
@@ -165,7 +167,7 @@ esp_err_t schedule(Action action,uint32_t parent,bool shutdown,uint32_t revision
         const bool destructive=action==Action::Format || action==Action::Clean;
         const bool allowed=destructive ? parent && before.state==State::Ready && before.revision==revision :
                            action==Action::Mount ? can_mount : before.attached();
-        if ((enabled || shutdown) && allowed) {
+        if (!files_held && (enabled || shutdown) && allowed) {
             status.last=action;
             pending=op;
             status.state=action==Action::Mount ? State::Mounting :
@@ -192,6 +194,20 @@ esp_err_t schedule(Action action,uint32_t parent,bool shutdown,uint32_t revision
 }
 
 View view() { Guard guard; return status; }
+bool claim_files()
+{
+    Guard guard;
+    if (!enabled || files_held || status.state!=State::Ready) return false;
+    files_held=true;
+    ++status.revision;
+    return true;
+}
+void release_files()
+{
+    Guard guard;
+    files_held=false;
+    ++status.revision;
+}
 esp_err_t request(Action action,uint32_t parent)
 {
     if (action!=Action::Mount && action!=Action::Refresh && action!=Action::Eject) return ESP_ERR_INVALID_ARG;
@@ -221,6 +237,7 @@ esp_err_t stop()
 {
     {
         Guard guard;
+        if (files_held) return ESP_ERR_INVALID_STATE;
         enabled=false;
     }
 #ifndef P4_SIM

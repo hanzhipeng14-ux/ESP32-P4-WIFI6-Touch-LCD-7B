@@ -3,6 +3,7 @@
 #include "launcher.hpp"
 #include "v2_settings.hpp"
 #include "v2_storage.hpp"
+#include "v2_file_server.hpp"
 #include "settings_pixels.h"
 #include "v2_statusbar.hpp"
 #include "v2_app.hpp"
@@ -177,11 +178,17 @@ void verify()
     tap(620,190); check(desktop_scene()==5,"Settings");
     snapshot("settings.bmp");
     check(settings::mounted() && !settings::sharing(),"TF demo default");
-    tap(950,382); check(settings::sharing(),"Demo sharing");
+    tap(950,382);
+    for (int i=0;i<300 && files::view().phase==files::Phase::Waiting;i++) Sleep(10);
+    advance(350);
+    check(settings::sharing() && files::view().phase==files::Phase::Listening,"Loopback sharing");
+    check(storage::request(storage::Action::Eject)==ESP_ERR_INVALID_STATE,"File service holds TF");
     snapshot("tf-share.bmp");
     tap(916,528);
     check(settings::sharing() && storage::view().state==storage::State::Ready,"Service stays active");
     tap(950,382);
+    for (int i=0;i<300 && files::view().active();i++) Sleep(10);
+    advance(350);
     check(!settings::sharing(),"Maintenance requires service off");
     const auto finish_tf=[]() { storage::complete(); advance(350); };
     tap(359,528);
@@ -306,13 +313,29 @@ try {
     check(start_panel(owner)==ESP_OK && start_page(owner)==ESP_OK,"Start");
     check(storage::start(owner)==ESP_OK,"TF start");
     storage::complete();
+    check(files::start(owner)==ESP_OK,"File service start");
+    if (argc==2 && !std::strcmp(argv[1],"--serve-test")) {
+        check(files::enable(true,0)==ESP_OK,"Loopback start");
+        for (int i=0;i<300 && files::view().phase==files::Phase::Waiting;i++) Sleep(10);
+        const bool ready=files::view().phase==files::Phase::Listening;
+        if (ready) {
+            std::puts("READY 127.0.0.1");
+            std::fflush(stdout);
+            std::getchar();
+        }
+        files::stop();
+        storage::stop();
+        return ready ? 0 : 1;
+    }
     const bool test=argc==2 && !std::strcmp(argv[1],"--verify");
-    if (test) verify(); else run_window();
+    if (test) verify(); else { std::filesystem::current_path(dir); run_window(); }
+    check(files::stop()==ESP_OK,"File service stop");
     check(storage::stop()==ESP_OK && storage::view().state==storage::State::Offline,"TF stop");
     check(owner.drain()==ESP_OK && !owner.count() && !statusbar::visible(),"Shutdown");
     if (test) std::puts("PASS P4 simulator");
     return 0;
 } catch (const std::exception &err) {
+    v2::files::stop();
     std::fprintf(stderr,"FAIL: %s\n",err.what());
     return 1;
 }

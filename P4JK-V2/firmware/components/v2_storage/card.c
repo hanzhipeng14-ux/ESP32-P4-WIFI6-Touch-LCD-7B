@@ -8,6 +8,7 @@
 #include "diskio_sdmmc.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
+#include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <stdlib.h>
@@ -47,7 +48,7 @@ static esp_err_t release_power(void)
 
 bool tf_cleanup_failed(void) { return teardown != ESP_OK; }
 
-esp_err_t tf_mount(unsigned *width, unsigned *khz)
+static esp_err_t mount_at(unsigned *width, unsigned *khz, int limit)
 {
     if (card || power || teardown != ESP_OK) return ESP_ERR_INVALID_STATE;
     sdmmc_host_state_t state = {0};
@@ -61,7 +62,7 @@ esp_err_t tf_mount(unsigned *width, unsigned *khz)
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
     host.slot = SDMMC_HOST_SLOT_0;
     host.flags = SDMMC_HOST_FLAG_1BIT | SDMMC_HOST_FLAG_4BIT | SDMMC_HOST_FLAG_DEINIT_ARG;
-    host.max_freq_khz = SDMMC_FREQ_DEFAULT;
+    host.max_freq_khz = limit;
     host.pwr_ctrl_handle = power;
     host.deinit_p = release_slot;
     const sdmmc_slot_config_t slot = {
@@ -80,6 +81,15 @@ esp_err_t tf_mount(unsigned *width, unsigned *khz)
     *width = 1U << card->log_bus_width;
     *khz = card->real_freq_khz > 0 ? (unsigned)card->real_freq_khz : 0;
     return ESP_OK;
+}
+
+esp_err_t tf_mount(unsigned *width, unsigned *khz)
+{
+    esp_err_t err = mount_at(width, khz, SDMMC_FREQ_HIGHSPEED);
+    if (err == ESP_OK || teardown != ESP_OK || card || power || slot_owned ||
+        err == ESP_ERR_NO_MEM || err == ESP_ERR_INVALID_STATE) return err;
+    ESP_LOGW("tf", "High speed mount failed (%s), retrying at 20 MHz", esp_err_to_name(err));
+    return mount_at(width, khz, SDMMC_FREQ_DEFAULT);
 }
 
 esp_err_t tf_capacity(uint64_t *total, uint64_t *available)

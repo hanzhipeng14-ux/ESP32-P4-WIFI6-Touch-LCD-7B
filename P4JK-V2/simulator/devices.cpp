@@ -4,6 +4,7 @@
 #include "v2_display_stats.hpp"
 #include "lvgl.h"
 #include <cstdio>
+#include <atomic>
 #include <cstring>
 
 namespace v2 {
@@ -25,7 +26,7 @@ esp_err_t Events::request(uint32_t) { return ESP_OK; }
 namespace trace {
 Operation begin(Tag tag,uint32_t parent)
 {
-    static unsigned serial;
+    static std::atomic<unsigned> serial{0};
     Operation op{};
     op.tag=tag;
     op.id=++serial;

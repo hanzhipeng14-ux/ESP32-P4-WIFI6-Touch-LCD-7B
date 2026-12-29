@@ -1,5 +1,7 @@
 # APP 操作监控
 
+TF 文件服务由 files_toggle 触发 files_on / files_off。核对启动、停止及 list、exists、get、upload、replace、mkdir、rename、delete 的结果和资源差额。操作记录不含用户路径、文件内容和凭据。服务持卡时禁止卸载和格式化，关闭后检查资源回收。
+
 P3 的 tf_format_prompt、tf_clean_prompt 记录用户确认或取消，确认后 tf_format、tf_clean 跟踪后台实际完成。子操作 tf_mkfs、tf_dirs、tf_purge、tf_capacity、tf_scan 分别记录格式化重挂、建目录、清理、容量和分类统计。确认取消或状态失效不会发起破坏性操作。分类按文件逻辑字节统计，文件系统及簇开销单独以底色保留。清理只处理 /sys/cache 直属、非隐藏、非系统、非只读的 .tmp 临时文件。
 
 P2 系统存储操作使用 system/storage 下的 tf_mount、tf_refresh、tf_eject，tf_capacity 通过 parent 关联挂载或刷新。请求结束记录实际结果，忙时拒绝，误差包括其他并行活动。启动早于 PC 连接时可能缺少开机操作，连接后可手动卸载、挂载、刷新核实。文件服务开关仅模拟。

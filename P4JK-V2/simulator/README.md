@@ -1,5 +1,7 @@
 # P4 桌面模拟器
 
+设置 → TF 卡管理 → WiFi 文件服务。模拟器仅监听 http://127.0.0.1:8080/tf，手动打开，免密码。普通运行使用 output/simulator/sim-tf，模拟容量与格式化不代表此目录真实变化。仅放测试文件。关闭服务后运行 `python -B tests/check_file_service.py` 可单独在 output/files-时间戳 目录验证，需已构建模拟器和 Edge。
+
 项目根目录运行 `simulator\build.cmd`，增量构建后启动 1024×600 客户区。需要 Visual Studio C++ x64 工具、工程自带 CMake、Ninja 和当前工程的 LVGL 源码。不读写串口，不调用固件构建流程。
 
 自动验证使用 `pwsh -NoProfile -File simulator/verify.ps1`。每轮保留独立目录 `output/sim-日期-时间-毫秒`，查看 progress.log、home.bmp、settings.bmp 和终态标记。先核对终态与日志，再判断是否需要上板。编译产物位于 output/simulator，复制运行时 EXE、faces.a4、settings.a4、gemini.bgr 应放在同一目录。

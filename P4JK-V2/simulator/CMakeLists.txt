@@ -15,7 +15,7 @@ add_compile_definitions(P4_SIM LV_CONF_SKIP LV_COLOR_DEPTH=24 LV_FONT_MONTSERRAT
     LV_USE_STDLIB_MALLOC=LV_STDLIB_CLIB LV_USE_STDLIB_SPRINTF=LV_STDLIB_CLIB
     _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
 include_directories("${L}" include "${H}" "${T}")
-foreach(part v2_events v2_memory v2_system v2_taskmgr v2_trace v2_wifi v2_hardware v2_settings v2_storage)
+foreach(part v2_events v2_memory v2_system v2_taskmgr v2_trace v2_wifi v2_hardware v2_settings v2_storage v2_file_server)
     include_directories("${C}/${part}/include")
 endforeach()
 file(GLOB_RECURSE sources CONFIGURE_DEPENDS "${L}/src/*.c")
@@ -33,10 +33,11 @@ file(CONFIGURE OUTPUT leases.cpp CONTENT "#include \"v2_memory.hpp\"\nnamespace 
 add_executable(P4Simulator main.cpp devices.cpp "${CMAKE_CURRENT_BINARY_DIR}/leases.cpp"
     "${F}/main/desktop.cpp" "${C}/v2_system/app.cpp"
     "${C}/v2_statusbar/statusbar.cpp" "${H}/diagnostics.cpp" "${H}/launcher.cpp" "${H}/home_fonts.c"
+    "${C}/v2_file_server/server.cpp" "${C}/v2_file_server/http.cpp"
     "${C}/v2_storage/storage.cpp" "${C}/v2_settings/tf_page.cpp" "${C}/v2_settings/settings_font.c"
     "${H}/wifi_page.cpp" "${H}/gesture.cpp" "${T}/task_manager.cpp" "${T}/test_app.cpp")
 target_include_directories(P4Simulator PRIVATE "${C}/v2_statusbar/include")
-target_link_libraries(P4Simulator PRIVATE lv user32 gdi32)
+target_link_libraries(P4Simulator PRIVATE lv user32 gdi32 ws2_32)
 configure_file("${C}/v2_settings/settings.a4" "${CMAKE_CURRENT_BINARY_DIR}/settings.a4" COPYONLY)
 foreach(asset faces.a4 gemini.bgr)
     configure_file("${H}/${asset}" "${CMAKE_CURRENT_BINARY_DIR}/${asset}" COPYONLY)

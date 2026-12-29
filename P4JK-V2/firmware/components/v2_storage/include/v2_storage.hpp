@@ -21,6 +21,8 @@ struct View {
 esp_err_t start(Resources &);
 esp_err_t stop();
 View view();
+bool claim_files();
+void release_files();
 esp_err_t request(Action action, uint32_t parent=0);
 // Destructive requests require the revision displayed in the confirmation dialog.
 esp_err_t confirm(Action action, uint32_t revision, uint32_t parent);

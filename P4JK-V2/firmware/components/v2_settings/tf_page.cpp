@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdio>
 #include "v2_storage.hpp"
+#include "v2_file_server.hpp"
 
 extern "C" {
 LV_FONT_DECLARE(settings_body)
@@ -24,6 +25,22 @@ using storage::State;
 using storage::Action;
 storage::View data{};
 bool service, refreshed;
+files::View server{};
+char transfer[112];
+void refresh_server()
+{
+    server=files::view();
+    service=server.active();
+    const bool sending=server.phase==files::Phase::Upload || server.phase==files::Phase::Download;
+    if (sending) {
+        const unsigned pct=server.total ? unsigned(server.done*100/server.total) : 0;
+        std::snprintf(transfer,sizeof(transfer),"连接 %u    %s  %u%%    %llu KiB/s",
+            server.clients,server.phase==files::Phase::Upload ? "上传" : "下载",pct,
+            (unsigned long long)(server.speed/1024));
+    } else if (server.phase==files::Phase::Failed) {
+        std::snprintf(transfer,sizeof(transfer),"服务失败 0x%X，请检查网络和端口",unsigned(server.error));
+    } else std::snprintf(transfer,sizeof(transfer),"连接 %u    免密码访问，仅限可信局域网",server.clients);
+}
 bool dialog, holding;
 Action choice;
 uint32_t began, progress, revision;
@@ -68,10 +85,10 @@ const char *headline()
 void update()
 {
     data=storage::view();
+    refresh_server();
     if (dialog && data.revision!=revision) dismiss();
     feedback[0]=0;
     if (data.state!=State::Ready) {
-        if (data.state!=State::Reading) service=false;
         refreshed=false;
         std::snprintf(detail,sizeof(detail),"错误码 0x%X",unsigned(data.error));
         return;
@@ -152,7 +169,7 @@ void paint(lv_event_t *e)
 {
     Painter p{lv_event_get_layer(e)};
     const bool card=data.state==State::Ready;
-    const bool idle=!data.busy() && data.state!=State::CleanupFailed;
+    const bool idle=!service && !data.busy() && data.state!=State::CleanupFailed;
     if (dialog) {
         const bool format=choice==Action::Format;
         p.rect(0,0,1024,520,0,0x060f23,0,0x102750);
@@ -248,12 +265,17 @@ void paint(lv_event_t *e)
     }
     p.rect(250,310,758,139,16,0x192944,0x364d71,0x1a3258);
     p.text(270,325,"WiFi 文件服务",white,&settings_title);
-    p.text(832,329,!demo ? "未接入" : service ? "模拟开启" : card ? "已关闭" : "不可用",service ? 0x59e29a : muted);
+    using files::Phase;
+    const auto phase=server.phase;
+    const char *caption=phase==Phase::Waiting ? "等待网络" : phase==Phase::Closing ? "关闭中" :
+        phase==Phase::Failed ? "启动失败" : service ? "已开启" : card ? "已关闭" : "不可用";
+    p.text(832,329,caption,service ? 0x59e29a : muted);
     p.rect(923,323,60,32,16,service ? 0x22b76b : 0x415573);
     p.rect(service ? 953 : 927,327,24,24,12,white);
-    p.text(270,370,"局域网上传地址",muted);
-    p.text(404,370,service ? "http://192.0.2.1:8080/tf" : "服务未开启",service ? aqua : muted);
-    p.text(270,408,service ? "仅模拟显示，未启动网络服务" : "文件上传无需密码，仅在可信局域网开启",muted);
+    p.text(270,370,demo ? "本机测试地址" : "局域网上传地址",muted);
+    p.text(404,370,server.address[0] ? server.address : service ? "请稍候" : "服务未开启",service ? aqua : muted);
+    p.text(270,408,service || phase==Phase::Failed ? transfer : "文件上传无需密码，仅在可信局域网开启",muted);
+    if (service) p.text(756,370,"关闭服务后可管理存储卡",muted);
     if (card && feedback[0]) p.text(744,408,feedback,data.error ? 0xff988c : aqua);
     else if (refreshed && card) p.text(850,408,"已刷新统计",aqua);
     const char *const buttons[]={"刷新统计","清理缓存",data.attached() ? "安全卸载" : "重新挂载","格式化 TF 卡"};
@@ -326,17 +348,23 @@ void click(lv_event_t *e)
         (x>=25 && x<219 && y>=301 && y<346)) { route(Route::Wifi); return; }
     if (x>=25 && x<219 && y>=463 && y<510) { route(Route::Monitor); return; }
     if (data.busy() || data.state==State::CleanupFailed) return;
-    if (data.state==State::Ready && !service && y>=463 && y<510 &&
+    if (data.state==State::Ready && x>=815 && x<997 && y>=312 && y<364) {
+        if (server.phase==files::Phase::Closing) return;
+        trace::Scope toggle({"system","settings","files_toggle"});
+        toggle.result=files::enable(!service,toggle.id());
+        update();
+        lv_obj_invalidate(page);
+        return;
+    }
+    if (service) return;
+    if (data.state==State::Ready && y>=463 && y<510 &&
         ((x>=442 && x<624) || (x>=826 && x<1008))) {
         choice=x>=826 ? Action::Format : Action::Clean;
         prompt=trace::begin({"system","settings",choice==Action::Format ? "tf_format_prompt" : "tf_clean_prompt"});
         revision=data.revision;
         dialog=true;
-    } else if (demo && data.state==State::Ready && x>=815 && x<997 && y>=312 && y<364) {
-        trace::Scope toggle({"system","settings","tf_demo_share"});
-        service=!service;
     } else if (x>=634 && x<816 && y>=463 && y<510) {
-        service=refreshed=false;
+        refreshed=false;
         storage::request(data.attached() ? Action::Eject : Action::Mount);
         update();
     } else if (data.attached() && ((x>=250 && x<432 && y>=463 && y<510) ||
@@ -355,7 +383,7 @@ bool open(lv_obj_t *parent,Navigate callback)
     if (!page) return false;
     route=callback;
     update();
-    service=refreshed=false;
+    refreshed=false;
     lv_obj_remove_style_all(page);
     lv_obj_set_pos(page,0,top);
     lv_obj_set_size(page,1024,520);
@@ -375,7 +403,14 @@ bool open(lv_obj_t *parent,Navigate callback)
 
 void poll()
 {
-    if (!page || storage::view().revision==data.revision) return;
+    if (!page) return;
+    if (storage::view().revision==data.revision) {
+        if (files::view().revision!=server.revision) {
+            refresh_server();
+            lv_obj_invalidate(page);
+        }
+        return;
+    }
     update();
     if (data.state==State::Ready && data.error==ESP_OK) refreshed=true;
     lv_obj_invalidate(page);
@@ -387,7 +422,7 @@ void close()
     if (page) lv_obj_delete(page);
     page=nullptr;
     route=nullptr;
-    service=refreshed=false;
+    refreshed=false;
 }
 #ifdef P4_SIM
 bool mounted() { return data.attached(); }

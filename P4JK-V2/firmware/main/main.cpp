@@ -6,6 +6,7 @@
 #include "v2_wifi.hpp"
 #include "v2_monitor.hpp"
 #include "v2_storage.hpp"
+#include "v2_file_server.hpp"
 
 namespace {
 using namespace v2;
@@ -34,6 +35,7 @@ Runtime runtime;
 Module panel{"panel", start_panel, ready};
 Module metrics{"memory", start_metrics, ready};
 Module telemetry{"monitor", monitor::start, monitor::stop};
+Module file_server{"files", files::start, files::stop};
 Module tf{"storage", storage::start, storage::stop};
 Module radio{"wifi", wifi::start, wifi::stop};
 Module diagnostics{"diagnostics", start_page, pause_page};
@@ -52,6 +54,7 @@ esp_err_t boot()
     if (err == ESP_OK) err = runtime.add(telemetry, &metrics);
     if (err == ESP_OK) err = runtime.add(radio, &diagnostics);
     if (err == ESP_OK) err = runtime.add(tf, &radio);
+    if (err == ESP_OK) err = runtime.add(file_server, &tf);
     return err == ESP_OK ? runtime.start() : err;
 }
 } // namespace
