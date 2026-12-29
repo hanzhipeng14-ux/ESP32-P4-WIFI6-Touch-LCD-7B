@@ -105,7 +105,7 @@ void update()
     else if (data.error!=ESP_OK)
         std::snprintf(feedback,sizeof(feedback),"操作异常 0x%X",unsigned(data.error));
     else if (data.last==Action::Format)
-        std::snprintf(feedback,sizeof(feedback),"格式化完成，目录已创建");
+        std::snprintf(feedback,sizeof(feedback),"格式化完成，已用 %u 秒",unsigned(data.elapsed_s));
     else if (data.last==Action::Clean)
         std::snprintf(feedback,sizeof(feedback),"已清理 %u 个临时文件",unsigned(data.removed));
     if (data.khz)
@@ -260,7 +260,24 @@ void paint(lv_event_t *e)
     } else {
         p.icon(615,141,LV_SYMBOL_SD_CARD);
         p.text(527,181,headline(),white,&settings_title);
-        if (data.error!=ESP_OK) p.text(520,221,detail,0xffab87);
+        if (data.state==State::Formatting) {
+            using storage::FormatStep;
+            const char *step="格式化并重新挂载";
+            switch (data.step) {
+            case FormatStep::Verify: step="校验容量"; break;
+            case FormatStep::Directories: step="创建目录"; break;
+            case FormatStep::Capacity: step="读取容量"; break;
+            case FormatStep::Scan: step="统计文件"; break;
+            default: break;
+            }
+            static char line[96];
+            std::snprintf(line,sizeof(line),"%s    已用 %u 分 %02u 秒",step,
+                          unsigned(data.elapsed_s/60),unsigned(data.elapsed_s%60));
+            p.text(504,215,line,aqua);
+            const bool slow=data.elapsed_s>=120;
+            p.text(504,248,slow ? "耗时较长，请保持供电，勿拔卡" : "请勿断电或拔卡",slow ? 0xffab87 : muted);
+        }
+        else if (data.error!=ESP_OK) p.text(520,221,detail,0xffab87);
         else if (!data.busy()) p.text(516,221,"点击下方重新挂载",muted);
     }
     p.rect(250,310,758,139,16,0x192944,0x364d71,0x1a3258);
@@ -404,7 +421,18 @@ bool open(lv_obj_t *parent,Navigate callback)
 void poll()
 {
     if (!page) return;
-    if (storage::view().revision==data.revision) {
+    const auto current=storage::view();
+    if (current.revision==data.revision) {
+        if (current.state==State::Formatting && current.elapsed_s!=data.elapsed_s) {
+            data.elapsed_s=current.elapsed_s;
+            lv_area_t area;
+            lv_obj_get_coords(page,&area);
+            area.x1+=490;
+            area.x2=area.x1+450;
+            area.y1+=210;
+            area.y2=area.y1+66;
+            lv_obj_invalidate_area(page,&area);
+        }
         if (files::view().revision!=server.revision) {
             refresh_server();
             lv_obj_invalidate(page);

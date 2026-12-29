@@ -17,6 +17,9 @@
 
 _Static_assert(CONFIG_ESP_HOSTED_SDIO_SLOT == 1, "TF requires exclusive use of SDMMC slot 0");
 static sdmmc_card_t *card;
+static const esp_vfs_fat_mount_config_t mount_options = {
+    .format_if_mount_failed = false, .max_files = 3, .disk_status_check_enable = true
+};
 static sd_pwr_ctrl_handle_t power;
 static esp_err_t teardown;
 static int prior_slots;
@@ -68,10 +71,7 @@ static esp_err_t mount_at(unsigned *width, unsigned *khz, int limit)
     const sdmmc_slot_config_t slot = {
         .cd = SDMMC_SLOT_NO_CD, .wp = SDMMC_SLOT_NO_WP, .width = 4
     };
-    const esp_vfs_fat_mount_config_t fs = {
-        .format_if_mount_failed = false, .max_files = 3, .disk_status_check_enable = true
-    };
-    err = esp_vfs_fat_sdmmc_mount(CONFIG_BSP_SD_MOUNT_POINT, &host, &slot, &fs, &card);
+    err = esp_vfs_fat_sdmmc_mount(CONFIG_BSP_SD_MOUNT_POINT, &host, &slot, &mount_options, &card);
     if (err != ESP_OK) {
         release_power();
         return teardown == ESP_OK ? err : teardown;
@@ -130,18 +130,18 @@ esp_err_t tf_format(void)
     char path[4];
     if (drive(path) != ESP_OK) return ESP_ERR_INVALID_STATE;
     // IDF 6.0.3 can free the card on failed remount yet return the mkfs result.
-    esp_err_t err = esp_vfs_fat_sdcard_format(CONFIG_BSP_SD_MOUNT_POINT, card);
+    esp_vfs_fat_mount_config_t options = mount_options;
+    // IDF clamps zero to one sector. Limit FAT growth on large cards.
+    if ((uint64_t)card->csd.capacity * card->csd.sector_size >= (32ULL << 30))
+        options.allocation_unit_size = 32 * 1024;
+    esp_err_t err = esp_vfs_fat_sdcard_format_cfg(CONFIG_BSP_SD_MOUNT_POINT, card, &options);
     if (detached) {
         card = NULL;
         release_power();
         teardown = ESP_FAIL; // VFS context is no longer safe to reuse.
         return teardown;
     }
-    if (err != ESP_OK) return err;
-    uint64_t total = 0, available = 0;
-    err = tf_capacity(&total, &available);
-    if (err != ESP_OK || !total || available > total) return ESP_FAIL;
-    return ESP_OK;
+    return err;
 }
 
 esp_err_t tf_prepare_dirs(void)

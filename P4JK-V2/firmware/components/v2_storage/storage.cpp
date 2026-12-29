@@ -2,6 +2,7 @@
 #include "v2_trace.hpp"
 #ifdef P4_SIM
 #include <mutex>
+#include <chrono>
 #else
 #include "card.h"
 #include "freertos/FreeRTOS.h"
@@ -24,6 +25,22 @@ struct Guard {
 };
 #endif
 View status{};
+uint32_t started_ms;
+uint32_t now_ms()
+{
+#ifdef P4_SIM
+    using namespace std::chrono;
+    return uint32_t(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+#else
+    return uint32_t(esp_timer_get_time()/1000);
+#endif
+}
+void stage(FormatStep step)
+{
+    Guard guard;
+    status.step=step;
+    ++status.revision;
+}
 bool enabled, files_held;
 trace::Operation pending{};
 
@@ -35,6 +52,10 @@ void finish(View result, esp_err_t err)
 #endif
     trace::finish(pending,err);
     Guard guard;
+    if (status.state==State::Formatting) {
+        result.elapsed_s=(now_ms()-started_ms)/1000;
+        result.step=status.step;
+    }
     result.revision=status.revision+1;
     status=result;
 }
@@ -81,6 +102,12 @@ void execute()
             else { formatted=cleaned=true; full=false; }
 #else
             err=tf_format();
+            if (err==ESP_OK) {
+                stage(FormatStep::Verify);
+                uint64_t total=0,available=0;
+                err=tf_capacity(&total,&available);
+                if (err==ESP_OK && (!total || available>total)) err=ESP_FAIL;
+            }
 #endif
             format.result=err;
         }
@@ -93,6 +120,7 @@ void execute()
             finish(result,err);
             return;
         }
+        stage(FormatStep::Directories);
         trace::Scope dirs({"system","storage","tf_dirs"},pending.id);
 #ifndef P4_SIM
         operation=tf_prepare_dirs();
@@ -109,6 +137,7 @@ void execute()
         clean.result=operation;
     }
     {
+        if (result.last==Action::Format) stage(FormatStep::Capacity);
         trace::Scope read({"system","storage","tf_capacity"},pending.id);
 #ifdef P4_SIM
         if (!inserted || !readable) err=ESP_FAIL;
@@ -123,6 +152,7 @@ void execute()
     if (err!=ESP_OK) result.total=result.available=0;
     result.state=err==ESP_OK ? State::Ready : State::ReadFailed;
     if (err==ESP_OK) {
+        if (result.last==Action::Format) stage(FormatStep::Scan);
         trace::Scope scan({"system","storage","tf_scan"},pending.id);
 #ifdef P4_SIM
         if (!formatted) {
@@ -168,6 +198,11 @@ esp_err_t schedule(Action action,uint32_t parent,bool shutdown,uint32_t revision
         const bool allowed=destructive ? parent && before.state==State::Ready && before.revision==revision :
                            action==Action::Mount ? can_mount : before.attached();
         if (!files_held && (enabled || shutdown) && allowed) {
+            if (action==Action::Format) {
+                started_ms=now_ms();
+                status.step=FormatStep::FormatAndMount;
+            }
+            status.elapsed_s=0;
             status.last=action;
             pending=op;
             status.state=action==Action::Mount ? State::Mounting :
@@ -193,7 +228,13 @@ esp_err_t schedule(Action action,uint32_t parent,bool shutdown,uint32_t revision
 }
 }
 
-View view() { Guard guard; return status; }
+View view()
+{
+    Guard guard;
+    View snapshot=status;
+    if (snapshot.state==State::Formatting) snapshot.elapsed_s=(now_ms()-started_ms)/1000;
+    return snapshot;
+}
 bool claim_files()
 {
     Guard guard;

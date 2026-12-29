@@ -4,7 +4,10 @@
 namespace v2::storage {
 enum class Action { Mount, Refresh, Eject, Clean, Format };
 enum class State { Offline, Mounting, Ready, Reading, Formatting, Cleaning, Ejecting, MountFailed, ReadFailed, CleanupFailed };
+enum class FormatStep { FormatAndMount, Verify, Directories, Capacity, Scan };
 struct View {
+    FormatStep step;
+    uint32_t elapsed_s;
     State state;
     esp_err_t error;
     uint32_t revision;

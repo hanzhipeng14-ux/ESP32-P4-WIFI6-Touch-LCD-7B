@@ -242,11 +242,13 @@ void verify()
     check(storage::view().state==storage::State::Ready,"No early format");
     advance(260); down=false; advance(120);
     check(storage::view().state==storage::State::Formatting,"Hold starts format");
+    check(storage::view().step==storage::FormatStep::FormatAndMount,"Format stage");
+    snapshot("tf-formatting.bmp");
     check(storage::request(storage::Action::Refresh)==ESP_ERR_INVALID_STATE,"Format exclusive");
     finish_tf();
     const auto empty=storage::view();
     check(empty.state==storage::State::Ready && empty.last==storage::Action::Format &&
-          empty.indexed && empty.available==empty.total && !empty.files[0] && !empty.files[4],"Fresh volume");
+          empty.step==storage::FormatStep::Scan && empty.indexed && empty.available==empty.total && !empty.files[0] && !empty.files[4],"Fresh volume");
     snapshot("tf-formatted.bmp");
     tap(942,84); check(desktop_scene()==4,"Settings back");
     tap(620,190);
