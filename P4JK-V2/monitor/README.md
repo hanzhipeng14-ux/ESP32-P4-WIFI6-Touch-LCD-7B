@@ -133,3 +133,20 @@ PC 和固件需一起升级。应用启动时切换 UART0 至 921600，保留引
 
 ### INA226 采样重试
 按同一次检测会话统计。ina_first_fail 记录首次采样失败事件（耗时不含原采样），ina_retry1、ina_retry2 记录两次重试各自的耗时及结果。三者的非零结果合计为失败尝试数，重试成功次数为重试恢复数。ina_status 和原因、线电平为最终状态变化诊断，不重复计数。共享数据在整轮失败时失效，界面仅在首次连续通信故障且上次读数不足 3 秒时标注旧值。
+
+### 地图首屏操作清单
+
+按 APP map 查看。保留父子编号，异步子操作可能晚于入口结束。按模块和只异常筛选，部分父操作汇总子错误，不重复计算。密码及 Key 不记输入、内容、位置或请求 URL。
+
+| 模块 | 操作 |
+|---|---|
+| desktop / lifecycle / manager | home_map、app_start、app_suspend、app_resume、end_instance、retry_cleanup、close |
+| config | map_settings、map_key_read、map_submit、map_key_save、map_discard、map_leave |
+| gps / core | map_receiver、map_position、map_plan、map_gps_stop。GPS 任务最终退出另见 system / sensors 的 sensor_session |
+| wifi / clock | map_acquire、map_online、map_time、map_release |
+| cache | map_load、map_scratch、map_tile、map_pixels、map_tmp_free、map_cancel、map_free |
+| download | vec_get 底图、cva_get 中文注记。HTTP 结果按 0x50000 加状态码保存 |
+| decode / render | vec_png、cva_png、vec_bgr、cva_blend、map_open、map_show。显示耗时到 LVGL 提交，屏幕刷新单独测 |
+| ui / resources | map_retry、map_alloc、close_audit、cleanup_failed。登记为会话持有，瓦片增量看 map_pixels，回收看 map_free |
+
+实机需复核同一镜像首屏、缺 Key、无定位、断网、错误响应、取消和结束重试。核对 lost、峰值、退出稳定差额与最大连续块。记录完整前不验收。

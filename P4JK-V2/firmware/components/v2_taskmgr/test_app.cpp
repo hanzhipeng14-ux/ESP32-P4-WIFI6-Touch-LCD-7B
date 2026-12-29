@@ -1,4 +1,7 @@
 #include "test_app.hpp"
+#ifndef P4_SIM
+#include "map_app.hpp"
+#endif
 #include "v2_statusbar.hpp"
 #include "v2_gesture.hpp"
 #include "v2_trace.hpp"
@@ -167,6 +170,9 @@ esp_err_t resume_client(app::Id, void *context)
 const char *tag(app::Id id)
 {
     auto *c = find(id);
+#ifndef P4_SIM
+    if (maps::owns(id)) return "map";
+#endif
     return c ? tags[c-clients] : "app";
 }
 

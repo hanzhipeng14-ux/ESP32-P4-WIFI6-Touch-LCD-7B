@@ -6,6 +6,8 @@ from PIL import ImageFont
 root = Path(__file__).resolve().parent
 source = (root / "tf_page.cpp").read_text(encoding="utf8")
 source += (root / "sensor_page.inc").read_text(encoding="utf8")
+source += (root / "map_page.inc").read_text(encoding="utf8")
+source += (root.parent / "v2_map_render/render.cpp").read_text(encoding="utf8")
 chars = set("".join(re.findall(r'"([^"\n]*)"', source)))
 chars = {c for c in chars if ord(c) >= 32} | set("0123456789ABCDEFhttp://.fKiBs")
 pixels = bytearray()

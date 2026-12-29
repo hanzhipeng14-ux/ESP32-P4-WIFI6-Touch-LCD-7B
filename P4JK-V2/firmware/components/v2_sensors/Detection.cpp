@@ -23,6 +23,7 @@ std::atomic<bool> running{}, wanted{};
 // Only the worker touches these handles. Keep failed cleanup retryable.
 Battery meter;
 bool installed;
+bool gps_only;
 
 esp_err_t start_uart(int baud)
 {
@@ -64,7 +65,7 @@ void worker(void *context)
     bool active=false;
     auto prior=cleanup();
     if (prior==ESP_OK) {
-        bind(battery,local[battery-1],bat);
+        if (!gps_only) bind(battery,local[battery-1],bat);
         bind(gps,local[gps-1],nav);
     }
     d.power_error=bat.generation?ESP_OK:ESP_ERR_INVALID_STATE;
@@ -205,9 +206,10 @@ void worker(void *context)
 }
 }
 
-bool detect_open(uint32_t parent)
+bool detect_open(uint32_t parent,bool only_position)
 {
     if (running.exchange(true)) return false;
+    gps_only=only_position;
     wanted.store(true);
     void *mem=heap_caps_malloc(sizeof(Detection),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
     if (mem) {

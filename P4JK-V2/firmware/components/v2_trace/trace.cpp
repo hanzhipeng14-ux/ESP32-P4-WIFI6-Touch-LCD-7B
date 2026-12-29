@@ -19,7 +19,7 @@ struct Event {
     Snapshot delta;
     int32_t result, remaining;
 };
-constexpr uint32_t capacity = 64;
+constexpr uint32_t capacity = 224; // PSRAM only while connected: one full 20-tile map burst plus session events.
 Event *ring;
 portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
 uint32_t ids, written, floor_seq, generation;

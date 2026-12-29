@@ -36,6 +36,23 @@ class Operations(unittest.TestCase):
         self.h.ingest([line(i) for i in range(4,205)])
         self.assertEqual(ids(newest=True,recent=True), list(range(204,4,-1)))
 
+    def test_map_layers(self):
+        from operations import NAMES
+        events = [("gps","map_position",261), ("download","vec_get",0),
+                  ("download","cva_get",0x50000+403), ("decode","vec_png",264),
+                  ("config","map_key_read",0x1102), ("cache","map_free",0)]
+        self.h.ingest([line(i,app="map",module=m,action=a,result=r)
+                       for i,(m,a,r) in enumerate(events,1)])
+        session = self.h.sessions()[0]
+        self.assertEqual([result_label(r) for r in self.h.events(session,app="map",failed=True)],
+                         ["无定位，使用示例中心","HTTP 403","响应或图片无效","尚未设置 Key"])
+        self.assertEqual([r["action"] for r in self.h.events(session,module="download",failed=True)],["cva_get"])
+        sources = list(components.glob("v2_map_*/*.cpp"))+[components/"v2_settings/map_page.inc"]
+        for source in sources:
+            for tag in re.findall(r'"((?:map_|vec_|cva_)[a-z0-9_]+)"',source.read_text(encoding="utf8")):
+                if tag not in {"map_key"}:
+                    self.assertIn(tag,NAMES)
+
     def test_batch_failure_retry(self):
         actions = [("cleanup_failed",3,1), ("close_audit",3,1), ("close",4,-1),
                    ("end_instance",6,-1), ("batch_complete",6,-1), ("end_all",0,-1),

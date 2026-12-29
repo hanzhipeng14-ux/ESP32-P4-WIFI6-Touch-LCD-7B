@@ -1,5 +1,6 @@
 #ifndef P4_SIM
 #include "v2_fonts.hpp"
+#include "map_config.hpp"
 #endif
 #include "v2_settings.hpp"
 #include "v2_trace.hpp"
@@ -224,6 +225,7 @@ struct Painter {
 };
 
 #include "sensor_page.inc"
+#include "map_page.inc"
 
 void paint(lv_event_t *e)
 {
@@ -262,13 +264,13 @@ void paint(lv_event_t *e)
                                LV_SYMBOL_WIFI,LV_SYMBOL_UPLOAD,LV_SYMBOL_IMAGE};
     for (int i=0;i<7;++i) {
         const int y=89+i*53;
-        const bool selected=i==(sensor_view?2:3);
+        const bool selected=i==(map_tab?1:sensor_view?2:3);
         if (selected) {
             p.rect(14,y,4,45,2,aqua);
             p.rect(25,y,194,45,10,0x184d72,0x48cfff,0x22608b);
         }
-        p.icon(38,y+11,icons[i],selected ? aqua : i>=2 && i<=4 ? white : dim);
-        p.action(74,y+8,tabs[i],selected || (i>=2 && i<=4) ? white : muted,selected);
+        p.icon(38,y+11,icons[i],selected ? aqua : i>=1 && i<=4 ? white : dim);
+        p.action(74,y+8,tabs[i],selected || (i>=1 && i<=4) ? white : muted,selected);
     }
     p.rect(28,462,188,1,0,0x365077);
     p.icon(38,475,LV_SYMBOL_LIST);
@@ -277,6 +279,7 @@ void paint(lv_event_t *e)
     p.rect(869,17,139,47,12,0x203553,0x445f81);
     p.icon(885,29,LV_SYMBOL_LEFT,white);
     p.button(907,30,"返回桌面");
+    if (map_tab) { paint_map(p); return; }
     if (sensor_view) { paint_sensor(p); return; }
     p.text(252,29,"TF 卡管理",white,&settings_title);
     p.rect(390,25,237,32,9,card ? 0x0a3435 : 0x213047);
@@ -429,9 +432,12 @@ void click(lv_event_t *e)
     if (point.x>=nav_dx) {
         const int nx=point.x-nav_dx;
         if (nx<25 || nx>=219) return;
+        if (y>=142 && y<187) { enter_map(); return; }
+        if ((y>=195 && y<240) || (y>=248 && y<293) || (y>=301 && y<346)) leave_map();
         if (y>=195 && y<240) sensor_enter();
-        else if (y>=248 && y<293 && sensor_view) {
-            sensor_leave(); update(); lv_obj_invalidate(page);
+        else if (y>=248 && y<293) {
+            if (sensor_view) sensor_leave();
+            update(); lv_obj_invalidate(page);
         } else if (y>=301 && y<346) {
             if (sensor_view) { sensor_leave(); update(); lv_obj_invalidate(page); }
             route(Route::Wifi);
@@ -439,6 +445,7 @@ void click(lv_event_t *e)
         return;
     }
     if (y>=17 && y<64 && x>=869 && x<1008) { route(Route::Home); return; }
+    if (map_tab) { map_click(x,y); return; }
     if (sensor_view) { sensor_click(x,y); return; }
     if (y>=17 && y<64 && x>=735 && x<859) { route(Route::Wifi); return; }
     if (data.busy() || data.state==State::CleanupFailed) return;
@@ -501,6 +508,7 @@ bool open(lv_obj_t *parent,Navigate callback)
 void poll()
 {
     if (!page) return;
+    if (map_tab) { poll_map(); return; }
     if (sensor_view) { sensor_poll(); return; }
     const auto current=storage::view();
     if (current.revision==data.revision) {
@@ -527,6 +535,7 @@ void poll()
 
 void close()
 {
+    leave_map();
     if (sensor_view) sensor_leave();
     dismiss();
     if (page) lv_obj_delete(page);

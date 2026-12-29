@@ -1,2 +1,2 @@
 #pragma once
-#define TF_GLYPH_BYTES 60616
+#define TF_GLYPH_BYTES 63520

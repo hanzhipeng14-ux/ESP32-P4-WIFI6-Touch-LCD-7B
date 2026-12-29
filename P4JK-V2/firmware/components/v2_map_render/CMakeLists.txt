@@ -1,0 +1,1 @@
+idf_component_register(SRCS "render.cpp" INCLUDE_DIRS "include" REQUIRES v2_map_cache lvgl__lvgl PRIV_REQUIRES v2_settings v2_trace v2_statusbar)

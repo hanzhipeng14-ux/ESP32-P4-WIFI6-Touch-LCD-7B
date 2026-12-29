@@ -6,6 +6,9 @@
 #include "v2_trace.hpp"
 #include "lvgl.h"
 #include "test_app.hpp"
+#ifndef P4_SIM
+#include "map_app.hpp"
+#endif
 #include "card_input.hpp"
 #include "batch_cleanup.hpp"
 
@@ -347,6 +350,16 @@ bool build(lv_obj_t *root)
 }
 }
 
+#ifndef P4_SIM
+esp_err_t launch_map(uint32_t parent)
+{
+    if (panel || batch.timer || app::foreground()) return ESP_ERR_INVALID_STATE;
+    const auto result=maps::launch(parent);
+    manager_visible(false,app::list(nullptr,0)!=0);
+    return result;
+}
+#endif
+
 bool foreground() { return app::foreground()!=0; }
 
 esp_err_t launch(uint32_t parent)
@@ -403,6 +416,10 @@ esp_err_t shutdown()
         lock_controls(false);
         refresh();
     }
+#ifndef P4_SIM
+    const auto map_result=maps::shutdown();
+    if (map_result!=ESP_OK) return map_result;
+#endif
     const auto result = test_app::shutdown();
     if (result == ESP_OK) {
         close_panel(0);

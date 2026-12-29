@@ -21,8 +21,8 @@ struct Detection : PowerDetail {
     bool locked;
     int64_t now_ms;
 };
-// Called only by the settings view. Drivers live on the temporary worker.
-bool detect_open(uint32_t parent);
+// Used exclusively by settings or the map. Drivers live on the temporary worker.
+bool detect_open(uint32_t parent,bool gps_only=false);
 void detect_close();
 void detect_read(Detection &out);
 }

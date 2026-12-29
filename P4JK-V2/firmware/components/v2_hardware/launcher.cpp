@@ -17,6 +17,7 @@ LV_FONT_DECLARE(home_clock)
 LV_FONT_DECLARE(home_date)
 LV_FONT_DECLARE(home_small)
 LV_FONT_DECLARE(home_ui)
+LV_FONT_DECLARE(settings_title)
 #ifdef P4_SIM
 extern uint8_t backdrop[1024*600*3];
 #else
@@ -56,8 +57,8 @@ struct Screen {
 Screen ui{};
 lv_image_dsc_t image{};
 std::atomic<unsigned> current{1};
-enum Action { Settings, Monitor, Wifi, Test, Back };
-const char *const names[] = {"home_settings","home_monitor","home_wifi","home_test","home_back"};
+enum Action { Settings, Monitor, Wifi, Test, Back, Map };
+const char *const names[] = {"home_settings","home_monitor","home_wifi","home_test","home_back","home_map"};
 
 void hide(lv_obj_t *obj, bool hidden)
 {
@@ -67,7 +68,7 @@ void hide(lv_obj_t *obj, bool hidden)
 
 void enter(Action action)
 {
-    trace::Scope op({"system","desktop",names[action]});
+    trace::Scope op({action==Map?"map":"system","desktop",names[action]});
     hide(ui.error,true);
     switch (action) {
     case Settings:
@@ -88,6 +89,9 @@ void enter(Action action)
     case Wifi:
         open_wifi(nullptr);
         if (!wifi_visible()) op.result = ESP_FAIL;
+        break;
+    case Map:
+        op.result=ui.hooks.map?ui.hooks.map(op.id()):ESP_ERR_NOT_SUPPORTED;
         break;
     case Test:
         op.result = ui.hooks.launch(op.id());
@@ -294,6 +298,24 @@ bool mount(lv_obj_t *page, const Desktop &hooks)
     }
     for (int i=0;i<4;++i)
         if (!button(root,530+234*(i%2),92+230*(i/2),206,206,Action(i))) return false;
+#ifndef P4_SIM
+    if (hooks.map) {
+        auto *entry=box(root,530,47,440,42,0x123858,15);
+        if (!entry) return false;
+        auto *icon=lv_label_create(entry);
+        if (!icon) return false;
+        lv_obj_set_style_text_font(icon,&lv_font_montserrat_20,0);
+        lv_obj_set_style_text_color(icon,lv_color_hex(0x55edce),0);
+        lv_label_set_text_static(icon,LV_SYMBOL_GPS);
+        lv_obj_align(icon,LV_ALIGN_CENTER,-48,0);
+        auto *title=label(entry,0,0,"地图");
+        if (!title) return false;
+        lv_obj_set_style_text_font(title,fonts::face(fonts::Role::Menu,&settings_title),0);
+        lv_obj_center(title);
+        lv_obj_add_flag(entry,LV_OBJ_FLAG_CLICKABLE);
+        if (!lv_obj_add_event_cb(entry,click,LV_EVENT_CLICKED,reinterpret_cast<void *>(uintptr_t(Map)))) return false;
+    }
+#endif
     ui.error = label(root,155,522,"无法打开 请重试",Face::Text,0xffaa88);
     if (!ui.error) return false;
     back();

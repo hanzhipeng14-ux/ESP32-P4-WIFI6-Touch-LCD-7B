@@ -6,7 +6,17 @@ import sqlite3
 
 FIELDS = "v device boot firmware seq lost id parent app module action start end result ram dma psram remaining".split()
 TEXT = {"device", "boot", "firmware", "app", "module", "action"}
-NAMES = dict(home_settings="桌面设置", home_monitor="打开系统监控", home_wifi="桌面无线网络",
+NAMES = dict(home_map="桌面打开地图", map_settings="地图设置", map_submit="提交地图配置",
+             map_key_save="保存地图密钥", map_key_read="读取地图密钥", map_leave="退出地图设置",
+             map_discard="放弃未保存的输入", map_open="创建地图视图", map_alloc="登记地图资源",
+             map_receiver="启动地图定位", map_position="选取定位中心", map_plan="计算可见瓦片",
+             map_online="等待地图联网", map_time="等待地图校时", map_acquire="申请地图网络",
+             map_release="归还地图网络", map_scratch="申请解码工作区", map_load="加载地图视野",
+             map_pixels="申请瓦片像素", map_tile="处理单张瓦片", vec_get="下载矢量底图", cva_get="下载中文注记",
+             vec_png="解码矢量底图", cva_png="解码中文注记", vec_bgr="转换底图颜色",
+             cva_blend="叠加中文注记", map_show="提交瓦片显示", map_cancel="地图加载已取消",
+             map_retry="重新加载地图", map_free="释放地图缓存", map_tmp_free="释放解码工作区", map_gps_stop="停止地图定位",
+             home_settings="桌面设置", home_monitor="打开系统监控", home_wifi="桌面无线网络",
              gps_sync="GPS 系统校时", ntp_request="网络授时请求", ntp_sync="网络系统校时", clock_zone="北京时间设置",
              ntp_superseded="GPS 已校时，结束网络请求",
              ina_both_low="释放后两线均低", ina_scl_low="释放后 SCL 低", ina_sda_low="释放后 SDA 低",
@@ -115,6 +125,20 @@ class History:
 def result_label(row):
     if row["remaining"] > 0:
         return f"残留 {row['remaining']} 项 / {row['result']}"
+    if row["result"] and row["app"] == "map":
+        code = row["result"]
+        if 0x50000 <= code < 0x50400:
+            return f"HTTP {code - 0x50000}"
+        if row["action"] == "map_position" and code == 261:
+            return "无定位，使用示例中心"
+        if row["action"] == "map_key_read" and code == 0x1102:
+            return "尚未设置 Key"
+        if code == 0x7002:
+            return "连接失败，请检查网络与校时"
+        if code == 264:
+            return "响应或图片无效"
+        if code == 260:
+            return "图片超出容量"
     if row["result"] == 261 and row["action"] in ("ina_first_fail","ina_retry1","ina_retry2"):
         return "无应答"
     if row["result"]:
