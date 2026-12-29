@@ -15,6 +15,8 @@
 
 P2 模拟器复用存储请求和状态切换，以模拟设备代替 SDMMC 和 FAT VFS。增加 tf-missing.bmp、tf-error.bmp、tf-full.bmp，分别检查缺卡、读失败、满卡。实机目录分类和文件服务未接入。
 
+P3 在内存中模拟清理、格式化和目录统计。长按红色确认按钮满 3 秒执行模拟格式化，移动到按钮外或提前松开会清零进度。测试包含 tf-clean-prompt、tf-clean、tf-format-prompt、tf-hold、tf-formatted 截图。不会执行电脑文件清理或访问存储卡。
+
 ## 资源
 
 原始设计来自用户提供的 esp32_p4_rgb888.html。gemini.bgr 保留原 SVG 背景和卡片在 1024×600 下的静态渲染，动态读数和时钟由 LVGL 生成。共 1843200 字节，按 B、G、R 顺序存储。faces.a4 为首页数字、状态栏与设置文案的 4 位灰度字形，索引见 home_fonts.c。更改文案时检查字形覆盖和资源大小。TF 字库未接入。

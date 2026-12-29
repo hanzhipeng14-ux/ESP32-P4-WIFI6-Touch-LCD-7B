@@ -4,6 +4,8 @@
 
 ## 当前停在哪里
 
+2026-12-29 10:22 · P3 基线 cc9e18d。分类、专用缓存清理、格式化确认及模拟测试已完成。已核对 output/sim-20261229-102207-451 下标记、progress.log、tf-clean、tf-format-prompt、tf-hold 和 tf-formatted 截图，模拟器 PASS。下一步经授权增量编译并校验分区。P4 未编译刷写，真实格式化不得代替用户触发。实机仅已挂载且就绪的卡可格式化。未接入真实上传。
+
 2026-12-29 10:14 · P2 基线 8d9e7f4，新增 v2_storage、TF 页面及模拟测试，已核实 output/sim-20261229-101414-552/progress.log、标记及 settings、tf-missing、tf-error、tf-full、tf-off 截图，模拟通过。仅 PC 模拟，card.c、Slot 0 与 C6 共用控制器、供电回收、实际容量和 CPU1 稳定性需后续授权编译及上板。两个 cmd 和快捷方式不属本轮。
 
 2026-12-29 10:06 · P1 设置中心 TF 页在 8b815a2 上开发，已核对 output/sim-20261229-100607-376 的完成标记、progress.log、settings.bmp、tf-share.bmp、tf-off.bmp，模拟验证通过。下一步按阶段确认 P2。实机驱动未接入，后续 WiFi 文件服务由用户手动开启，上传无需密码。未授权编译刷写 P4。

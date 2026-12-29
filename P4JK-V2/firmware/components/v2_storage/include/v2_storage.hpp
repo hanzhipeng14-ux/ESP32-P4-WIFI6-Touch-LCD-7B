@@ -2,21 +2,28 @@
 #include "v2_memory.hpp"
 
 namespace v2::storage {
-enum class Action { Mount, Refresh, Eject };
-enum class State { Offline, Mounting, Ready, Reading, Ejecting, MountFailed, ReadFailed, CleanupFailed };
+enum class Action { Mount, Refresh, Eject, Clean, Format };
+enum class State { Offline, Mounting, Ready, Reading, Formatting, Cleaning, Ejecting, MountFailed, ReadFailed, CleanupFailed };
 struct View {
     State state;
     esp_err_t error;
     uint32_t revision;
     uint64_t total, available;
     unsigned width, khz;
-    bool busy() const { return state==State::Mounting || state==State::Reading || state==State::Ejecting; }
+    uint64_t bytes[7];
+    uint32_t files[7];
+    uint32_t removed;
+    bool indexed;
+    Action last;
+    bool busy() const { return state==State::Formatting || state==State::Cleaning || state==State::Mounting || state==State::Reading || state==State::Ejecting; }
     bool attached() const { return state==State::Ready || state==State::ReadFailed; }
 };
 esp_err_t start(Resources &);
 esp_err_t stop();
 View view();
 esp_err_t request(Action action, uint32_t parent=0);
+// Destructive requests require the revision displayed in the confirmation dialog.
+esp_err_t confirm(Action action, uint32_t revision, uint32_t parent);
 #ifdef P4_SIM
 void simulate(bool inserted, bool readable=true, bool full=false);
 void complete();

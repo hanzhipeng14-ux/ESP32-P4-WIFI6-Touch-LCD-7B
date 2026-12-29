@@ -4,18 +4,28 @@
 #include "sdmmc_cmd.h"
 #include "sd_pwr_ctrl_by_on_chip_ldo.h"
 #include "esp_vfs_fat.h"
+#include "ff.h"
+#include "diskio_sdmmc.h"
+#include "esp_heap_caps.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
 
 _Static_assert(CONFIG_ESP_HOSTED_SDIO_SLOT == 1, "TF requires exclusive use of SDMMC slot 0");
 static sdmmc_card_t *card;
 static sd_pwr_ctrl_handle_t power;
 static esp_err_t teardown;
 static int prior_slots;
-static bool slot_owned;
+static bool slot_owned, detached;
 
 // FAT VFS ignores the return from host.deinit_p. Retain it so the UI cannot
 // announce safe removal after a failed driver teardown.
 static esp_err_t release_slot(int slot)
 {
+    detached = true;
     sdmmc_host_state_t state = {0};
     esp_err_t err = sdmmc_host_get_state(&state);
     if (slot != SDMMC_HOST_SLOT_0 || err != ESP_OK) return teardown = ESP_ERR_INVALID_STATE;
@@ -65,6 +75,7 @@ esp_err_t tf_mount(unsigned *width, unsigned *khz)
         release_power();
         return teardown == ESP_OK ? err : teardown;
     }
+    detached = false;
     slot_owned = true;
     *width = 1U << card->log_bus_width;
     *khz = card->real_freq_khz > 0 ? (unsigned)card->real_freq_khz : 0;
@@ -89,3 +100,125 @@ esp_err_t tf_eject(void)
     if (err != ESP_OK) teardown = err;
     return teardown;
 }
+
+static const char *const folders[] = {"maps","tracks","themes","ota","sys","fonts","sys/cache"};
+
+static esp_err_t drive(char *path)
+{
+    if (!card || detached || sdmmc_get_status(card) != ESP_OK) return ESP_ERR_INVALID_STATE;
+    BYTE id = ff_diskio_get_pdrv_card(card);
+    if (id >= FF_VOLUMES || id > 9) return ESP_ERR_INVALID_STATE;
+    path[0] = '0' + id;
+    path[1] = ':';
+    path[2] = '/';
+    path[3] = 0;
+    return ESP_OK;
+}
+
+esp_err_t tf_format(void)
+{
+    char path[4];
+    if (drive(path) != ESP_OK) return ESP_ERR_INVALID_STATE;
+    // IDF 6.0.3 can free the card on failed remount yet return the mkfs result.
+    esp_err_t err = esp_vfs_fat_sdcard_format(CONFIG_BSP_SD_MOUNT_POINT, card);
+    if (detached) {
+        card = NULL;
+        release_power();
+        teardown = ESP_FAIL; // VFS context is no longer safe to reuse.
+        return teardown;
+    }
+    if (err != ESP_OK) return err;
+    uint64_t total = 0, available = 0;
+    err = tf_capacity(&total, &available);
+    if (err != ESP_OK || !total || available > total) return ESP_FAIL;
+    return ESP_OK;
+}
+
+esp_err_t tf_prepare_dirs(void)
+{
+    char path[32];
+    if (drive(path) != ESP_OK) return ESP_ERR_INVALID_STATE;
+    for (size_t i=0; i<sizeof(folders)/sizeof(folders[0]); ++i) {
+        strcpy(path+3, folders[i]);
+        if (f_mkdir(path) != FR_OK) return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+// Bounded, iterative traversal. No recursion on the worker's internal stack.
+enum { LEVELS=32, PATH_BYTES=1024 };
+typedef struct {
+    FF_DIR dirs[LEVELS];
+    size_t lengths[LEVELS];
+    FILINFO file;
+    char path[PATH_BYTES];
+} Walk;
+
+static esp_err_t walk(uint64_t *bytes, uint32_t *files, uint32_t *removed)
+{
+    Walk *w = heap_caps_calloc(1, sizeof(*w), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!w) return ESP_ERR_NO_MEM;
+    esp_err_t err = drive(w->path);
+    if (err != ESP_OK) { free(w); return err; }
+    if (removed) strcpy(w->path+3, "sys/cache");
+    FRESULT r = f_opendir(&w->dirs[0], w->path);
+    if (r != FR_OK) {
+        free(w);
+        return removed && r == FR_NO_PATH ? ESP_OK : ESP_FAIL;
+    }
+    unsigned depth=1, group=6, steps=0;
+    w->lengths[0] = strlen(w->path);
+    const int64_t deadline = esp_timer_get_time()+30000000;
+    while (depth) {
+        if ((++steps % 32)==0) {
+            vTaskDelay(1);
+            if (esp_timer_get_time() >= deadline) { err=ESP_ERR_TIMEOUT; break; }
+        }
+        FF_DIR *dir = &w->dirs[depth-1];
+        if (f_readdir(dir, &w->file) != FR_OK) { err=ESP_FAIL; break; }
+        const char *name = w->file.fname;
+        if (!*name) {
+            --depth;
+            if (f_closedir(dir) != FR_OK) { err=ESP_FAIL; break; }
+            continue;
+        }
+        if (!strcmp(name,".") || !strcmp(name,"..")) continue;
+        if (strpbrk(name,"/\\:") || !strcmp(name,"?")) { err=ESP_ERR_INVALID_ARG; break; }
+        const bool folder = (w->file.fattrib & AM_DIR) != 0;
+        const size_t n = strlen(name);
+        if (removed) {
+            // Only direct, ordinary temporary files. Never recurse or follow aliases.
+            if (folder || (w->file.fattrib & (AM_SYS|AM_HID|AM_RDO)) ||
+                n<=4 || strcasecmp(name+n-4,".tmp") || name[0]=='.') continue;
+        } else {
+            if (depth==1) {
+                group=6;
+                if (folder) for (unsigned i=0;i<6;++i)
+                    if (!strcasecmp(name,folders[i])) { group=i; break; }
+            }
+            if (!folder) {
+                bytes[group]+=w->file.fsize;
+                ++files[group];
+                continue;
+            }
+        }
+        size_t pos=w->lengths[depth-1];
+        if (pos+n+2>sizeof(w->path)) { err=ESP_ERR_INVALID_SIZE; break; }
+        if (w->path[pos-1]!='/') w->path[pos++]='/';
+        memcpy(w->path+pos,name,n+1);
+        if (removed) {
+            if (f_unlink(w->path)!=FR_OK) { err=ESP_FAIL; break; }
+            ++*removed;
+        } else {
+            if (depth>=LEVELS) { err=ESP_ERR_INVALID_SIZE; break; }
+            if (f_opendir(&w->dirs[depth],w->path)!=FR_OK) { err=ESP_FAIL; break; }
+            w->lengths[depth++]=pos+n;
+        }
+    }
+    while (depth) f_closedir(&w->dirs[--depth]);
+    free(w);
+    return err;
+}
+
+esp_err_t tf_scan(uint64_t *bytes,uint32_t *files) { return walk(bytes,files,NULL); }
+esp_err_t tf_clean(uint32_t *removed) { return walk(NULL,NULL,removed); }

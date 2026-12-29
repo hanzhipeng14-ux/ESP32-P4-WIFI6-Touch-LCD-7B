@@ -13,7 +13,7 @@ namespace {
 #ifdef P4_SIM
 // Simulator completes pending operations explicitly on its UI thread.
 struct Guard { ~Guard() {} };
-bool inserted=true, readable=true, full;
+bool inserted=true, readable=true, full, cleaned, formatted;
 #else
 portMUX_TYPE lock=portMUX_INITIALIZER_UNLOCKED;
 struct Guard {
@@ -41,6 +41,10 @@ void execute()
 {
     View result=view();
     esp_err_t err=ESP_OK;
+    result.indexed=false;
+    result.removed=0;
+    for (auto &n:result.bytes) n=0;
+    for (auto &n:result.files) n=0;
     if (result.state==State::Ejecting) {
 #ifndef P4_SIM
         err=tf_eject();
@@ -66,12 +70,48 @@ void execute()
             return;
         }
     }
+    esp_err_t operation=ESP_OK;
+    if (result.state==State::Formatting) {
+        {
+            trace::Scope format({"system","storage","tf_mkfs"},pending.id);
+#ifdef P4_SIM
+            if (!inserted || !readable) err=ESP_FAIL;
+            else { formatted=cleaned=true; full=false; }
+#else
+            err=tf_format();
+#endif
+            format.result=err;
+        }
+        if (err!=ESP_OK) {
+            result.state=State::ReadFailed;
+#ifndef P4_SIM
+            if (tf_cleanup_failed()) result.state=State::CleanupFailed;
+#endif
+            result.total=result.available=0;
+            finish(result,err);
+            return;
+        }
+        trace::Scope dirs({"system","storage","tf_dirs"},pending.id);
+#ifndef P4_SIM
+        operation=tf_prepare_dirs();
+#endif
+        dirs.result=operation;
+    } else if (result.state==State::Cleaning) {
+        trace::Scope clean({"system","storage","tf_purge"},pending.id);
+#ifdef P4_SIM
+        if (!inserted || !readable) operation=ESP_FAIL;
+        else if (!cleaned) { result.removed=2; cleaned=true; }
+#else
+        operation=tf_clean(&result.removed);
+#endif
+        clean.result=operation;
+    }
     {
         trace::Scope read({"system","storage","tf_capacity"},pending.id);
 #ifdef P4_SIM
         if (!inserted || !readable) err=ESP_FAIL;
         result.total=32000000000ULL;
-        result.available=full ? 0 : 20600000000ULL;
+        result.available=full ? 0 : formatted ? result.total : cleaned ? 20700000000ULL : 20600000000ULL;
 #else
         err=tf_capacity(&result.total,&result.available);
 #endif
@@ -80,7 +120,26 @@ void execute()
     }
     if (err!=ESP_OK) result.total=result.available=0;
     result.state=err==ESP_OK ? State::Ready : State::ReadFailed;
-    finish(result,err);
+    if (err==ESP_OK) {
+        trace::Scope scan({"system","storage","tf_scan"},pending.id);
+#ifdef P4_SIM
+        if (!formatted) {
+            constexpr unsigned units[]={62,18,11,9,7,4,3};
+            constexpr unsigned counts[]={2450,320,128,4,512,16,28};
+            for (unsigned i=0;i<7;++i) {
+                result.bytes[i]=uint64_t(units[i])*100000000;
+                result.files[i]=counts[i];
+            }
+            if (cleaned) { result.bytes[4]-=100000000; result.files[4]-=2; }
+            if (full) result.bytes[6]+=result.total-(cleaned ? 11300000000ULL : 11400000000ULL);
+        }
+#else
+        scan.result=tf_scan(result.bytes,result.files);
+#endif
+        result.indexed=scan.result==ESP_OK;
+        if (operation==ESP_OK) operation=scan.result;
+    }
+    finish(result,err!=ESP_OK ? err : operation);
 }
 
 #ifndef P4_SIM
@@ -91,10 +150,11 @@ void worker(void *)
 }
 #endif
 
-esp_err_t schedule(Action action,uint32_t parent,bool shutdown)
+esp_err_t schedule(Action action,uint32_t parent,bool shutdown,uint32_t revision=0)
 {
     const char *name=action==Action::Mount ? "tf_mount" :
-                     action==Action::Refresh ? "tf_refresh" : "tf_eject";
+                     action==Action::Refresh ? "tf_refresh" : action==Action::Eject ? "tf_eject" :
+                     action==Action::Clean ? "tf_clean" : "tf_format";
     auto op=trace::begin({"system","storage",name},parent);
     View before{};
     bool accepted=false;
@@ -102,10 +162,15 @@ esp_err_t schedule(Action action,uint32_t parent,bool shutdown)
         Guard guard;
         before=status;
         const bool can_mount=before.state==State::Offline || before.state==State::MountFailed;
-        if ((enabled || shutdown) && (action==Action::Mount ? can_mount : before.attached())) {
+        const bool destructive=action==Action::Format || action==Action::Clean;
+        const bool allowed=destructive ? parent && before.state==State::Ready && before.revision==revision :
+                           action==Action::Mount ? can_mount : before.attached();
+        if ((enabled || shutdown) && allowed) {
+            status.last=action;
             pending=op;
             status.state=action==Action::Mount ? State::Mounting :
-                         action==Action::Refresh ? State::Reading : State::Ejecting;
+                         action==Action::Refresh ? State::Reading : action==Action::Format ? State::Formatting :
+                         action==Action::Clean ? State::Cleaning : State::Ejecting;
             status.error=ESP_OK;
             ++status.revision;
             accepted=true;
@@ -127,7 +192,17 @@ esp_err_t schedule(Action action,uint32_t parent,bool shutdown)
 }
 
 View view() { Guard guard; return status; }
-esp_err_t request(Action action,uint32_t parent) { return schedule(action,parent,false); }
+esp_err_t request(Action action,uint32_t parent)
+{
+    if (action!=Action::Mount && action!=Action::Refresh && action!=Action::Eject) return ESP_ERR_INVALID_ARG;
+    return schedule(action,parent,false);
+}
+
+esp_err_t confirm(Action action,uint32_t revision,uint32_t parent)
+{
+    if (action!=Action::Clean && action!=Action::Format) return ESP_ERR_INVALID_ARG;
+    return schedule(action,parent,false,revision);
+}
 
 esp_err_t start(Resources &)
 {
