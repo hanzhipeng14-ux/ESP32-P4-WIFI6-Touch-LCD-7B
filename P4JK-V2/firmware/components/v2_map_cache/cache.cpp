@@ -17,6 +17,7 @@ namespace v2::maps {
 namespace {
 constexpr size_t bytes=side*side*3;
 constexpr size_t work=input_limit+scratch_size;
+static_assert(Preview::bytes<=work);
 void evict(Cache &c)
 {
     auto &last=c.slots[c.count.load()+--c.retained];
@@ -233,7 +234,7 @@ int lanes(Cache &c,Pool &pool,Lane *jobs,const Key &key,int wanted,uint32_t pare
 
 // Publish ready bases in completion order. Labels use a single copy-on-write
 // slot. The UI acknowledges the exchange before the loader recycles old pixels.
-esp_err_t publish(Cache &c,Lane &l,Decoder &decoder,uint32_t parent)
+esp_err_t publish(Cache &c,Lane &l,Decoder &decoder,uint32_t parent,uint8_t *&spare)
 {
     if (l.result) return l.result;
     Slot out{};
@@ -241,7 +242,8 @@ esp_err_t publish(Cache &c,Lane &l,Decoder &decoder,uint32_t parent)
     out.tile=l.tile;
     {
         trace::Scope alloc({"map","cache","map_pixels"},parent);
-        out.pixels=allocate(c,bytes);
+        out.pixels=spare?spare:allocate(c,bytes);
+        spare=nullptr;
         if (!out.pixels) return alloc.result=ESP_ERR_NO_MEM;
     }
     if (l.label) memcpy(out.pixels,c.slots[l.index].pixels,bytes);
@@ -267,7 +269,9 @@ esp_err_t publish(Cache &c,Lane &l,Decoder &decoder,uint32_t parent)
         out=c.replacement;
         c.replacement={};
     }
-    c.memory.drop(out.pixels,bytes);
+    // The UI has detached the old RGB tile before acknowledging the swap.
+    if (l.label && !err && !c.cancel) spare=out.pixels;
+    else c.memory.drop(out.pixels,bytes);
     return err;
 }
 
@@ -277,13 +281,14 @@ esp_err_t phase(Cache &c,Lane *jobs,int n,Decoder &decoder,bool label,uint32_t p
     const int count=label?c.ready.load():c.count.load();
     int next=label?0:c.ready.load(),busy=0;
     esp_err_t error=ESP_OK;
+    uint8_t *spare=nullptr;
     trace::Operation ops[3]{};
     while (busy || (!c.cancel && next<count)) {
         bool progressed=false;
         for (int i=0;i<n;++i) {
             auto &l=jobs[i];
             if (l.state==2) {
-                auto e=c.cancel?ESP_ERR_INVALID_STATE:publish(c,l,decoder,ops[i].id);
+                auto e=c.cancel?ESP_ERR_INVALID_STATE:publish(c,l,decoder,ops[i].id,spare);
                 if (first && first->id && c.ready) trace::finish(*first,ESP_OK);
                 trace::finish(ops[i],e);
                 if (e && (!error || e==ESP_ERR_NO_MEM)) error=e;
@@ -305,6 +310,7 @@ esp_err_t phase(Cache &c,Lane *jobs,int n,Decoder &decoder,bool label,uint32_t p
         }
         if (!progressed && busy) vTaskDelay(1);
     }
+    c.memory.drop(spare,bytes);
     if (first && first->id) trace::finish(*first,c.cancel?ESP_ERR_INVALID_STATE:error);
     return stage.result=c.cancel?ESP_ERR_INVALID_STATE:error;
 }
@@ -381,6 +387,10 @@ esp_err_t load_tiles(Cache &c,const Key &key,uint32_t parent,Pool &pool,int coun
         prefetch(c,jobs,n,decoder,t.id());
         if (c.cancel) t.result=ESP_ERR_INVALID_STATE;
     }
+    if (!base && !labels && !c.cancel && !c.shutdown && esp_timer_get_time()>=c.prior.next_save) {
+        write_preview(c,jobs[0].tmp);
+        c.prior.next_save=esp_timer_get_time()+30000000;
+    }
     decoder.close(parent);
     {
         trace::Scope t({"map","cache","map_tmp_free"},parent);
@@ -424,6 +434,10 @@ esp_err_t fetch(Cache &c,const Key &key,uint32_t parent,Pool &pool)
 }
 esp_err_t run(Cache &c,uint32_t parent,Pool &pool)
 {
+    if (!c.prior.tried) {
+        c.prior.tried=true;
+        read_preview(c);
+    }
     Key key{};
     auto err=load(key,parent);
     if (err || c.cancel) return err?err:ESP_ERR_INVALID_STATE;
@@ -456,7 +470,7 @@ void worker(void *arg)
         int checks=0;
         while (c.service==2) {
             auto age=esp_timer_get_time()-since;
-            if (c.shutdown || age>=120000000 || !pool.acquired ||
+            if (c.shutdown || !pool.acquired ||
                 (!pool.clients[0].handle && !pool.clients[1].handle && !pool.clients[2].handle) ||
                 (!(checks++%10) && (!pool.online() ||
                  heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<96*1024))) {
@@ -468,7 +482,13 @@ void worker(void *arg)
                 }
                 break;
             }
-            if (age>=30000000) pool.trim(1,c.parent);
+            if (age>=30000000) {
+                for (int i=1;i<3 && !pool.clients[0].handle;++i) {
+                    pool.clients[0].handle=pool.clients[i].handle;
+                    pool.clients[i].handle=nullptr;
+                }
+                pool.trim(1,c.parent);
+            }
             vTaskDelay(pdMS_TO_TICKS(30));
         }
     }
@@ -536,6 +556,9 @@ void clear(Cache &c)
 {
     for (auto &s:c.slots) { c.memory.drop(s.pixels,bytes); s={}; }
     c.retained=0;
+    c.prior.available=false;
+    c.prior.tried=false;
+    c.memory.drop(c.prior.pixels,Preview::bytes);
     c.memory.report(c.parent);
 }
 }

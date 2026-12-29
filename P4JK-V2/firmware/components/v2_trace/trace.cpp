@@ -19,7 +19,8 @@ struct Event {
     Snapshot delta;
     int32_t result, remaining;
 };
-constexpr uint32_t capacity = 224; // PSRAM only while connected: one full 20-tile map burst plus session events.
+constexpr uint32_t burst=4096, minimum=224;
+uint32_t capacity=minimum;
 Event *ring;
 portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
 uint32_t ids, written, floor_seq, generation;
@@ -47,13 +48,21 @@ bool enable(bool on)
 {
     if (on == (ring != nullptr)) return true;
     Event *next_ring = nullptr;
+    uint32_t count=burst;
     if (on) {
-        void *storage = heap_caps_malloc(sizeof(Event)*capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        constexpr unsigned caps=MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+        if (heap_caps_get_free_size(caps)<4*1024*1024+sizeof(Event)*burst) count=minimum;
+        void *storage = heap_caps_malloc(sizeof(Event)*count,caps);
+        if (!storage && count!=minimum) {
+            count=minimum;
+            storage=heap_caps_malloc(sizeof(Event)*count,caps);
+        }
         if (!storage) return false;
-        next_ring = new (storage) Event[capacity]{};
+        next_ring = new (storage) Event[count]{};
     }
     portENTER_CRITICAL(&lock);
     auto *previous = ring;
+    capacity=count;
     ring = next_ring;
     floor_seq = written;
     if (++generation == 0) ++generation;

@@ -7,7 +7,16 @@
 namespace v2::maps {
 enum class Step { Key,Network,Clock,Loading,Base,Labels,Memory,Complete,Cancelled };
 struct Slot { Tile tile; uint8_t *pixels; uint32_t parent; bool complete; unsigned changed; };
+struct Preview {
+    static constexpr int w=512,h=278,bytes=w*h*3;
+    uint8_t *pixels{};
+    Camera camera{};
+    std::atomic<bool> available{};
+    bool tried{};
+    int64_t next_save{};
+};
 struct Cache {
+    Preview prior;
     Camera camera{};
     Memory memory;
     static constexpr int capacity=48;
@@ -25,4 +34,7 @@ struct Cache {
 };
 esp_err_t start(Cache &cache,Camera camera,bool force);
 void clear(Cache &cache);
+bool capture(Cache &cache,uint8_t *pixels);
+void read_preview(Cache &cache);
+void write_preview(Cache &cache,uint8_t *scratch);
 }

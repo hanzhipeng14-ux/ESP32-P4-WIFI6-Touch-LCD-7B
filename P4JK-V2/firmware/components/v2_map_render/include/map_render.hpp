@@ -12,10 +12,14 @@ struct View {
     void place(Camera center);
     lv_obj_t *objects[limit]{};
     const char *mode="北京示例区";
-    lv_obj_t *sheet{};
+    lv_obj_t *sheet{},*prior{},*waiting{};
+    lv_image_dsc_t history{};
+    void show_prior(Cache &,Camera);
+    void hide_prior(Cache &);
     void *accelerator{};
     uint8_t *scaled{};
     lv_image_dsc_t zoomed{};
+    int last_scale{},crop_x{},crop_y{};
     bool using_zoom{},software{};
     bool scale_sheet(Cache &,int,int,int);
     void restore_sheet(Cache &);
@@ -25,7 +29,7 @@ struct View {
     bool fallback{};
     void pack(Cache &);
     bool covers(const Cache &,Camera) const;
-    void prepare(Cache &);
+    void prepare(Cache &,Camera);
     void remove_tiles();
     void reset();
     void preview(Cache &,Camera);

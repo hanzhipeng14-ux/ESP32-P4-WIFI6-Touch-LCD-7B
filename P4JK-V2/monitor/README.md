@@ -167,7 +167,7 @@ net_ram、net_dma 低于 64、48 KiB 或 net_ram_block、net_dma_block 低于 32
 
 使用 python -X utf8 -B monitor/map_compare.py 810bca324a7b4895 新启动编号，分别汇总开机前 180 秒。旧镜像 85b7ae5ba6083bb9。尽量复现相同联网、预热、视野和手势，前 140 秒内结束地图再等待 30 秒。手势取与操作时间相交的整段采样窗，显示帧率含静止时间，数据可能有缺口，不等同输入延时。对照前检查设备、启动、采样模式、操作缺失和场景。最大连续块最低值是各次采样中最大可分配块的最小值，DMA 和内部 RAM 重叠。
 
-map_canvas 申请画布，map_pack 分片拼接，map_sheet 启用，map_sheet_hit 复用。map_peak、map_left 的 remaining 单位为 B，分别为本轮受管 PSRAM 缓冲申请峰值与清理后余额，在 map_free 期间发布，仅含瓦片、画布和下载解码工作区，不含 LVGL、TLS、任务栈、会话或堆管理开销。未收到不能推断为零。退出核对 close_audit 和系统堆，挂起释放不等于实例结束。
+map_canvas 申请画布，map_pack 分片拼接，map_sheet 启用，map_sheet_hit 复用。map_peak、map_left 的 remaining 单位为 B，分别为本轮受管 PSRAM 缓冲申请峰值与清理后余额，在 map_free 期间发布，仅含瓦片、画布、过渡图和下载解码工作区，不含 LVGL、TLS、任务栈、会话或堆管理开销。未收到不能推断为零。退出核对 close_audit 和系统堆，挂起释放不等于实例结束。
 
 ### 地图内部 RAM、PPA 和 CPU1
 
@@ -177,6 +177,9 @@ map_ppa、map_ppa_free 是独立 SRM 客户端注册和注销。map_pack 记录�
 
 ### 地图多路下载和分层显示
 
-- 同时最多三个 HTTPS 客户端。net_lane1、net_lane2、net_lane3 成功时 remaining 记录响应正文大小，PC 按整次请求耗时计算有效速率，包含连接和重试。net_keep 指复用 HTTP 客户端发送请求，不能单独证明服务器维持了原 TCP 连接。net_close 表示会话池主动清理。空闲约 30 秒保留第一路，约 120 秒关闭，网络变化、挂起和内存紧张可提前关闭。无线需求在连接清理后释放。连接池空闲期间协调任务保留 12 KiB 栈。
+- 同时最多三个 HTTPS 客户端。net_lane1、net_lane2、net_lane3 成功时 remaining 记录响应正文大小，PC 按整次请求耗时计算有效速率，包含连接和重试。net_keep 指复用 HTTP 客户端发送请求，不能单独证明服务器维持了原 TCP 连接。net_close 表示会话池主动清理。空闲约 30 秒收缩到最多一路，前台取消 120 秒主动关闭，网络变化、挂起和内存紧张可提前关闭。无线需求在连接清理后释放。连接池空闲期间协调任务保留 12 KiB 栈。
 - map_first 从底图调度开始计到首张可用（含缓存），不含联网和校时。map_bases、map_labels 分别计两阶段，map_show、map_label_show 是 LVGL 提交。map_prefetch 在可视区完成后尝试最多两张相邻底图。map_load 含预取，和旧版总耗时口径有差别。首屏速度另核对进入地图到首次 map_show 的时间差。
-- 实机测试冷启动、连续拖动、快速缩放、断网恢复、挂起和退出。检查线路数、连接重建、地图底图先出现、注记逐张补全、map_left 与 close_audit。完整观测空闲回收需另留连续 120 秒无新批次。序号缺失时不作完整验收。
+- 实机测试冷启动、连续拖动、快速缩放、断网恢复、挂起和退出。检查线路数、连接重建、地图底图先出现、注记逐张补全、map_left 与 close_audit。留连续 120 秒无新批次后再拖动，检查复用或服务器断开后的重连。序号缺失时不作完整验收。
+
+- map_prev_read、map_prev_save 对应 TF 卡 /sys/cache/mapprev.bin 的历史预览，map_prev_copy、map_prev_show、map_prev_hide 记录过渡图准备、显示提交、移除。仅 map_prev_show 成功能说明已提交过渡图。首次没有缓存、位置不重叠、倍率超范围或内存不足时看加载提示。map_load 含预览读写，分开对比首图和注记耗时。
+- python -B monitor/map_compare.py --seconds 0 启动编号 可回放整次启动，默认前 180 秒。序号缺口按全系统已入库最大序号减行数，不含尚未传到的尾部。连接时操作缓冲优先 4096 条，内存紧张回退 224 条。每轮最多 32 条，前 8 条后按 80 ms 预算控制。断开监控释放缓冲。

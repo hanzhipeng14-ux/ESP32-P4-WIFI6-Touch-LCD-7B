@@ -17,6 +17,8 @@ NAMES = dict(net_connect="地图建立连接", net_retry1="地图重新连接 1"
              map_discard="放弃未保存的输入", map_open="创建地图视图", map_alloc="登记地图资源",
              net_lane1="地图线路 1", net_lane2="地图线路 2", net_lane3="地图线路 3",
              map_prefetch="周边底图预载", map_single="单路降级", net_keep="复用地图连接", net_close="关闭地图连接", vec_retry="重试底图",
+             map_prev_read="读取历史预览", map_prev_save="保存地图预览", map_prev_copy="准备过渡图",
+             map_prev_show="显示过渡图", map_prev_hide="移除过渡图",
              map_first="首张底图就绪", map_bases="底图阶段", map_labels="注记阶段", map_label_tile="处理单张注记",
              map_label_show="提交中文注记", map_decode="地图解码任务", map_cpu1="启动 CPU1 解码", map_cpu1_end="停止 CPU1 解码",
              map_fast="申请解码内存", map_fast_free="归还解码内存", map_ppa="注册地图加速",

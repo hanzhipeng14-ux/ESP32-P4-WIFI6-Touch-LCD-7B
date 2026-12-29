@@ -202,7 +202,9 @@ void tick()
     send_calls = send_us = 0;
     char line[896];
     if (synced) {
-        for (unsigned i = 0; i < 8; ++i) {
+        const auto deadline=esp_timer_get_time()+80000;
+        for (unsigned i = 0; i < 32; ++i) {
+            if (i>=8 && esp_timer_get_time()>=deadline) break;
             if (!event_record(cursor, line, sizeof(line))) break;
         }
         if (requested_stages) stage_record(line, sizeof(line));

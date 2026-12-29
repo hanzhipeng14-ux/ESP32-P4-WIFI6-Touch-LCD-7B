@@ -84,6 +84,10 @@ bool View::create(lv_event_cb_t retry,lv_event_cb_t locate)
     lv_obj_set_style_bg_opa(page,LV_OPA_COVER,0);
     lv_obj_set_style_text_font(page,&settings_body,0);
     lv_obj_set_style_text_color(page,lv_color_hex(0xf0fbff),0);
+    waiting=lv_label_create(page);
+    if (!waiting) return false;
+    lv_label_set_text_static(waiting,"正在加载地图");
+    lv_obj_center(waiting);
     marker=lv_obj_create(page);
     if (!marker) return false;
     lv_obj_remove_style_all(marker);
@@ -121,6 +125,7 @@ bool View::create(lv_event_cb_t retry,lv_event_cb_t locate)
 void View::update(Cache &c)
 {
     int ready=c.ready;
+    if (!prior && c.prior.available && !shown) show_prior(c,c.camera);
     while (shown<ready && !failed) {
         const auto &slot=c.slots[shown];
         trace::Scope t({"map","render","map_show"},slot.parent);
@@ -137,11 +142,17 @@ void View::update(Cache &c)
             objects[shown]=img;
             lv_image_set_src(img,&d);
             lv_image_set_pivot(img,0,0);
+            lv_image_set_antialias(img,false);
             lv_obj_set_pos(img,slot.tile.left,slot.tile.top);
-            lv_obj_move_to_index(img,0);
+            lv_obj_move_to_index(img,prior?1:0);
             ++shown;
         }
     }
+    if ((c.done && c.count) || shown || prior) {
+        if (!lv_obj_has_flag(waiting,LV_OBJ_FLAG_HIDDEN)) lv_obj_add_flag(waiting,LV_OBJ_FLAG_HIDDEN);
+    }
+    if (shown && shown==c.count && c.prior.available) hide_prior(c);
+    if (c.done && !c.prior.available && c.prior.pixels) c.memory.drop(c.prior.pixels,Preview::bytes);
     int index=c.handoff;
     if (index>=0 && (index<shown || failed) && c.handoff.compare_exchange_strong(index,-2)) {
         auto &s=c.slots[index];
@@ -179,6 +190,7 @@ void View::update(Cache &c)
         break;
     case Step::Cancelled: msg="已取消"; break;
     }
+    if (prior && !done) msg="历史预览 · 加载中";
     if (failed) msg="显示资源不足";
     if (c.cancel) msg="正在停止上次加载";
     char text[sizeof line];
@@ -189,6 +201,7 @@ void View::update(Cache &c)
     else if (count)
         snprintf(text,sizeof text,"天地图   %s   Z%d   %s   %d / %d",mode,c.camera.z,msg,shown,count);
     else snprintf(text,sizeof text,"天地图   %s",msg);
+    if (prior && done) snprintf(text,sizeof text,"天地图   历史预览   %s",msg);
     if (strcmp(text,line)) {
         strcpy(line,text);
         lv_label_set_text(info,line);
@@ -289,6 +302,7 @@ void View::pack(Cache &c)
     raster.data=buffer;
     lv_image_set_src(sheet,&raster);
     lv_image_set_pivot(sheet,0,0);
+    lv_image_set_antialias(sheet,false);
     lv_obj_set_pos(sheet,left,top);
     lv_obj_move_to_index(sheet,0);
     remove_tiles();
@@ -301,8 +315,65 @@ bool View::covers(const Cache &c,Camera target) const
     const int y=top+int(std::round((c.camera.y-target.y)*world(target.z)));
     return x<=0 && y<=0 && x+int(raster.header.w)>=1024 && y+int(raster.header.h)>=556;
 }
-void View::prepare(Cache &c)
+void View::hide_prior(Cache &c)
 {
+    if (prior) {
+        trace::Scope t({"map","render","map_prev_hide"},c.parent);
+        lv_obj_delete(prior);
+        prior=nullptr;
+#if LV_CACHE_DEF_SIZE || LV_IMAGE_HEADER_CACHE_DEF_CNT
+        lv_image_cache_drop(&history);
+#endif
+        history={};
+    }
+    c.prior.available=false;
+}
+void View::show_prior(Cache &c,Camera target)
+{
+    auto &p=c.prior;
+    if (!p.available) return;
+    const double scale=double(world(target.z))/world(p.camera.z);
+    int x=512+int(std::round(std::remainder(p.camera.x-target.x,1.0)*world(target.z)-512*scale));
+    int y=278+int(std::round((p.camera.y-target.y)*world(target.z)-278*scale));
+    if (scale<0.125 || scale>8 || x>=1024 || y>=556 || x+1024*scale<=0 || y+556*scale<=0) {
+        hide_prior(c);
+        if (!shown) lv_obj_remove_flag(waiting,LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    if (!prior) {
+        trace::Scope t({"map","render","map_prev_show"},c.parent);
+        prior=lv_image_create(page);
+        if (!prior) { t.result=ESP_ERR_NO_MEM; p.available=false; return; }
+        history.header.magic=LV_IMAGE_HEADER_MAGIC;
+        history.header.cf=LV_COLOR_FORMAT_RGB888;
+        history.header.w=Preview::w;
+        history.header.h=Preview::h;
+        history.header.stride=Preview::w*3;
+        history.data_size=Preview::bytes;
+        history.data=p.pixels;
+        lv_image_set_src(prior,&history);
+        lv_image_set_pivot(prior,0,0);
+        lv_image_set_antialias(prior,false);
+        lv_obj_move_to_index(prior,0);
+    }
+    if (lv_image_get_scale_x(prior)!=int(scale*512)) lv_image_set_scale(prior,int(scale*512));
+    lv_obj_set_pos(prior,x,y);
+}
+void View::prepare(Cache &c,Camera target)
+{
+    if (shown && shown==c.count) {
+        trace::Scope t({"map","render","map_prev_copy"},c.parent);
+        hide_prior(c);
+        auto &p=c.prior;
+        if (!p.pixels) p.pixels=c.memory.take(Preview::bytes);
+        if (p.pixels) memset(p.pixels,0,Preview::bytes);
+        if (capture(c,p.pixels)) {
+            p.camera=c.camera;
+            p.available=true;
+        } else t.result=ESP_ERR_NO_MEM;
+    }
+    show_prior(c,target);
+    if (!prior) lv_obj_remove_flag(waiting,LV_OBJ_FLAG_HIDDEN);
     restore_sheet(c);
     reset();
     if (buffer && !c.memory.room(canvas_bytes+640*1024)) c.memory.drop(buffer,canvas_bytes);
@@ -330,12 +401,17 @@ bool View::scale_sheet(Cache &c,int scale,int x,int y)
         if (x>0 || y>0 || sx+w>int(raster.header.w) || sy+h>int(raster.header.h)) return false;
         x=y=0;
     }
+    if (using_zoom && last_scale==scale && crop_x==sx && crop_y==sy) {
+        lv_obj_set_pos(sheet,x,y);
+        return true;
+    }
     trace::Scope t({"map","render","map_scale"},c.parent);
     if (!scaled) scaled=c.memory.take(preview_bytes);
     if (!scaled) { software=true; t.result=ESP_ERR_NO_MEM; return false; }
     int dw=w*scale/256,dh=h*scale/256;
     t.result=transfer(accelerator,buffer,stride/3,4*side,sx,sy,w,h,scaled,dw,dh,0,0,scale/256.f);
     if (t.result) { software=true; return false; }
+    last_scale=scale; crop_x=sx; crop_y=sy;
     if (!using_zoom || zoomed.header.w!=unsigned(dw) || zoomed.header.h!=unsigned(dh)) {
 #if LV_CACHE_DEF_SIZE || LV_IMAGE_HEADER_CACHE_DEF_CNT
         if (using_zoom) lv_image_cache_drop(&zoomed);
@@ -357,6 +433,7 @@ bool View::scale_sheet(Cache &c,int scale,int x,int y)
 void View::preview(Cache &c,Camera target)
 {
     place(target);
+    if (prior) show_prior(c,target);
     const double scale=double(world(target.z))/world(c.camera.z);
     const int dx=int(std::round(std::remainder(c.camera.x-target.x,1.0)*world(target.z)));
     const int dy=int(std::round((c.camera.y-target.y)*world(target.z)));
@@ -364,13 +441,13 @@ void View::preview(Cache &c,Camera target)
         int x=512+dx+int((left-512)*scale),y=278+dy+int((top-278)*scale);
         if (scale_sheet(c,int(scale*256),x,y)) return;
         restore_sheet(c);
-        lv_image_set_scale(sheet,int(scale*256));
+        if (lv_image_get_scale_x(sheet)!=int(scale*256)) lv_image_set_scale(sheet,int(scale*256));
         lv_obj_set_pos(sheet,x,y);
         return;
     }
     for (int i=0;i<shown;++i) {
         auto t=c.slots[i].tile;
-        lv_image_set_scale(objects[i],int(scale*256));
+        if (lv_image_get_scale_x(objects[i])!=int(scale*256)) lv_image_set_scale(objects[i],int(scale*256));
         lv_obj_set_pos(objects[i],512+dx+int((t.left-512)*scale),278+dy+int((t.top-278)*scale));
     }
 }
@@ -401,6 +478,7 @@ void View::reset()
 }
 void View::destroy(Cache &c)
 {
+    hide_prior(c);
     restore_sheet(c);
     reset();
     if (accelerator) {

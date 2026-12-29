@@ -156,7 +156,7 @@ void tick(lv_timer_t *timer)
             trace::Scope hit({"map","render","map_sheet_hit"},s.cache.parent);
             s.cache.cancel=false;
         } else {
-            s.view.prepare(s.cache);
+            s.view.prepare(s.cache,s.target);
             start(s.cache,s.target,s.force);
         }
         s.force=s.dirty=false;

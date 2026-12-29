@@ -1,20 +1,25 @@
 """只读比较指定两次地图启动，按相同操作分开统计。"""
 import json
 import sqlite3
-import sys
+import argparse
 from pathlib import Path
 from statistics import median
 
 
-def summarize(db, boot):
-    rows = db.execute("SELECT * FROM samples WHERE boot=? AND uptime<=180000000 ORDER BY seq", (boot,))
+def summarize(db, boot, seconds=180):
+    limit = seconds*1000000 if seconds else 2**63-1
+    rows = db.execute("SELECT * FROM samples WHERE boot=? AND uptime<=? ORDER BY seq", (boot,limit))
     frames = [json.loads(r[-1]) for r in rows]
     ops = list(db.execute("SELECT action,start,end,result,remaining FROM operations "
-                          "WHERE boot=? AND app='map' AND end<=180000000 ORDER BY seq", (boot,)))
+                          "WHERE boot=? AND app='map' AND end<=? ORDER BY seq", (boot,limit)))
     if not frames or not ops:
         return ["无地图数据"]
     head = frames[0]
     out = [f"{head['firmware']} / {head['image']} / {boot}"]
+    last, count = db.execute("SELECT max(seq),count(*) FROM operations WHERE boot=? AND end<=?",
+                             (boot,limit)).fetchone()
+    out.append(f"全系统已入库 {count} 条，至序号 {last} 缺 {last-count} 条" +
+               ("，以下仅统计收到的记录" if last!=count else "，尾部待传未计"))
     def actions(name):
         return [(a,b,n) for k,a,b,e,n in ops if k==name and not e]
     for name in ("map_pan","map_pinch"):
@@ -60,7 +65,8 @@ def summarize(db, boot):
     for name in ("map_first","map_bases","map_labels","map_prefetch","net_connect","net_keep",
                  "net_close","net_retry1","net_retry2","vec_retry","cva_retry","net_lane1","net_lane2",
                  "net_lane3","map_fast","map_fast_free","map_cpu1","map_cpu1_end","vec_png","cva_png",
-                 "vec_bgr","cva_blend","map_ppa","map_ppa_fail","map_pack","map_scale","map_ppa_free"):
+                 "vec_bgr","cva_blend","map_ppa","map_ppa_fail","map_pack","map_scale","map_ppa_free",
+                 "map_prev_read","map_prev_save","map_prev_copy","map_prev_show","map_prev_hide"):
         durations=[b-a for a,b,_ in actions(name)]
         failures=sum(1 for k,a,b,e,n in ops if k==name and e)
         if durations or failures:
@@ -89,5 +95,10 @@ def summarize(db, boot):
 if __name__=="__main__":
     path=Path(__file__).resolve().parents[1]/"output/monitor/operations.sqlite3"
     with sqlite3.connect(path.as_uri()+"?mode=ro",uri=True) as db:
-        for boot in sys.argv[1:]:
-            print(*summarize(db,boot),sep=chr(10))
+        parser=argparse.ArgumentParser()
+        parser.add_argument("boot",nargs="+")
+        parser.add_argument("--seconds",type=int,default=180,help="开机后统计秒数，0 为全部")
+        args=parser.parse_args()
+        if args.seconds<0: parser.error("秒数不能为负")
+        for boot in args.boot:
+            print(*summarize(db,boot,args.seconds),sep=chr(10))
