@@ -188,6 +188,7 @@ map_ppa、map_ppa_free 是独立 SRM 客户端注册和注销。map_pack 记录�
 
 - map_vec、map_img、map_ter 表示选择。map_load_vec、map_load_img、map_load_ter 是实际加载批次，map_load 保留总耗时。vec_get/cva_get 兼容旧统计，分别表示底图与中文注记，map_jpeg 为 P4 硬件 JPEG 解码。三个图源各有历史预览，不是离线瓦片。界面下载分子为正在执行请求的线路（含连接及读取），分母为本批可用线路数；写卡仅指预览。
 - map_early_pan、map_early_zoom、map_settle 表示发起调度，不代表完成。对照 map_plan、map_first、map_show 与 map_labels。map_drain 为视野变化后完成的在途底图。map_ahead_put 与 map_ahead_hit 为预取入缓存与首次使用。实际命中率按完整启动统计，未消费也计入分母。
+- net_pool 按状态变化记录 HTTPS 线路，remaining=状态序号×4+最近观测连接数（空闲、下载中、建立连接、离线、等待校时、等待重连、内存受限、已释放，从 0 开始）。net_prime / net_reprime 为首次主动预连接和后续重连，耗时包含 HEAD 响应，不计作瓦片。net_available 是观测到池非空至清空的整秒数，批次内断线重连可能未计入。net_idle_fin 为空闲流可读或异常，net_probe_error 为 TCP 保活设置失败。断网或服务端关闭后可能短时为零。退出核对已释放和 map_free。
 - net_core0/1 只说明请求起始执行核。net_handshake 从新客户端调用 open 前到连接回调（含 DNS/TCP/TLS，失败时至返回），net_send 是随后发送阶段，net_warm_open 是已有客户端打开耗时，net_wait_headers 为等待响应头。不能用合计值推断 TLS 独占。net_peer_close 表示响应不支持保持，net_trim_idle/link/limit/exit 对应主动收缩原因，勿将其与子操作 net_close 耗时相加。
 - 核对 64 px 以上持续拖动、反向、双指缩放未松手、快速多次切图、离线、错误码、卡缺失和挂起退出。检查选中按钮和图片是否对应、注记对齐、RGB888 红蓝顺序、操作序号与稳定 30 秒后的堆和最大连续块。曾有地图场景 panic，继续检查故障记录。
 

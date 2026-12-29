@@ -25,6 +25,13 @@ class Operations(unittest.TestCase):
         self.h = History(":memory:")
         self.addCleanup(self.h.db.close)
 
+    def test_https_pool(self):
+        for code, text in [(1,"1/3 空闲"),(7,"3/3 下载中"),(8,"0/3 建立连接"),
+                           (12,"0/3 离线"),(16,"0/3 等待校时"),(20,"0/3 等待重连"),
+                           (24,"0/3 内存受限"),(28,"0/3 已释放")]:
+            row=json.loads(line(action="net_pool",remaining=code))
+            self.assertEqual(result_label(row),"HTTPS "+text)
+
     def test_newest_first_and_replay(self):
         self.h.ingest([line(3,start=20,result=1),line(1,result=1),line(2)])
         session = self.h.sessions()[0]

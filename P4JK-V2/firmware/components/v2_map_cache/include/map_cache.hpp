@@ -16,7 +16,9 @@ struct Preview {
     bool tried{};
     int64_t next_save{};
 };
+enum class Link { Idle, Downloading, Connecting, Offline, Clock, Retry, Low, Closed };
 struct Cache {
+    std::atomic<int> live{},https{-1}; // Link * 4 + live connections
     Preview prior;
     store::Store disk;
     std::atomic<bool> touching{};

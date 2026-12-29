@@ -7,6 +7,8 @@
 #include "freertos/task.h"
 #include "v2_trace.hpp"
 #include <cstdio>
+#include <lwip/sockets.h>
+#include <lwip/tcp.h>
 namespace v2::maps {
 namespace {
 struct OpenTiming {
@@ -61,6 +63,64 @@ bool transport_failure(esp_http_client_handle_t h,uint32_t parent)
     return !flags && error!=ESP_ERR_NO_MEM;
 }
 }
+static esp_http_client_config_t config(const char *url)
+{
+    esp_http_client_config_t cfg{};
+    cfg.url=url;
+    cfg.event_handler=connected;
+    cfg.crt_bundle_attach=esp_crt_bundle_attach;
+    cfg.timeout_ms=10000;
+    cfg.disable_auto_redirect=true;
+    cfg.buffer_size=4096;
+    cfg.keep_alive_enable=true;
+    return cfg;
+}
+
+// Apply to the negotiated TLS socket as well as the HTTP transport.
+static void keep(esp_http_client_handle_t h,uint32_t parent)
+{
+    int fd=esp_http_client_get_socket(h),on=1,idle=10,interval=5,count=3;
+    if (fd<0 || setsockopt(fd,SOL_SOCKET,SO_KEEPALIVE,&on,sizeof on) ||
+        setsockopt(fd,IPPROTO_TCP,TCP_KEEPIDLE,&idle,sizeof idle) ||
+        setsockopt(fd,IPPROTO_TCP,TCP_KEEPINTVL,&interval,sizeof interval) ||
+        setsockopt(fd,IPPROTO_TCP,TCP_KEEPCNT,&count,sizeof count))
+        diagnostic(parent,"net_probe_error",ESP_FAIL);
+}
+
+bool Download::alive() const
+{
+    if (!handle) return false;
+    int fd=esp_http_client_get_socket(static_cast<esp_http_client_handle_t>(handle));
+    if (fd<0 || fd>=FD_SETSIZE) return false;
+    fd_set rd,err;
+    FD_ZERO(&rd);
+    FD_SET(fd,&rd);
+    err=rd;
+    timeval wait{};
+    // No HTTP response outstanding. FIN, TLS close alerts or unexpected
+    // unread records retire the idle stream without consuming TLS bytes.
+    return select(fd+1,&rd,nullptr,&err,&wait)==0;
+}
+
+esp_err_t Download::prime(uint32_t parent)
+{
+    if (!memory_ready(parent)) return ESP_ERR_NO_MEM;
+    auto cfg=config("https://t0.tianditu.gov.cn/");
+    cfg.method=HTTP_METHOD_HEAD;
+    cfg.timeout_ms=6000;
+    auto h=esp_http_client_init(&cfg);
+    if (!h) return ESP_ERR_NO_MEM;
+    handle=h;
+    auto e=esp_http_client_open(h,0);
+    if (!e && (esp_http_client_fetch_headers(h)<0 || esp_http_client_get_status_code(h)<200 ||
+               !esp_http_client_is_persistent_connection(h))) e=ESP_ERR_INVALID_RESPONSE;
+    if (!e) e=esp_http_client_set_method(h,HTTP_METHOD_GET);
+    if (!e) e=esp_http_client_set_timeout_ms(h,10000);
+    if (!e) keep(h,parent);
+    if (e || !alive()) { close(); return e?e:ESP_ERR_INVALID_STATE; }
+    return ESP_OK;
+}
+
 Download::~Download() { close(); }
 void Download::close()
 {
@@ -98,13 +158,7 @@ esp_err_t Download::get(const Tile &t,bool labels,Style style,const char *key,ui
         if (!reused) {
             const char *name=attempt==0?"net_connect":attempt==1?"net_retry1":"net_retry2";
             connect=trace::begin({"map","https",name},parent);
-            esp_http_client_config_t cfg{};
-            cfg.url=url;
-            cfg.event_handler=connected;
-            cfg.crt_bundle_attach=esp_crt_bundle_attach;
-            cfg.timeout_ms=10000;
-            cfg.disable_auto_redirect=true;
-            cfg.buffer_size=4096;
+            auto cfg=config(url);
             handle=h=esp_http_client_init(&cfg);
             if (!h) { trace::finish(connect,ESP_ERR_NO_MEM); return ESP_ERR_NO_MEM; }
         } else {
@@ -120,7 +174,7 @@ esp_err_t Download::get(const Tile &t,bool labels,Style style,const char *key,ui
         esp_http_client_set_user_data(h,nullptr);
         trace::finish(timing.stage,e);
         if (!e) {
-            if (!reused) trace::finish(connect,ESP_OK);
+            if (!reused) { keep(h,parent); trace::finish(connect,ESP_OK); }
             else { trace::Scope hit({"map","https","net_keep"},parent); }
             break;
         }

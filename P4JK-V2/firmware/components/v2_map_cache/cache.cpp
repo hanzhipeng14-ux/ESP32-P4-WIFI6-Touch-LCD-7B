@@ -133,7 +133,121 @@ struct Decoder {
         task=nullptr;
     }
 };
+void publish(Cache &c,Link state,int live=0)
+{
+    int code=int(state)*4+live;
+    if (c.https.exchange(code)==code) return;
+    auto op=trace::begin({"map","https","net_pool"},c.parent);
+    trace::finish(op,ESP_OK,code);
+}
+
 struct Pool {
+    Download spare;
+    std::atomic<int> pending{}; // 0 free, 1 handshake, 2 joined by coordinator next tick
+    uint32_t owner{};
+    int64_t next{},up{};
+    unsigned delay=2;
+    bool stale{};
+    std::atomic<bool> attempted{};
+    static void warm(void *arg)
+    {
+        auto &p=*static_cast<Pool *>(arg);
+        {
+            trace::Scope op({"map","https",p.attempted?"net_reprime":"net_prime"},p.owner);
+            p.attempted=true;
+            op.result=p.spare.prime(op.id());
+        }
+        p.pending=2;
+        vTaskDeleteWithCaps(nullptr);
+    }
+    void backoff()
+    {
+        next=esp_timer_get_time()+delay*1000000LL;
+        delay=delay>=30?60:delay*2;
+    }
+    int inspect(Cache &c)
+    {
+        int n=0;
+        for (auto &client:clients) if (client.handle) {
+            if (!client.alive()) {
+                trace::Scope dead({"map","https","net_idle_fin"},c.parent);
+                client.close();
+            } else {
+                if (&clients[n]!=&client) {
+                    clients[n].handle=client.handle;
+                    client.handle=nullptr;
+                }
+                ++n;
+            }
+        }
+        return n;
+    }
+    void maintain(Cache &c)
+    {
+        const auto now=esp_timer_get_time();
+        const bool low=heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<96*1024;
+        if (c.shutdown || low || (acquired && ip[0] && !online())) {
+            if (pending) stale=true;
+            trim(0,c.parent,c.shutdown?"net_trim_exit":low?"net_trim_limit":"net_trim_link");
+            ip[0]=0;
+            if (low) next=now+5000000;
+        }
+        int n=inspect(c);
+        if (pending==2) {
+            if (!stale && !n && spare.alive()) {
+                clients[0].handle=spare.handle;
+                spare.handle=nullptr;
+                ++n;
+            } else {
+                if (!stale && !n) backoff();
+                spare.close();
+            }
+            pending=0;
+            stale=false;
+        }
+        if (!n && up) {
+            auto span=trace::begin({"map","https","net_available"},c.parent);
+            trace::finish(span,ESP_OK,int((now-up)/1000000));
+            if (now-up<10000000) backoff();
+            up=0;
+        }
+        if (c.shutdown) {
+            if (!pending && !acquired && !n) publish(c,Link::Closed);
+            return;
+        }
+        if (low) return publish(c,Link::Low);
+        if (n) {
+            attempted=true;
+            if (!up) up=now;
+            if (now-up>=30000000) delay=2;
+            return publish(c,Link::Idle,n);
+        }
+        if (pending) return publish(c,Link::Connecting);
+        if (now<next) return publish(c,Link::Retry);
+        if (!acquired) {
+            trace::Scope op({"map","wifi","map_acquire"},c.parent);
+            op.result=wifi::acquire(token);
+            if (op.result) { backoff(); return publish(c,Link::Offline); }
+            acquired=true;
+        }
+        auto r=wifi::view(0);
+        if (!r.ip[0]) return publish(c,Link::Offline);
+        if (time(nullptr)<1704067200) return publish(c,Link::Clock);
+        if (c.service!=2 || c.shutdown) return;
+        memcpy(ip,r.ip,sizeof ip);
+        memcpy(ssid,r.connected,sizeof ssid);
+        owner=c.parent;
+        pending=1;
+        if (xTaskCreatePinnedToCoreWithCaps(warm,"tdt_prime",12288,this,1,nullptr,tskNO_AFFINITY,
+                MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)!=pdPASS) {
+            pending=0;
+            trace::Scope fail({"map","https","net_prime"},c.parent);
+            fail.result=ESP_ERR_NO_MEM;
+            backoff();
+            return publish(c,Link::Low);
+        }
+        publish(c,Link::Connecting);
+    }
     Download clients[3];
     wifi::Demand token{};
     bool acquired{};
@@ -145,6 +259,7 @@ struct Pool {
             trace::Scope close({"map","https","net_close"},cause.id());
             clients[i].close();
         }
+        if (!keep && pending) stale=true;
         if (!keep && acquired) {
             trace::Scope t({"map","wifi","map_release"},parent);
             wifi::release(token);
@@ -196,6 +311,7 @@ struct Lane {
             net->close();
             result=retry.result=get();
         }
+        if (warm!=bool(net->handle)) cache->live+=warm?-1:1;
         trace::finish(lane,result,result?-1:int(size));
     }
     static void loop(void *arg)
@@ -230,7 +346,7 @@ struct Lane {
 int lanes(Cache &c,Pool &pool,Lane *jobs,const Key &key,int wanted,uint32_t parent)
 {
     int n=0;
-    for (;n<wanted && n<3;++n) {
+    for (;n<wanted && n<(pool.pending?2:3);++n) {
         if (n && (heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<(144+n*48)*1024u ||
             heap_caps_get_free_size(MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL)<(112+n*48)*1024u ||
             !c.memory.room(work+bytes))) break;
@@ -315,6 +431,8 @@ esp_err_t phase(Cache &c,Lane *jobs,int n,Decoder &decoder,bool label,uint32_t p
     uint8_t *spare=nullptr;
     trace::Operation ops[3]{};
     while (busy || (!c.cancel && next<count)) {
+        int live=c.live;
+        publish(c,live?Link::Downloading:Link::Connecting,live);
         bool progressed=false;
         for (int i=0;i<n;++i) {
             auto &l=jobs[i];
@@ -496,6 +614,8 @@ esp_err_t load_tiles(Cache &c,const Key &key,uint32_t parent,Pool &pool,int coun
         n=lanes(c,pool,jobs,key,missing,alloc.id());
         if (!n) { c.step=Step::Memory; return alloc.result=ESP_ERR_NO_MEM; }
     }
+    c.live=0;
+    for (auto &client:pool.clients) if (client.handle) ++c.live;
     c.workers=n;
     c.memory.acquire_fast(parent);
     Decoder decoder(c);
@@ -544,6 +664,7 @@ esp_err_t load_tiles(Cache &c,const Key &key,uint32_t parent,Pool &pool,int coun
 esp_err_t fetch(Cache &c,const Key &key,uint32_t parent,Pool &pool)
 {
     c.step=Step::Network;
+    if (!wifi::view(0).ip[0]) publish(c,Link::Offline);
     {
         trace::Scope t({"map","wifi","map_online"},parent);
         for (int i=0;!c.cancel;++i) {
@@ -554,6 +675,7 @@ esp_err_t fetch(Cache &c,const Key &key,uint32_t parent,Pool &pool)
         if (c.cancel) return t.result=ESP_ERR_INVALID_STATE;
     }
     c.step=Step::Clock;
+    if (time(nullptr)<1704067200) publish(c,Link::Clock);
     {
         trace::Scope t({"map","clock","map_time"},parent);
         for (int i=0;!c.cancel && time(nullptr)<1704067200;++i) {
@@ -568,6 +690,9 @@ esp_err_t fetch(Cache &c,const Key &key,uint32_t parent,Pool &pool)
     auto radio=wifi::view(0);
     memcpy(pool.ip,radio.ip,sizeof pool.ip);
     memcpy(pool.ssid,radio.connected,sizeof pool.ssid);
+    int live=pool.inspect(c);
+    c.live=live;
+    publish(c,live?Link::Downloading:Link::Connecting,live);
     return load_tiles(c,key,parent,pool,count);
 }
 esp_err_t run(Cache &c,uint32_t parent,Pool &pool)
@@ -616,17 +741,12 @@ void worker(void *arg)
         int64_t retry=0;
         while (c.service==2) {
             auto age=esp_timer_get_time()-since;
-            const char *reason=nullptr;
-            if (c.shutdown) reason="net_trim_exit";
-            else if (!pool.acquired || (!pool.clients[0].handle && !pool.clients[1].handle && !pool.clients[2].handle))
-                reason="net_trim_empty";
-            else if (!(checks++%10)) {
-                if (!pool.online()) reason="net_trim_link";
-                else if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<96*1024)
-                    reason="net_trim_limit";
-            }
-            if (reason) pool.trim(0,c.parent,reason);
-            if (c.shutdown) {
+            // Use one snapshot through teardown. A late shutdown must not skip
+            // joining the handshake task or releasing the pool's WiFi demand.
+            const bool stopping=c.shutdown.load();
+            if (stopping || !(checks++%10) || pool.pending==2) pool.maintain(c);
+            if (stopping) {
+                if (pool.pending) { vTaskDelay(pdMS_TO_TICKS(30)); continue; }
                 store::Stop tail{c.service,c.shutdown,c.touching,esp_timer_get_time()+3000000};
                 while (c.disk.head && !tail.paused()) {
                     unsigned before=c.disk.used;
@@ -639,7 +759,7 @@ void worker(void *arg)
                 c.disk.flush({c.service,c.shutdown,c.touching,0},c.parent);
                 if (c.disk.state==-1) retry=age+5000000;
             }
-            if (reason && !c.disk.head) {
+            if (stopping && !c.disk.head) {
                 int idle=2;
                 if (c.service.compare_exchange_strong(idle,0)) {
                     vTaskDeleteWithCaps(nullptr);
@@ -647,12 +767,13 @@ void worker(void *arg)
                 }
                 break;
             }
-            if (age>=30000000) {
+            if (age>=30000000 && (pool.clients[1].handle || pool.clients[2].handle)) {
                 for (int i=1;i<3 && !pool.clients[0].handle;++i) {
                     pool.clients[0].handle=pool.clients[i].handle;
                     pool.clients[i].handle=nullptr;
                 }
                 pool.trim(1,c.parent,"net_trim_idle");
+                publish(c,Link::Idle,1);
             }
             vTaskDelay(pdMS_TO_TICKS(30));
         }
@@ -717,7 +838,7 @@ esp_err_t start(Cache &c,Camera camera,bool force)
     c.cancel=false;
     bool complete=hits==n;
     for (int i=0;i<hits;++i) complete=complete && c.slots[i].complete;
-    if (complete) { c.step=Step::Complete; return ESP_OK; }
+    if (complete && c.service) { c.step=Step::Complete; return ESP_OK; }
     c.step=Step::Key;
     c.done=false;
     if (c.service.exchange(1)==2) return ESP_OK;

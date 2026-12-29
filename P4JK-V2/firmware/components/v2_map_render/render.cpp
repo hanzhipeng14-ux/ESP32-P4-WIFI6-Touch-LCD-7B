@@ -275,6 +275,12 @@ void View::update(Cache &c)
             snprintf(detail+offset,sizeof detail-offset,"   TF 命中 %u",c.disk.hits.load());
         }
     }
+    const int pool=c.https.load();
+    if (pool>=0) {
+        static constexpr const char *names[]={"空闲","下载中","建立连接","离线","等待校时","等待重连","内存受限","已释放"};
+        auto offset=strlen(detail);
+        snprintf(detail+offset,sizeof detail-offset,"   HTTPS %d/3 %s",pool%4,names[pool/4]);
+    }
     if (strcmp(detail,last_activity)) {
         strcpy(last_activity,detail);
         lv_label_set_text(activity,last_activity);

@@ -19,6 +19,8 @@ NAMES = dict(net_connect="地图建立连接", net_retry1="地图重新连接 1"
              map_prefetch="周边底图预载", map_single="单路降级", net_keep="复用地图连接", net_close="关闭地图连接", vec_retry="重试底图",
              map_load_vec="加载矢量图层", map_load_img="加载卫星图层", map_load_ter="加载地形图层",
              map_vec="切换矢量地图", map_img="切换卫星影像", map_ter="切换地形图", map_jpeg="硬件解码 JPEG",
+             net_available="HTTPS 池持续可用", net_pool="HTTPS 连接池", net_prime="HTTPS 预连接", net_reprime="HTTPS 主动重连",
+             net_idle_fin="空闲连接失效或有未读数据", net_probe_error="TCP 保活设置失败",
              net_trim_limit="资源紧张收缩连接", net_trim_link="网络变化关闭连接",
              net_trim_idle="空闲收缩连接", net_trim_exit="退出关闭连接", net_trim_empty="清空无效连接",
              net_core0="请求起始 CPU0", net_core1="请求起始 CPU1",
@@ -101,7 +103,7 @@ def validate(row):
         raise ValueError("回收检查缺少资源数")
 
 
-MEASURED = ("cva_blend","map_peak","net_lane1","net_lane2","net_lane3",
+MEASURED = ("net_pool","net_available","cva_blend","map_peak","net_lane1","net_lane2","net_lane3",
             "map_l1","map_needed","map_l2_hit","map_tf_read","map_tf_batch","map_tf_khz",
             "map_tf_queue","map_tf_count","map_tf_peak")
 
@@ -166,6 +168,10 @@ def result_label(row):
     action=row["action"]
     if not row["result"]:
         n=row["remaining"]
+        if action=="net_available": return f"{n} 秒"
+        if action=="net_pool":
+            states=("空闲","下载中","建立连接","离线","等待校时","等待重连","内存受限","已释放")
+            return f"HTTPS {n%4}/3 {states[n//4]}" if 0<=n<len(states)*4 else "状态未知"
         if action=="map_tf_khz": return f"{n/1000:g} MHz"
         if action in ("map_l1","map_needed","map_tf_count"): return f"{n} 张"
         if action in ("map_l2_hit","map_tf_queue","map_tf_peak","map_tf_drop","map_tf_skip"): return f"{n:,} B"
