@@ -29,6 +29,9 @@ __NOINIT_ATTR Record retained;
 Record previous{};
 unsigned sent, replayed;
 bool initialized, watching;
+bool healthy;
+uint32_t last_ticks[2], last_us;
+unsigned good_windows;
 DRAM_ATTR uint32_t ticks[2], visits[2];
 // Temporary CPU1 idle experiment. Only idle1 writes after registration.
 enum : uint32_t { off, armed, active, ready, timed_out };
@@ -117,6 +120,27 @@ void sample(int64_t now, const uint32_t *idle)
     if (!initialized) begin();
     if (!watching) return;
     if (now < 0 || now > UINT32_MAX) { stop(); return; }
+    // Keep the six-point replay unchanged. Continue checking live ticks until
+    // the delayed font test, without indexing past the retained record.
+    if (retained.count == limit) {
+        const uint32_t span=uint32_t(now)-last_us;
+        const uint32_t expected=uint32_t(uint64_t(span)*configTICK_RATE_HZ/1000000);
+        bool ok=retained.mask==15 && span>=900000 && span<=2000000 && expected>0;
+        for (unsigned i=0;i<2;++i) {
+            const auto current=__atomic_load_n(&ticks[i],__ATOMIC_RELAXED);
+            const auto delta=current-last_ticks[i];
+            ok=ok && delta*10ULL>=expected*9ULL && delta*10ULL<=expected*11ULL;
+            last_ticks[i]=current;
+        }
+        last_us=uint32_t(now);
+        good_windows=ok ? good_windows+1 : 0;
+        healthy=now>=10000000 && good_windows>=3;
+        if (healthy || now>=30000000) {
+            stop();
+            if (!healthy) ESP_LOGW("probe","P2 skipped: unstable dual-core ticks");
+        }
+        return;
+    }
     Point &p = retained.points[retained.count];
     p.us = uint32_t(now);
     for (unsigned i = 0; i < 2; ++i) {
@@ -133,8 +157,14 @@ void sample(int64_t now, const uint32_t *idle)
                  state == active ? "active" : "no idle entry",
                  unsigned(p.ticks[0]),unsigned(p.ticks[1]));
     }
-    if (retained.count == limit) stop();
+    if (retained.count == limit) {
+        last_us=p.us;
+        last_ticks[0]=p.ticks[0];
+        last_ticks[1]=p.ticks[1];
+    }
 }
+
+bool ticks_ready() { return healthy; }
 
 void disconnect() { sent = replayed = 0; }
 

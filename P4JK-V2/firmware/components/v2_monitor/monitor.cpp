@@ -1,5 +1,6 @@
 #include "v2_monitor.hpp"
 #include "boot_probe.hpp"
+#include "font_probe.hpp"
 #include "v2_diagnostics.hpp"
 #include "v2_display_stats.hpp"
 #include "v2_trace.hpp"
@@ -188,6 +189,7 @@ void sample_status(Sample &value)
             idle[core] = current;
         }
         probe::sample(now,idle);
+        if (probe::ticks_ready()) fonts::probe_sample(now,cpu);
         last = now;
     }
     value.cpu[0] = cpu[0];

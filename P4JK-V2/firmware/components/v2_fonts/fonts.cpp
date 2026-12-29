@@ -1,16 +1,18 @@
 #include "v2_fonts.hpp"
-#ifndef TF_FONT_LINK_ONLY
+#include "font_probe.hpp"
+#include "esp_log.h"
+#include "esp_timer.h"
 #include "v2_storage.hpp"
 #include "v2_trace.hpp"
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "sdkconfig.h"
-#endif
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_MODULE_H
 #include <atomic>
+#include <cerrno>
 #include <cstring>
 #include <new>
 #include <initializer_list>
@@ -44,6 +46,111 @@ extern "C" const FontLinkProbe p4_font_link_probe = {
     &FT_Get_Char_Index, &FT_Load_Glyph, &FT_Done_Face, &FT_Done_Library,
     {&psnames_module_class, &sfnt_module_class, &tt_driver_class, &ft_smooth_renderer_class}
 };
+
+namespace v2::fonts {
+namespace {
+enum class Phase { Pending, Running, Finished, Reported };
+std::atomic<Phase> phase{Phase::Pending};
+constexpr uint32_t caps=MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT;
+void *allocate(FT_Memory,long n) { return n>0 ? heap_caps_malloc(n,caps) : nullptr; }
+void discard(FT_Memory,void *p) { heap_caps_free(p); }
+void *resize(FT_Memory,long,long n,void *p)
+{
+    return n>0 ? heap_caps_realloc(p,n,caps) : nullptr;
+}
+void report(const char *stage,const int16_t *cpu)
+{
+    ESP_LOGI("fonts","%s cpu_permille=%d/%d free_ram=%u dma=%u psram=%u",stage,
+             int(cpu[0]),int(cpu[1]),
+             unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)),
+             unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA|MALLOC_CAP_8BIT)),
+             unsigned(heap_caps_get_free_size(caps)));
+}
+esp_err_t check_faces()
+{
+    static constexpr struct { const char *path; uint32_t cp; unsigned size; } tests[]={
+        {CONFIG_BSP_SD_MOUNT_POINT "/fonts/chinese.ttf",0x8bbe,20},
+        {CONFIG_BSP_SD_MOUNT_POINT "/fonts/chinese_bold.ttf",0x7f6e,26},
+        {CONFIG_BSP_SD_MOUNT_POINT "/fonts/number.ttf",'8',72},
+        {CONFIG_BSP_SD_MOUNT_POINT "/fonts/english.ttf",'A',16}
+    };
+    FT_MemoryRec_ mem{nullptr,allocate,discard,resize};
+    FT_Library lib=nullptr;
+    if (FT_New_Library(&mem,&lib)) return ESP_ERR_NO_MEM;
+    esp_err_t result=ESP_OK;
+    if (FT_Add_Module(lib,&psnames_module_class) || FT_Add_Module(lib,&sfnt_module_class) ||
+        FT_Add_Module(lib,reinterpret_cast<const FT_Module_Class *>(&tt_driver_class)) ||
+        FT_Add_Module(lib,reinterpret_cast<const FT_Module_Class *>(&ft_smooth_renderer_class))) {
+        FT_Done_Library(lib);
+        return ESP_FAIL;
+    }
+    unsigned mask=0,bit=1;
+    for (const auto &test:tests) {
+        struct stat info{};
+        if (stat(test.path,&info)!=0) {
+            if (errno!=ENOENT) result=ESP_FAIL;
+            else if (result==ESP_OK) result=ESP_ERR_NOT_FOUND;
+        } else {
+            FT_Face ft=nullptr;
+            if (!S_ISREG(info.st_mode) || FT_New_Face(lib,test.path,0,&ft)) result=ESP_FAIL;
+            else {
+                const auto glyph=FT_Get_Char_Index(ft,test.cp);
+                if (!glyph || FT_Set_Pixel_Sizes(ft,0,test.size) ||
+                    FT_Load_Glyph(ft,glyph,FT_LOAD_NO_HINTING|FT_LOAD_NO_BITMAP|FT_LOAD_RENDER) ||
+                    !ft->glyph->bitmap.buffer) result=ESP_FAIL;
+                else mask|=bit;
+                FT_Done_Face(ft);
+            }
+        }
+        bit<<=1;
+    }
+    FT_Done_Library(lib);
+    ESP_LOGI("fonts","P2 glyph success mask=0x%x",mask);
+    return result;
+}
+void probe_worker(void *)
+{
+    {
+        trace::Scope op({"system","fonts","font_load"});
+        const auto started=esp_timer_get_time();
+        const auto before=uxTaskGetStackHighWaterMark(nullptr);
+        op.result=check_faces();
+        storage::release_files();
+        ESP_LOGI("fonts","P2 result=%d us=%lld stack_min_before_after=%u/%u",int(op.result),
+                 (long long)(esp_timer_get_time()-started),unsigned(before),
+                 unsigned(uxTaskGetStackHighWaterMark(nullptr)));
+    }
+    phase.store(Phase::Finished);
+    vTaskDelete(nullptr);
+}
+}
+void probe_sample(int64_t now,const int16_t *cpu)
+{
+    const auto state=phase.load();
+    if (state==Phase::Finished) {
+        report("after",cpu);
+        phase.store(Phase::Reported);
+        return;
+    }
+    if (state!=Phase::Pending || now<10000000) return;
+    phase.store(Phase::Reported);
+    if (!storage::claim_files()) {
+        trace::Scope skip({"system","fonts","font_skip"});
+        skip.result=ESP_ERR_INVALID_STATE;
+        ESP_LOGW("fonts","P2 skipped: TF unavailable or busy");
+        return;
+    }
+    report("before",cpu);
+    phase.store(Phase::Running);
+    if (xTaskCreatePinnedToCore(probe_worker,"v2_fonts",12288,nullptr,1,nullptr,0)!=pdPASS) {
+        storage::release_files();
+        phase.store(Phase::Reported);
+        trace::Scope failed({"system","fonts","font_load"});
+        failed.result=ESP_ERR_NO_MEM;
+        ESP_LOGE("fonts","P2 task creation failed");
+    }
+}
+}
 #else
 namespace v2::fonts {
 namespace {
