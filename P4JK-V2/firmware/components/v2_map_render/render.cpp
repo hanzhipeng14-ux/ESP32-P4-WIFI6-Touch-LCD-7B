@@ -71,7 +71,27 @@ void View::locate(Camera center,int status,Camera fix,int course,uint32_t parent
         place(center);
     }
 }
-bool View::create(lv_event_cb_t retry,lv_event_cb_t locate)
+void View::highlight(Style style)
+{
+    for (unsigned i=0;i<3;++i) {
+        bool on=i==unsigned(style);
+        lv_obj_set_style_bg_color(layers[i],lv_color_hex(on?0x006f95:0x102643),0);
+        lv_obj_set_style_border_color(layers[i],lv_color_hex(on?0x64ecff:0x355069),0);
+    }
+}
+void View::switch_layer(Cache &c,Style style)
+{
+    // Coordinator is idle. Detach all LVGL descriptors before force-dropping the old tiles.
+    hide_prior(c);
+    restore_sheet(c);
+    reset();
+    c.memory.drop(c.prior.pixels,Preview::bytes);
+    c.prior.tried=false;
+    c.prior.next_save=0;
+    c.style=style;
+    lv_obj_remove_flag(waiting,LV_OBJ_FLAG_HIDDEN);
+}
+bool View::create(lv_event_cb_t retry,lv_event_cb_t locate,lv_event_cb_t select)
 {
     page=lv_obj_create(lv_screen_active());
     if (!page) return false;
@@ -103,6 +123,33 @@ bool View::create(lv_event_cb_t retry,lv_event_cb_t locate)
     lv_obj_set_style_radius(info,12,0);
     lv_obj_set_style_bg_opa(info,LV_OPA_90,0);
     lv_obj_set_style_bg_color(info,lv_color_hex(0x102643),0);
+    const char *titles[]={"矢量","卫星","地形"};
+    for (int i=0;i<3;++i) {
+        auto *button=layers[i]=lv_obj_create(page);
+        if (!button) return false;
+        lv_obj_remove_style_all(button);
+        lv_obj_remove_flag(button,LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(button,LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_pos(button,668+i*116,454);
+        lv_obj_set_size(button,108,54);
+        lv_obj_set_style_radius(button,14,0);
+        lv_obj_set_style_bg_opa(button,LV_OPA_COVER,0);
+        lv_obj_set_style_border_width(button,2,0);
+        auto *title=lv_label_create(button);
+        if (!title) return false;
+        lv_label_set_text_static(title,titles[i]);
+        lv_obj_center(title);
+        if (!lv_obj_add_event_cb(button,select,LV_EVENT_CLICKED,nullptr)) return false;
+    }
+    highlight(Style::Vector);
+    activity=lv_label_create(page);
+    if (!activity) return false;
+    lv_obj_set_style_bg_opa(activity,LV_OPA_90,0);
+    lv_obj_set_style_bg_color(activity,lv_color_hex(0x102643),0);
+    lv_obj_set_style_pad_all(activity,9,0);
+    lv_obj_set_style_radius(activity,12,0);
+    lv_obj_align(activity,LV_ALIGN_BOTTOM_RIGHT,-16,-110);
+    lv_label_set_text_static(activity,"准备地图");
     for (int i=0;i<2;++i) {
         auto *button=lv_obj_create(page);
         if (!button) return false;
@@ -185,7 +232,7 @@ void View::update(Cache &c)
     case Step::Complete:
         if (shown==ready && shown==c.count) {
             msg="当前瓦片无可见注记";
-            for (int i=0;i<shown;++i) if (c.slots[i].changed) { msg="矢量底图和中文注记"; break; }
+            for (int i=0;i<shown;++i) if (c.slots[i].changed) { msg=c.style==Style::Vector?"矢量底图和中文注记":c.style==Style::Satellite?"卫星影像和中文注记":"地形图和中文注记"; break; }
         }
         break;
     case Step::Cancelled: msg="已取消"; break;
@@ -202,6 +249,24 @@ void View::update(Cache &c)
         snprintf(text,sizeof text,"天地图   %s   Z%d   %s   %d / %d",mode,c.camera.z,msg,shown,count);
     else snprintf(text,sizeof text,"天地图   %s",msg);
     if (prior && done) snprintf(text,sizeof text,"天地图   历史预览   %s",msg);
+    int active=c.active.load(),opening=c.opening.load(),saved=c.saved.load();
+    const bool issue=failed || (done && code && !c.cancel);
+    const char *state=issue?"加载异常":c.writing?"写入 TF 预览":c.reading?"读取 TF 预览":
+        c.cancel?"切换视野":c.predicting?"方向预取":opening?"建立连接":
+        active?"下载中":c.decoding?"解码中":c.waiting_labels?"等待注记":
+        done?(saved>0?"空闲 · TF 预览已写入":saved<0?"空闲 · TF 预览未保存":"空闲"):step==Step::Network?"等待网络":step==Step::Clock?"等待校时":"准备地图";
+    char detail[sizeof last_activity];
+    if (issue && code>=0x50000 && code<0x50400)
+        snprintf(detail,sizeof detail,"%s  HTTP %d",state,code-0x50000);
+    else if (issue) snprintf(detail,sizeof detail,"%s  0x%X",state,unsigned(failed?ESP_ERR_NO_MEM:code));
+    else if (!c.workers) snprintf(detail,sizeof detail,"%s",state);
+    else snprintf(detail,sizeof detail,"%s   下载 %d/%d%s",state,active,int(c.workers),
+                  active && c.decoding?"   解码中":"");
+    if (strcmp(detail,last_activity)) {
+        strcpy(last_activity,detail);
+        lv_label_set_text(activity,last_activity);
+        lv_obj_set_style_text_color(activity,lv_color_hex(issue?0xff9078:done?0x6cf5ae:0x64dcff),0);
+    }
     if (strcmp(text,line)) {
         strcpy(line,text);
         lv_label_set_text(info,line);

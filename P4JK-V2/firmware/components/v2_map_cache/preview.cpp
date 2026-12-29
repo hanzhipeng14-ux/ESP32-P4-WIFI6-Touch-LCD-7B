@@ -10,8 +10,10 @@
 
 namespace v2::maps {
 namespace {
-constexpr char file[]=CONFIG_BSP_SD_MOUNT_POINT "/sys/cache/mapprev.bin";
-constexpr char temp[]=CONFIG_BSP_SD_MOUNT_POINT "/sys/cache/mapprev.tmp";
+constexpr const char *files[]={CONFIG_BSP_SD_MOUNT_POINT "/sys/cache/mapprev.bin",
+    CONFIG_BSP_SD_MOUNT_POINT "/sys/cache/mapimg.bin",CONFIG_BSP_SD_MOUNT_POINT "/sys/cache/mapter.bin"};
+constexpr const char *temps[]={CONFIG_BSP_SD_MOUNT_POINT "/sys/cache/mapprev.tmp",
+    CONFIG_BSP_SD_MOUNT_POINT "/sys/cache/mapimg.tmp",CONFIG_BSP_SD_MOUNT_POINT "/sys/cache/mapter.tmp"};
 struct Header {
     uint32_t magic;
     int32_t z;
@@ -53,11 +55,11 @@ void read_preview(Cache &c)
     trace::Scope t({"map","storage","map_prev_read"},c.parent);
     Access lock;
     if (!lock.held) { t.result=ESP_ERR_INVALID_STATE; return; }
-    auto *f=fopen(file,"rb");
+    auto *f=fopen(files[unsigned(c.style)],"rb");
     if (!f) { t.result=errno==ENOENT?ESP_ERR_NOT_FOUND:ESP_FAIL; return; }
     Header h{};
     auto &p=c.prior;
-    bool ok=fread(&h,1,sizeof h,f)==sizeof h && h.magic==magic && h.z>=3 && h.z<=18 &&
+    bool ok=fread(&h,1,sizeof h,f)==sizeof h && h.magic==magic+unsigned(c.style) && h.z>=3 && h.z<=18 &&
         h.x>=0 && h.x<1 && h.y>=0 && h.y<=1;
     if (ok) {
         p.pixels=c.memory.take(Preview::bytes);
@@ -73,37 +75,38 @@ void read_preview(Cache &c)
     p.camera={h.x,h.y,h.z};
     p.available=true;
 }
-void write_preview(Cache &c,uint8_t *scratch)
+esp_err_t write_preview(Cache &c,uint8_t *scratch)
 {
     trace::Scope t({"map","storage","map_prev_save"},c.parent);
     Access lock;
-    if (!lock.held) { t.result=ESP_ERR_INVALID_STATE; return; }
+    if (!lock.held) { return t.result=ESP_ERR_INVALID_STATE; }
     memset(scratch,0,Preview::bytes);
-    if (!capture(c,scratch) || c.cancel) { t.result=ESP_ERR_INVALID_STATE; return; }
-    Header h{magic,c.camera.z,c.camera.x,c.camera.y,0};
+    if (!capture(c,scratch) || c.cancel) { return t.result=ESP_ERR_INVALID_STATE; }
+    auto file=files[unsigned(c.style)],temp=temps[unsigned(c.style)];
+    Header h{magic+unsigned(c.style),c.camera.z,c.camera.x,c.camera.y,0};
     h.crc=checksum(h,scratch);
     // Do not overwrite an unrelated file using the same cache name.
     const char *paths[]={file,temp};
     for (auto path:paths) {
         auto *old=fopen(path,"rb");
         if (!old) {
-            if (errno!=ENOENT) { t.result=ESP_FAIL; return; }
+            if (errno!=ENOENT) { return t.result=ESP_FAIL; }
             continue;
         }
         uint32_t signature{};
-        bool owned=fread(&signature,1,sizeof signature,old)==sizeof signature && signature==magic;
+        bool owned=fread(&signature,1,sizeof signature,old)==sizeof signature && signature==h.magic;
         fclose(old);
-        if (!owned) { t.result=ESP_ERR_INVALID_STATE; return; }
+        if (!owned) { return t.result=ESP_ERR_INVALID_STATE; }
     }
     auto *f=fopen(temp,"wb");
-    if (!f) { t.result=ESP_FAIL; return; }
+    if (!f) { return t.result=ESP_FAIL; }
     bool ok=fwrite(&h,1,sizeof h,f)==sizeof h && fwrite(scratch,1,Preview::bytes,f)==Preview::bytes;
     if (fclose(f)!=0 || !ok || c.cancel) {
         remove(temp);
-        t.result=ESP_FAIL;
-        return;
+        return t.result=ESP_FAIL;
     }
-    if (remove(file)!=0 && errno!=ENOENT) { t.result=ESP_FAIL; return; }
+    if (remove(file)!=0 && errno!=ENOENT) { return t.result=ESP_FAIL; }
     if (rename(temp,file)!=0) t.result=ESP_FAIL;
+    return t.result;
 }
 }

@@ -9,6 +9,20 @@
 #include <cstdio>
 namespace v2::maps {
 namespace {
+struct OpenTiming {
+    trace::Operation stage;
+    uint32_t parent;
+};
+// Synchronous client callback; the context is detached before open returns to the caller.
+esp_err_t connected(esp_http_client_event_t *e)
+{
+    if (e->event_id==HTTP_EVENT_ON_CONNECTED && e->user_data) {
+        auto &t=*static_cast<OpenTiming *>(e->user_data);
+        trace::finish(t.stage,ESP_OK);
+        t.stage=trace::begin({"map","https","net_send"},t.parent);
+    }
+    return ESP_OK;
+}
 void diagnostic(uint32_t parent,const char *action,int value)
 {
     trace::Scope event({"map","https",action},parent);
@@ -53,12 +67,12 @@ void Download::close()
     if (handle) esp_http_client_cleanup(static_cast<esp_http_client_handle_t>(handle));
     handle=nullptr;
 }
-esp_err_t Download::get(const Tile &t,bool labels,const char *key,uint8_t *out,
-                        size_t capacity,size_t &size,const std::atomic<bool> &cancel,uint32_t parent)
+esp_err_t Download::get(const Tile &t,bool labels,Style style,const char *key,uint8_t *out,
+                        size_t capacity,size_t &size,const std::atomic<bool> &cancel,const std::atomic<bool> &obsolete,std::atomic<int> &opening,uint32_t parent)
 {
     size=0;
     char url[384];
-    const char *layer=labels?"cva":"vec";
+    const char *layer=maps::layer(style,labels);
     int length=snprintf(url,sizeof url,"https://t0.tianditu.gov.cn/%s_w/wmts?SERVICE=WMTS&REQUEST=GetTile"
         "&VERSION=1.0.0&LAYER=%s&STYLE=default&TILEMATRIXSET=w&FORMAT=tiles"
         "&TILEMATRIX=%d&TILEROW=%d&TILECOL=%d&tk=%s",layer,layer,t.z,t.y,t.x,key);
@@ -86,6 +100,7 @@ esp_err_t Download::get(const Tile &t,bool labels,const char *key,uint8_t *out,
             connect=trace::begin({"map","https",name},parent);
             esp_http_client_config_t cfg{};
             cfg.url=url;
+            cfg.event_handler=connected;
             cfg.crt_bundle_attach=esp_crt_bundle_attach;
             cfg.timeout_ms=10000;
             cfg.disable_auto_redirect=true;
@@ -96,7 +111,14 @@ esp_err_t Download::get(const Tile &t,bool labels,const char *key,uint8_t *out,
             const auto e=esp_http_client_set_url(h,url);
             if (e) { diagnostic(parent,"net_url",e); reset(); return e; }
         }
+        const auto root=reused?parent:connect.id;
+        OpenTiming timing{trace::begin({"map","https",reused?"net_warm_open":"net_handshake"},root),root};
+        esp_http_client_set_user_data(h,&timing);
+        if (!reused) ++opening;
         const auto e=esp_http_client_open(h,0);
+        if (!reused) --opening;
+        esp_http_client_set_user_data(h,nullptr);
+        trace::finish(timing.stage,e);
         if (!e) {
             if (!reused) trace::finish(connect,ESP_OK);
             else { trace::Scope hit({"map","https","net_keep"},parent); }
@@ -107,7 +129,7 @@ esp_err_t Download::get(const Tile &t,bool labels,const char *key,uint8_t *out,
         const bool retryable=transport_failure(h,id);
         reset();
         if (!reused) trace::finish(connect,e);
-        if (!retryable || attempt==2 || (e!=ESP_ERR_HTTP_CONNECT &&
+        if (obsolete || !retryable || attempt==2 || (e!=ESP_ERR_HTTP_CONNECT &&
             e!=ESP_ERR_HTTP_WRITE_DATA && e!=ESP_ERR_TIMEOUT)) return e;
     }
     auto fail=[&](esp_err_t e,const char *stage) {
@@ -117,7 +139,9 @@ esp_err_t Download::get(const Tile &t,bool labels,const char *key,uint8_t *out,
         return e;
     };
     if (cancel) { reset(); return ESP_ERR_INVALID_STATE; }
+    auto headers=trace::begin({"map","https","net_wait_headers"},parent);
     int64_t len=esp_http_client_fetch_headers(h);
+    trace::finish(headers,len<0?ESP_ERR_INVALID_RESPONSE:ESP_OK);
     int status=esp_http_client_get_status_code(h);
     if (len<0 || !status) return fail(ESP_ERR_INVALID_RESPONSE,"net_headers");
     if (status!=200) return fail(0x50000+status,"net_status");
@@ -134,7 +158,10 @@ esp_err_t Download::get(const Tile &t,bool labels,const char *key,uint8_t *out,
     }
     if (!size || !esp_http_client_is_complete_data_received(h))
         return fail(size==capacity?ESP_ERR_INVALID_SIZE:ESP_ERR_INVALID_RESPONSE,"net_read");
-    if (!esp_http_client_is_persistent_connection(h)) reset();
+    if (!esp_http_client_is_persistent_connection(h)) {
+        trace::Scope stop({"map","https","net_peer_close"},parent);
+        reset();
+    }
     return ESP_OK;
 }
 }

@@ -12,13 +12,14 @@
 namespace v2::maps {
 namespace {
 struct Session {
+    Style selected{};
     Cache cache;
     View view;
     lv_timer_t *timer{};
     Navigation nav;
     Camera target=project(116.3974,39.9093,zoom);
     bool dirty{},force{},follow=true;
-    uint32_t changed{},poll{},receiver_try{};
+    uint32_t planned{},changed{},poll{},receiver_try{};
     int fix_state{-1};
     bool receiver{},paused{},restart{};
 };
@@ -38,10 +39,34 @@ void touch(int n,int x,int y,int u,int v)
 {
     auto *s=session();
     if (!s || s->paused || s->restart) return;
-    if (s->nav.input(n,x,y,u,v,s->target,s->cache.parent)) {
+    bool moving=s->nav.drag || s->nav.pinch;
+    bool commit=s->nav.input(n,x,y,u,v,s->target,s->cache.parent);
+    if (moving || s->nav.drag || s->nav.pinch)
+        s->cache.labels_after=uint32_t(esp_timer_get_time()/1000)+350;
+    if (commit) {
         s->follow=false;
         s->view.mode="手动浏览";
+        s->dirty=true;
+        s->changed=lv_tick_get()-120;
+    } else if (moving && !s->nav.active) {
+        s->dirty=true; // Cancelled gestures return to the original camera.
+        s->changed=lv_tick_get()-120;
+    }
+}
+void choose_layer(lv_event_t *event)
+{
+    auto *s=session();
+    if (!s || s->paused || s->restart || s->nav.active) return;
+    for (unsigned i=0;i<3;++i) {
+        if (lv_event_get_target(event)!=s->view.layers[i]) continue;
+        trace::Scope pick({"map","ui",i==0?"map_vec":i==1?"map_img":"map_ter"},s->cache.parent);
+        if (s->selected==Style(i)) return;
+        s->selected=Style(i);
+        s->view.highlight(s->selected);
+        s->force=true;
         refresh(*s);
+        s->changed=lv_tick_get()-120;
+        return;
     }
 }
 void tick(lv_timer_t *);
@@ -78,7 +103,7 @@ esp_err_t show(Session &s,uint32_t parent)
     new(&s.cache) Cache{};
     s.cache.parent=t.id();
     s.paused=s.restart=false;
-    if (!s.view.create(retry,locate) || !(s.timer=lv_timer_create(tick,30,&s))) {
+    if (!s.view.create(retry,locate,choose_layer) || !(s.timer=lv_timer_create(tick,30,&s))) {
         s.cache.done=true;
         discard(s);
         return t.result=ESP_ERR_NO_MEM;
@@ -88,8 +113,11 @@ esp_err_t show(Session &s,uint32_t parent)
         s.receiver=sensors::detect_open(gps.id(),true);
         if (!s.receiver) gps.result=ESP_ERR_INVALID_STATE;
     }
+    s.cache.style=s.selected;
+    s.view.highlight(s.selected);
     gesture::observer=touch;
     s.nav={};
+    s.planned=0;
     s.receiver_try=lv_tick_get();
     s.poll=s.receiver_try-300;
     s.fix_state=-1;
@@ -151,15 +179,54 @@ void tick(lv_timer_t *timer)
         return;
     }
     if (lv_tick_elaps(s.poll)>=250) { s.poll=lv_tick_get(); follow(s); }
-    if (!s.nav.active && s.dirty && s.cache.done && lv_tick_elaps(s.changed)>=120) {
-        if (!s.force && s.view.covers(s.cache,s.target)) {
-            trace::Scope hit({"map","render","map_sheet_hit"},s.cache.parent);
-            s.cache.cancel=false;
+    auto &c=s.cache;
+    const bool moving=s.nav.active && (s.nav.drag || s.nav.pinch);
+    const Camera goal=moving?s.nav.preview:s.target;
+    const Camera from=c.count?c.camera:s.target;
+    const int dx=int(std::round(std::remainder(goal.x-from.x,1.0)*world(goal.z)));
+    const int dy=int(std::round((goal.y-from.y)*world(goal.z)));
+    bool zooming=goal.z!=from.z;
+    bool early=moving && (zooming || ((std::abs(dx)>=64 || std::abs(dy)>=64) &&
+                                      lv_tick_elaps(s.planned)>=150));
+    bool settle=!s.nav.active && s.dirty && lv_tick_elaps(s.changed)>=120;
+    // Do not abandon an unfinished batch for a sub-tile move covering the same grid.
+    if (early && !zooming && c.count && !c.cancel && !c.done && !s.force) {
+        auto origin=[](double value,int half) {
+            return int(std::floor((std::round(value)-half)/side));
+        };
+        double w=world(goal.z);
+        auto same_span=[&](double a,double b,int half) {
+            return origin(a*w,half)==origin(b*w,half) && origin(a*w,1-half)==origin(b*w,1-half);
+        };
+        if (same_span(from.x,goal.x,512) && same_span(from.y,goal.y,278)) early=false;
+    }
+    if (early || settle) {
+        bool same=c.count && !zooming && !dx && !dy && !c.cancel && !s.force;
+        if (same || (!s.force && s.view.covers(c,goal))) {
+            if (settle) {
+                trace::Scope hit({"map","render","map_sheet_hit"},c.parent);
+                c.cancel=false;
+                s.dirty=false;
+            }
+        } else if (!c.done) {
+            c.cancel=true;
+            s.dirty=true;
         } else {
-            s.view.prepare(s.cache,s.target);
-            start(s.cache,s.target,s.force);
+            auto op=trace::begin({"map","cache",early?(zooming?"map_early_zoom":"map_early_pan"):"map_settle"},c.parent);
+            c.ahead_x=c.ahead_y=0;
+            if (!zooming && c.count && (dx || dy) && (moving || !s.follow)) {
+                if (std::abs(dx)>=std::abs(dy)) c.ahead_x=dx>0?1:-1;
+                else c.ahead_y=dy>0?1:-1;
+            }
+            if (s.selected!=c.style) {
+                s.view.switch_layer(c,s.selected);
+                s.force=true;
+            } else s.view.prepare(c,goal);
+            trace::finish(op,start(c,goal,s.force));
+            s.planned=lv_tick_get();
+            s.dirty=s.force=false;
+            s.nav.redraw=true;
         }
-        s.force=s.dirty=false;
     }
     const int before=s.view.shown;
     s.view.update(s.cache);

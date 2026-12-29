@@ -35,6 +35,15 @@ uint8_t *allocate(Cache &c,size_t size)
 }
 esp_err_t decode(Cache &c,Slot &slot,uint8_t *tmp,size_t size,bool label)
 {
+    struct Busy {
+        Cache &c;
+        ~Busy() { c.decoding=false; }
+    } busy{c};
+    c.decoding=true;
+    if (!label && size>=2 && tmp[0]==0xff && tmp[1]==0xd8) {
+        trace::Scope t({"map","decode","map_jpeg"},slot.parent);
+        return t.result=jpeg_tile(tmp,size,slot.pixels);
+    }
     Raster raster{};
     {
         trace::Scope t({"map","decode",label?"cva_png":"vec_png"},slot.parent);
@@ -70,7 +79,7 @@ struct Decoder {
             auto target=d.owner;
             bool stop=!d.slot;
             if (!stop) {
-                d.result=d.cache.cancel?ESP_ERR_INVALID_STATE:
+                d.result=d.cache.shutdown?ESP_ERR_INVALID_STATE:
                     decode(d.cache,*d.slot,d.tmp,d.size,d.label);
             }
             // Only local variables may be used after acknowledging shutdown.
@@ -123,10 +132,11 @@ struct Pool {
     wifi::Demand token{};
     bool acquired{};
     char ip[16]{},ssid[33]{};
-    void trim(int keep,uint32_t parent)
+    void trim(int keep,uint32_t parent,const char *reason)
     {
         for (int i=keep;i<3;++i) if (clients[i].handle) {
-            trace::Scope close({"map","https","net_close"},parent);
+            trace::Scope cause({"map","https",reason},parent);
+            trace::Scope close({"map","https","net_close"},cause.id());
             clients[i].close();
         }
         if (!keep && acquired) {
@@ -162,10 +172,15 @@ struct Lane {
         auto lane=trace::begin({"map","download",number==0?"net_lane1":number==1?"net_lane2":"net_lane3"},parent);
         auto get=[&]() {
             trace::Scope t({"map","download",label?"cva_get":"vec_get"},lane.id);
-            auto err=net->get(tile,label,key,tmp,input_limit,size,cache->cancel,t.id());
+            ++cache->active;
+            auto err=net->get(tile,label,cache->style,key,tmp,input_limit,size,cache->shutdown,cache->cancel,cache->opening,t.id());
+            --cache->active;
             t.result=err;
             return err;
         };
+        {
+            trace::Scope cpu({"map","download",xPortGetCoreID()?"net_core1":"net_core0"},lane.id);
+        }
         const bool warm=net->handle;
         result=get();
         if (!cache->cancel && (result==ESP_ERR_TIMEOUT ||
@@ -220,7 +235,7 @@ int lanes(Cache &c,Pool &pool,Lane *jobs,const Key &key,int wanted,uint32_t pare
         l.key=key;
         l.tmp=allocate(c,work);
         if (!l.tmp) break;
-        if (xTaskCreatePinnedToCoreWithCaps(Lane::loop,"tdt_http",12288,&l,2,&l.task,0,
+        if (xTaskCreatePinnedToCoreWithCaps(Lane::loop,"tdt_http",12288,&l,2,&l.task,tskNO_AFFINITY,
                 MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)!=pdPASS) {
             l.task=nullptr;
             if (!n) return 1;
@@ -228,7 +243,7 @@ int lanes(Cache &c,Pool &pool,Lane *jobs,const Key &key,int wanted,uint32_t pare
             break;
         }
     }
-    if (n<wanted && n<3) pool.trim(n?n:1,parent);
+    if (n<wanted && n<3) pool.trim(n?n:1,parent,"net_trim_limit");
     return n;
 }
 
@@ -248,7 +263,7 @@ esp_err_t publish(Cache &c,Lane &l,Decoder &decoder,uint32_t parent,uint8_t *&sp
     }
     if (l.label) memcpy(out.pixels,c.slots[l.index].pixels,bytes);
     auto err=decoder.run(out,l.tmp,l.size,l.label);
-    if (!err && !c.cancel) {
+    if (!err && !c.shutdown && (!l.label || !c.cancel)) {
         if (!l.label) {
             int at=c.ready;
             c.slots[at]=out;
@@ -275,6 +290,11 @@ esp_err_t publish(Cache &c,Lane &l,Decoder &decoder,uint32_t parent,uint8_t *&sp
     return err;
 }
 
+bool delay_labels(const Cache &c)
+{
+    auto until=c.labels_after.load();
+    return until && int32_t(until-uint32_t(esp_timer_get_time()/1000))>0;
+}
 esp_err_t phase(Cache &c,Lane *jobs,int n,Decoder &decoder,bool label,uint32_t parent,trace::Operation *first=nullptr)
 {
     trace::Scope stage({"map","cache",label?"map_labels":"map_bases"},parent);
@@ -288,7 +308,14 @@ esp_err_t phase(Cache &c,Lane *jobs,int n,Decoder &decoder,bool label,uint32_t p
         for (int i=0;i<n;++i) {
             auto &l=jobs[i];
             if (l.state==2) {
-                auto e=c.cancel?ESP_ERR_INVALID_STATE:publish(c,l,decoder,ops[i].id,spare);
+                // A new viewport stops dispatch, not an HTTP response in flight.
+                bool drain=c.cancel && !l.label && !c.shutdown;
+                auto e=(c.shutdown || (c.cancel && l.label))?ESP_ERR_INVALID_STATE:
+                    publish(c,l,decoder,ops[i].id,spare);
+                if (drain) {
+                    trace::Scope saved({"map","cache","map_drain"},ops[i].id);
+                    saved.result=e;
+                }
                 if (first && first->id && c.ready) trace::finish(*first,ESP_OK);
                 trace::finish(ops[i],e);
                 if (e && (!error || e==ESP_ERR_NO_MEM)) error=e;
@@ -297,6 +324,7 @@ esp_err_t phase(Cache &c,Lane *jobs,int n,Decoder &decoder,bool label,uint32_t p
                 progressed=true;
             }
             if (l.state!=0 || c.cancel) continue;
+            if (label && (c.waiting_labels=delay_labels(c))) continue;
             while (label && next<count && c.slots[next].complete) ++next;
             if (next>=count) continue;
             ops[i]=trace::begin({"map","cache",label?"map_label_tile":"map_tile"},stage.id());
@@ -308,54 +336,65 @@ esp_err_t phase(Cache &c,Lane *jobs,int n,Decoder &decoder,bool label,uint32_t p
             ++busy;
             progressed=true;
         }
-        if (!progressed && busy) vTaskDelay(1);
+        if (!progressed && (busy || (label && next<count))) vTaskDelay(1);
     }
+    c.waiting_labels=false;
     c.memory.drop(spare,bytes);
     if (first && first->id) trace::finish(*first,c.cancel?ESP_ERR_INVALID_STATE:error);
     return stage.result=c.cancel?ESP_ERR_INVALID_STATE:error;
 }
 
-// Optional one base on either side of the visible center row. Never displace
-// visible pixels, open another connection, or fetch labels speculatively.
+// Sample the leading edge, center first. Only borrow idle, connected lanes.
 void prefetch(Cache &c,Lane *jobs,int n,Decoder &decoder,uint32_t parent)
 {
     int count=c.count;
-    if (c.cancel || !count || count!=c.ready || c.retained+count>=Cache::capacity) return;
-    int edge[2]={0,0},row=0;
-    for (int i=1;i<count;++i) {
-        auto &tile=c.slots[i].tile;
-        if (tile.left<c.slots[edge[0]].tile.left) edge[0]=i;
-        if (tile.left>c.slots[edge[1]].tile.left) edge[1]=i;
-        if (std::abs(tile.top-150)<std::abs(c.slots[row].tile.top-150)) row=i;
-    }
+    if (c.cancel || !count || count!=c.ready) return;
+    const int dx=c.ahead_x,dy=c.ahead_y;
+    const bool forward=dx || dy;
     int active=0;
-    for (int i=0;i<2 && active<n && count+c.retained+active<Cache::capacity;++i) {
-        if (c.cancel || !c.memory.room((active+1)*bytes)) break;
-        Tile tile=c.slots[row].tile;
+    for (int i=0;i<count && active<n && !c.cancel;++i) {
+        if (!c.memory.room((active+1)*bytes)) break;
+        Tile tile=c.slots[i].tile;
         int width=1<<tile.z;
-        tile.x=(c.slots[edge[i]].tile.x+width+(i?1:-1))%width;
+        int step=dx;
+        if (!forward) {
+            if (tile.top>278 || tile.top+side<=278) continue;
+            step=tile.left<=0?-1:1;
+        }
+        if ((step<0 && tile.left>0) || (step>0 && tile.left+side<1024) ||
+            (dy<0 && tile.top>0) || (dy>0 && tile.top+side<556)) continue;
+        tile.x=(tile.x+width+step)%width;
+        tile.y+=dy;
+        if (tile.y<0 || tile.y>=width) continue;
         bool cached=false;
         for (int j=count;j<count+c.retained;++j) {
             auto &old=c.slots[j].tile;
             if (old.z==tile.z && old.x==tile.x && old.y==tile.y) cached=true;
         }
         if (cached || !jobs[active].net->handle) continue;
+        if (count+c.retained+active>=Cache::capacity && !c.retained) break;
         auto &l=jobs[active++];
         l.tile=tile;
         l.label=false;
         l.parent=parent;
         l.submit();
     }
+    // Reserve once, otherwise filling a full cache would evict the preceding prediction.
+    while (c.retained && count+c.retained+active>Cache::capacity) evict(c);
     for (int i=0;i<active;++i) {
         auto &l=jobs[i];
         while (l.state!=2) vTaskDelay(1);
-        if (!c.cancel && !l.result) {
+        if (!c.shutdown && !l.result) {
             Slot s{};
             s.tile=l.tile;
             s.parent=parent;
             s.pixels=c.memory.take(bytes);
             if (s.pixels) {
-                if (!decoder.run(s,l.tmp,l.size,false)) c.slots[count+c.retained++]=s;
+                if (!decoder.run(s,l.tmp,l.size,false)) {
+                    trace::Scope put({"map","cache","map_ahead_put"},parent);
+                    s.predicted=true;
+                    c.slots[count+c.retained++]=s;
+                }
                 else c.memory.drop(s.pixels,bytes);
             }
         }
@@ -373,6 +412,7 @@ esp_err_t load_tiles(Cache &c,const Key &key,uint32_t parent,Pool &pool,int coun
         n=lanes(c,pool,jobs,key,missing,alloc.id());
         if (!n) { c.step=Step::Memory; return alloc.result=ESP_ERR_NO_MEM; }
     }
+    c.workers=n;
     c.memory.acquire_fast(parent);
     Decoder decoder(c);
     decoder.open(parent);
@@ -380,17 +420,30 @@ esp_err_t load_tiles(Cache &c,const Key &key,uint32_t parent,Pool &pool,int coun
     auto first=trace::begin({"map","cache","map_first"},parent);
     if (c.ready) trace::finish(first,ESP_OK);
     auto base=phase(c,jobs,n,decoder,false,parent,&first);
-    esp_err_t labels=ESP_OK;
-    if (!c.cancel && c.ready) labels=phase(c,jobs,n,decoder,true,parent);
-    if (!base && !labels && !c.cancel && !c.shutdown) {
+    bool ahead=!base && !c.cancel && (c.ahead_x || c.ahead_y) && delay_labels(c);
+    if (ahead) {
         trace::Scope t({"map","cache","map_prefetch"},parent);
+        c.predicting=true;
         prefetch(c,jobs,n,decoder,t.id());
+        c.predicting=false;
         if (c.cancel) t.result=ESP_ERR_INVALID_STATE;
     }
-    if (!base && !labels && !c.cancel && !c.shutdown && esp_timer_get_time()>=c.prior.next_save) {
-        write_preview(c,jobs[0].tmp);
+    esp_err_t labels=ESP_OK;
+    if (!c.cancel && c.ready) labels=phase(c,jobs,n,decoder,true,parent);
+    if (!ahead && !base && !labels && !c.cancel && !c.shutdown) {
+        trace::Scope t({"map","cache","map_prefetch"},parent);
+        c.predicting=true;
+        prefetch(c,jobs,n,decoder,t.id());
+        c.predicting=false;
+        if (c.cancel) t.result=ESP_ERR_INVALID_STATE;
+    }
+    if (!base && !labels && !c.cancel && !c.shutdown && !delay_labels(c) && esp_timer_get_time()>=c.prior.next_save) {
+        c.writing=true;
+        c.saved=write_preview(c,jobs[0].tmp)==ESP_OK?1:-1;
+        c.writing=false;
         c.prior.next_save=esp_timer_get_time()+30000000;
     }
+    c.workers=0;
     decoder.close(parent);
     {
         trace::Scope t({"map","cache","map_tmp_free"},parent);
@@ -436,12 +489,14 @@ esp_err_t run(Cache &c,uint32_t parent,Pool &pool)
 {
     if (!c.prior.tried) {
         c.prior.tried=true;
+        c.reading=true;
         read_preview(c);
+        c.reading=false;
     }
     Key key{};
     auto err=load(key,parent);
     if (err || c.cancel) return err?err:ESP_ERR_INVALID_STATE;
-    if (pool.acquired && !pool.online()) pool.trim(0,parent);
+    if (pool.acquired && !pool.online()) pool.trim(0,parent,"net_trim_link");
     c.step=Step::Network;
     if (!pool.acquired) {
         trace::Scope t({"map","wifi","map_acquire"},parent);
@@ -458,7 +513,9 @@ void worker(void *arg)
     for (;;) {
         {
             trace::Scope t({"map","cache","map_load"},c.parent);
-            c.result=t.result=run(c,t.id(),pool);
+            trace::Scope source({"map","cache",c.style==Style::Satellite?"map_load_img":
+                                  c.style==Style::Terrain?"map_load_ter":"map_load_vec"},t.id());
+            c.result=t.result=source.result=run(c,source.id(),pool);
             if (c.cancel) {
                 c.step=Step::Cancelled;
                 trace::Scope stop({"map","cache","map_cancel"},t.id());
@@ -470,11 +527,17 @@ void worker(void *arg)
         int checks=0;
         while (c.service==2) {
             auto age=esp_timer_get_time()-since;
-            if (c.shutdown || !pool.acquired ||
-                (!pool.clients[0].handle && !pool.clients[1].handle && !pool.clients[2].handle) ||
-                (!(checks++%10) && (!pool.online() ||
-                 heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<96*1024))) {
-                pool.trim(0,c.parent);
+            const char *reason=nullptr;
+            if (c.shutdown) reason="net_trim_exit";
+            else if (!pool.acquired || (!pool.clients[0].handle && !pool.clients[1].handle && !pool.clients[2].handle))
+                reason="net_trim_empty";
+            else if (!(checks++%10)) {
+                if (!pool.online()) reason="net_trim_link";
+                else if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<96*1024)
+                    reason="net_trim_limit";
+            }
+            if (reason) {
+                pool.trim(0,c.parent,reason);
                 int idle=2;
                 if (c.service.compare_exchange_strong(idle,0)) {
                     vTaskDeleteWithCaps(nullptr);
@@ -487,7 +550,7 @@ void worker(void *arg)
                     pool.clients[0].handle=pool.clients[i].handle;
                     pool.clients[i].handle=nullptr;
                 }
-                pool.trim(1,c.parent);
+                pool.trim(1,c.parent,"net_trim_idle");
             }
             vTaskDelay(pdMS_TO_TICKS(30));
         }
@@ -513,6 +576,10 @@ esp_err_t start(Cache &c,Camera camera,bool force)
         auto old=c.slots[hits];
         c.slots[hits]=c.slots[found];
         c.slots[found]=old;
+        if (c.slots[hits].predicted) {
+            trace::Scope used({"map","cache","map_ahead_hit"},t.id());
+            c.slots[hits].predicted=false;
+        }
         c.slots[hits].tile=tiles[i];
         tiles[i]=tiles[hits++];
     }
@@ -537,6 +604,7 @@ esp_err_t start(Cache &c,Camera camera,bool force)
     c.count=n;
     c.ready=hits;
     while (c.retained && !c.memory.room((n-hits)*bytes+work)) evict(c);
+    c.saved=0;
     c.result=ESP_OK;
     c.cancel=false;
     bool complete=hits==n;

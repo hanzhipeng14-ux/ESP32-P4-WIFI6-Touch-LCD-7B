@@ -79,6 +79,22 @@ class Operations(unittest.TestCase):
                          ["旧版未统计","无可见变化","改变 10,368 像素"])
         self.assertFalse(list(self.h.events(session,failed=True)))
 
+    def test_map_prefetch_report(self):
+        from map_compare import summarize
+        db = self.h.db
+        db.execute("CREATE TABLE samples(boot TEXT,uptime INTEGER,seq INTEGER,payload TEXT)")
+        boot = "0000000000000001"
+        db.execute("INSERT INTO samples VALUES(?,1,1,?)",
+                   (boot,json.dumps(dict(firmware="test",image="abc",uptime=1))))
+        actions = ["map_early_pan","map_ahead_put","map_ahead_hit","map_ahead_put",
+                   "map_load_img","map_jpeg","net_handshake","net_send","net_wait_headers"]
+        self.h.ingest([line(i,app="map",module="cache",action=a)
+                       for i,a in enumerate(actions,1)])
+        report = " ".join(summarize(db,boot))
+        self.assertIn("1/2 (50.0%)",report)
+        for name in actions[4:]:
+            self.assertIn(name,report)
+
     def test_map_layers(self):
         from operations import NAMES
         events = [("gps","map_position",261), ("download","vec_get",0),

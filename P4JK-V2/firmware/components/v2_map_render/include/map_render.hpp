@@ -35,8 +35,12 @@ struct View {
     void preview(Cache &,Camera);
     int shown{};
     bool failed{};
+    lv_obj_t *activity{},*layers[3]{};
+    void highlight(Style style);
+    void switch_layer(Cache &c,Style style);
+    char last_activity[128]{};
     char line[152]{};
-    bool create(lv_event_cb_t retry,lv_event_cb_t locate);
+    bool create(lv_event_cb_t retry,lv_event_cb_t locate,lv_event_cb_t select);
     void update(Cache &cache);
     void destroy(Cache &);
 };

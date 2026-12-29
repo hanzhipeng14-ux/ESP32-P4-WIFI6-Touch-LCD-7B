@@ -6,7 +6,7 @@
 #include <cstdint>
 namespace v2::maps {
 enum class Step { Key,Network,Clock,Loading,Base,Labels,Memory,Complete,Cancelled };
-struct Slot { Tile tile; uint8_t *pixels; uint32_t parent; bool complete; unsigned changed; };
+struct Slot { Tile tile; uint8_t *pixels; uint32_t parent; bool complete; unsigned changed; bool predicted; };
 struct Preview {
     static constexpr int w=512,h=278,bytes=w*h*3;
     uint8_t *pixels{};
@@ -17,6 +17,12 @@ struct Preview {
 };
 struct Cache {
     Preview prior;
+    Style style{};
+    std::atomic<int> saved{};
+    std::atomic<int> active{},opening{},workers{};
+    std::atomic<bool> decoding{},reading{},writing{},predicting{},waiting_labels{};
+    std::atomic<uint32_t> labels_after{};
+    int ahead_x{},ahead_y{};
     Camera camera{};
     Memory memory;
     static constexpr int capacity=48;
@@ -36,5 +42,5 @@ esp_err_t start(Cache &cache,Camera camera,bool force);
 void clear(Cache &cache);
 bool capture(Cache &cache,uint8_t *pixels);
 void read_preview(Cache &cache);
-void write_preview(Cache &cache,uint8_t *scratch);
+esp_err_t write_preview(Cache &cache,uint8_t *scratch);
 }

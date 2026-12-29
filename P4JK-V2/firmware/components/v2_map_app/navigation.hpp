@@ -19,7 +19,7 @@ struct Navigation {
     }
     static bool allowed(int x,int y)
     {
-        return x>=0 && x<1024 && y>=44 && y<564 && !(x>=876 && y<178);
+        return x>=0 && x<1024 && y>=44 && y<564 && !(x>=876 && y<178) && !(x>=660 && y>=490);
     }
     bool input(int n,int x,int y,int u,int v,Camera &target,uint32_t parent)
     {

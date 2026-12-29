@@ -183,3 +183,10 @@ map_ppa、map_ppa_free 是独立 SRM 客户端注册和注销。map_pack 记录�
 
 - map_prev_read、map_prev_save 对应 TF 卡 /sys/cache/mapprev.bin 的历史预览，map_prev_copy、map_prev_show、map_prev_hide 记录过渡图准备、显示提交、移除。仅 map_prev_show 成功能说明已提交过渡图。首次没有缓存、位置不重叠、倍率超范围或内存不足时看加载提示。map_load 含预览读写，分开对比首图和注记耗时。
 - python -B monitor/map_compare.py --seconds 0 启动编号 可回放整次启动，默认前 180 秒。序号缺口按全系统已入库最大序号减行数，不含尚未传到的尾部。连接时操作缓冲优先 4096 条，内存紧张回退 224 条。每轮最多 32 条，前 8 条后按 80 ms 预算控制。断开监控释放缓冲。
+
+### P11～P14 与地图右下角
+
+- map_vec、map_img、map_ter 表示选择。map_load_vec、map_load_img、map_load_ter 是实际加载批次，map_load 保留总耗时。vec_get/cva_get 兼容旧统计，分别表示底图与中文注记，map_jpeg 为 P4 硬件 JPEG 解码。三个图源各有历史预览，不是离线瓦片。界面下载分子为正在执行请求的线路（含连接及读取），分母为本批可用线路数；写卡仅指预览。
+- map_early_pan、map_early_zoom、map_settle 表示发起调度，不代表完成。对照 map_plan、map_first、map_show 与 map_labels。map_drain 为视野变化后完成的在途底图。map_ahead_put 与 map_ahead_hit 为预取入缓存与首次使用。实际命中率按完整启动统计，未消费也计入分母。
+- net_core0/1 只说明请求起始执行核。net_handshake 从新客户端调用 open 前到连接回调（含 DNS/TCP/TLS，失败时至返回），net_send 是随后发送阶段，net_warm_open 是已有客户端打开耗时，net_wait_headers 为等待响应头。不能用合计值推断 TLS 独占。net_peer_close 表示响应不支持保持，net_trim_idle/link/limit/exit 对应主动收缩原因，勿将其与子操作 net_close 耗时相加。
+- 核对 64 px 以上持续拖动、反向、双指缩放未松手、快速多次切图、离线、错误码、卡缺失和挂起退出。检查选中按钮和图片是否对应、注记对齐、RGB888 红蓝顺序、操作序号与稳定 30 秒后的堆和最大连续块。曾有地图场景 panic，继续检查故障记录。

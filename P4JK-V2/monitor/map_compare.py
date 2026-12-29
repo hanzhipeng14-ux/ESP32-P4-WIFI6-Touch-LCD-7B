@@ -62,7 +62,14 @@ def summarize(db, boot, seconds=180):
         elapsed=sum(b-a for a,b,_ in downloads)
         if elapsed:
             out.append(f"{name} {len(downloads)} 张 {total} B 有效速率 {total*1e6/1024/elapsed:.1f} KiB/s")
-    for name in ("map_first","map_bases","map_labels","map_prefetch","net_connect","net_keep",
+    ahead=len(actions("map_ahead_put"))
+    used=len(actions("map_ahead_hit"))
+    if ahead:
+        out.append(f"前缘预取命中 {used}/{ahead} ({used/ahead:.1%})，未消费计入分母")
+    for name in ("map_early_pan","map_early_zoom","map_settle","map_drain","map_cancel",
+                 "net_core0","net_core1","net_handshake","net_warm_open","net_send","net_wait_headers",
+                 "net_trim_exit","net_trim_idle","net_trim_limit","net_trim_link",
+                 "net_peer_close","map_load_vec","map_load_img","map_load_ter","map_jpeg","map_first","map_bases","map_labels","map_prefetch","net_connect","net_keep",
                  "net_close","net_retry1","net_retry2","vec_retry","cva_retry","net_lane1","net_lane2",
                  "net_lane3","map_fast","map_fast_free","map_cpu1","map_cpu1_end","vec_png","cva_png",
                  "vec_bgr","cva_blend","map_ppa","map_ppa_fail","map_pack","map_scale","map_ppa_free",
