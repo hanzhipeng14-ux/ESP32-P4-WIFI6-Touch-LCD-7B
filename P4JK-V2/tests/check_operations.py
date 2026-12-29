@@ -25,6 +25,17 @@ class Operations(unittest.TestCase):
         self.h = History(":memory:")
         self.addCleanup(self.h.db.close)
 
+    def test_newest_first_and_replay(self):
+        self.h.ingest([line(3,start=20,result=1),line(1,result=1),line(2)])
+        session = self.h.sessions()[0]
+        def ids(**options):
+            return [r["seq"] for r in self.h.events(session, **options)]
+        self.assertEqual(ids(newest=True), [3,2,1])
+        self.assertEqual(ids(newest=True,failed=True), [3,1])
+        self.assertEqual(ids(), [1,2,3])
+        self.h.ingest([line(i) for i in range(4,205)])
+        self.assertEqual(ids(newest=True,recent=True), list(range(204,4,-1)))
+
     def test_batch_failure_retry(self):
         actions = [("cleanup_failed",3,1), ("close_audit",3,1), ("close",4,-1),
                    ("end_instance",6,-1), ("batch_complete",6,-1), ("end_all",0,-1),

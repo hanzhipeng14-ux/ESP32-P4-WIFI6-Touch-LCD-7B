@@ -85,7 +85,7 @@ bool build()
         const int w=left[i+1]-left[i]-8;
         const int x=left[i]+1;
         if (i==5) {
-            ui.hz=label(strip,x+54,11,"--Hz",ui.font,0x99efff);
+            ui.hz=label(strip,x+48,13,"--Hz",&lv_font_montserrat_14,0x99efff);
             if (!ui.hz) return false;
             for (int j=0;j<6;++j) {
                 ui.pulse[j]=box(strip,x+14+5*j,21,3,2,0x5dd6ff,1);
@@ -161,12 +161,12 @@ void show()
     refresh();
 }
 
-void draw(const Sample &sample,const wifi::View &radio,int hz,const std::tm *local)
+void draw(const Sample &sample,const wifi::View &radio,int hz_tenths,const std::tm *local)
 {
     if (!visible()) return;
     char buf[32];
-    if (local && local->tm_year>=124) {
-        std::strftime(buf,sizeof(buf),"%H:%M",local);
+    if (local) {
+        std::snprintf(buf,sizeof(buf),"%02d:%02d",local->tm_hour,local->tm_min);
         set(ui.small,buf);
     } else set(ui.small,"--:--");
     const auto &mem=sample.memory;
@@ -207,14 +207,14 @@ void draw(const Sample &sample,const wifi::View &radio,int hz,const std::tm *loc
         lv_obj_set_style_bg_color(ui.com,lv_color_hex(sample.com_mode==2 ? 0x22d3ee :
             sample.com_mode ? 0x22c55e : 0x64748b),0);
     }
-    if (hz<0) set(ui.hz,"--Hz");
+    if (hz_tenths<0) set(ui.hz,"--Hz");
     else {
-        std::snprintf(buf,sizeof(buf),"%dHz",hz);
+        std::snprintf(buf,sizeof(buf),"%d.%dHz",hz_tenths/10,hz_tenths%10);
         set(ui.hz,buf);
     }
     constexpr int wave[] = {4,8,14,10,6,3};
     for (unsigned i=0;i<6;++i) {
-        const int height = hz>0 ? wave[(ui.tick+i)%6] : 2;
+        const int height = hz_tenths>0 ? wave[(ui.tick+i)%6] : 2;
         lv_obj_set_height(ui.pulse[i],height);
         lv_obj_set_y(ui.pulse[i],21-height/2);
     }

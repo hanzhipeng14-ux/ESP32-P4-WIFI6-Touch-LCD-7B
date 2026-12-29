@@ -7,7 +7,7 @@ import sqlite3
 FIELDS = "v device boot firmware seq lost id parent app module action start end result ram dma psram remaining".split()
 TEXT = {"device", "boot", "firmware", "app", "module", "action"}
 NAMES = dict(home_settings="桌面设置", home_monitor="打开系统监控", home_wifi="桌面无线网络",
-             home_test="桌面测试应用", home_back="返回桌面", manual_on="手动开启", manual_off="取消手动保持", power_down="关闭无线服务",
+             home_test="桌面测试应用", home_back="返回桌面", auto_on="开机自动连接", save_power="保存无线开关", manual_on="手动开启", manual_off="取消手动保持", power_down="关闭无线服务",
              lifetime="页面全周期", open="打开", close="关闭", close_audit="回收检查", scan="扫描", rescan="重新扫描",
              input="数字输入", prev="上一网络", next="下一网络", delete="删除", clear="清空",
              join="加入", retry="重试", drop="断开", back="返回", connect="连接",
@@ -84,7 +84,7 @@ class History:
         return self.db.execute("""SELECT device,boot,firmware,count(*) AS total,max(seq)-count(*) AS missing
             FROM operations GROUP BY device,boot ORDER BY max(rowid) DESC""").fetchall()
 
-    def events(self, session, app="", module="", action="", failed=False, recent=False):
+    def events(self, session, app="", module="", action="", failed=False, recent=False, newest=False):
         sql = "SELECT * FROM operations WHERE device=? AND boot=?"
         params = [session["device"], session["boot"]]
         for key, value in (("app", app), ("module", module), ("action", action)):
@@ -95,7 +95,8 @@ class History:
             sql += " AND (result<>0 OR remaining>0)"
         if recent:
             sql = "SELECT * FROM (" + sql + " ORDER BY seq DESC LIMIT 200)"
-        return self.db.execute(sql + " ORDER BY start,seq", params)
+        order = " ORDER BY start DESC,seq DESC" if newest else " ORDER BY start,seq"
+        return self.db.execute(sql + order, params)
 
 
 def result_label(row):
@@ -227,7 +228,8 @@ def launch():
             return
         table.delete(*table.get_children())
         session = sessions[session_box.current()]
-        rows = history.events(session, *[b.get() if b.current()>0 else "" for b in filters], failed.get(),recent=live)
+        rows = history.events(session, *[b.get() if b.current()>0 else "" for b in filters], failed.get(),recent=live, newest=not play)
+        table.yview_moveto(0)
         count = 0
         current = next(rows, None)
         def step():
@@ -243,7 +245,7 @@ def launch():
                     "%.3f"%(r["start"]/1e6), r["id"], r["parent"] or "—", r["app"], r["module"],
                     NAMES.get(r["action"],r["action"]), "%.3f"%((r["end"]-r["start"])/1000),
                     result_label(r), *[f"{r[k]:+d}" for k in ("ram","dma","psram")]))
-                if play or live:
+                if play:
                     table.see(last)
                 current = next(rows,None)
             if current is not None:

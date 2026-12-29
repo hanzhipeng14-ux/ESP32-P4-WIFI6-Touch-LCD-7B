@@ -22,10 +22,12 @@ struct View {
 // One non-copyable token per APP/OTA client. Acquire schedules startup;
 // wait for view().ip before network I/O. Release only after closing sockets.
 struct Demand {
-    Demand() = default;
+    enum class Mode { network, scan_only };
+    explicit Demand(Mode mode = Mode::network) : mode_(mode) {}
     Demand(const Demand &) = delete;
     Demand &operator=(const Demand &) = delete;
 private:
+    Mode mode_;
     uint32_t session = 0;
     friend esp_err_t acquire(Demand &);
     friend void release(Demand &);

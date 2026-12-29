@@ -16,5 +16,5 @@ void show();
 void hide();
 void refresh();
 bool visible();
-void draw(const Sample &sample,const wifi::View &radio,int hz,const std::tm *local);
+void draw(const Sample &sample,const wifi::View &radio,int hz_tenths,const std::tm *local);
 }

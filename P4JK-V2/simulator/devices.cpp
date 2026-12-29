@@ -7,7 +7,7 @@
 #include <cstring>
 
 namespace v2 {
-int last_display_hz() { return 60; }
+int display_hz_tenths() { return 604; }
 Sample Events::read()
 {
     Sample s{};

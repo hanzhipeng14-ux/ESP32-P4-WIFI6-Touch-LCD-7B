@@ -274,16 +274,14 @@ void draw(const std::tm &local)
 {
     if (!ui.root || current.load()==1 || (ui.hooks.foreground && ui.hooks.foreground())) return;
     char buf[64];
+    move_hands((local.tm_hour%12)*3600+local.tm_min*60+local.tm_sec);
+    std::snprintf(buf,sizeof(buf),"%02d:%02d:%02d",local.tm_hour,local.tm_min,local.tm_sec);
+    set(ui.clock,buf);
     if (local.tm_year>=124) {
-        move_hands((local.tm_hour%12)*3600+local.tm_min*60+local.tm_sec);
-        std::strftime(buf,sizeof(buf),"%H:%M:%S",&local);
-        set(ui.clock,buf);
         const char *const days[] = {"日","一","二","三","四","五","六"};
         std::snprintf(buf,sizeof(buf),"%d月%d日 星期%s",local.tm_mon+1,local.tm_mday,days[local.tm_wday]);
         set(ui.date,buf);
     } else {
-        move_hands(-1);
-        set(ui.clock,"--:--:--");
         set(ui.date,"时间未同步");
     }
 }

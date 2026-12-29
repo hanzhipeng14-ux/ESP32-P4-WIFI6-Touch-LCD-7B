@@ -155,18 +155,25 @@ std::tm local_clock()
     std::tm local{};
     const auto now=std::time(nullptr);
 #ifdef P4_SIM
-    if (test_time) return *test_time;
-    if (localtime_s(&local,&now)!=0) return {};
+    if (test_time) local=*test_time;
+    else if (localtime_s(&local,&now)!=0) local={};
+    const auto elapsed=lv_tick_get()/1000;
 #else
-    if (!localtime_r(&now,&local)) return {};
+    if (!localtime_r(&now,&local)) local={};
+    const auto elapsed=esp_timer_get_time()/1000000;
 #endif
+    if (local.tm_year<124) {
+        local.tm_hour=int(elapsed/3600%24);
+        local.tm_min=int(elapsed/60%60);
+        local.tm_sec=int(elapsed%60);
+    }
     return local;
 }
 
 void refresh_bar()
 {
     const auto local=local_clock();
-    statusbar::draw(channel.read(),wifi::view(0),last_display_hz(),&local);
+    statusbar::draw(channel.read(),wifi::view(0),display_hz_tenths(),&local);
 }
 
 void draw(lv_timer_t *)
@@ -174,7 +181,7 @@ void draw(lv_timer_t *)
     const auto s=channel.read();
     const auto radio=wifi::view(0);
     const auto local=local_clock();
-    statusbar::draw(s,radio,last_display_hz(),&local);
+    statusbar::draw(s,radio,display_hz_tenths(),&local);
     if (wifi_visible() || desktop_scene()==2) return;
     if (launcher::layout()!=1) {
         launcher::draw(local);

@@ -10,7 +10,9 @@
 namespace {
 portMUX_TYPE gate = portMUX_INITIALIZER_UNLOCKED;
 uint32_t pulses;
-std::atomic<int> latest_hz{-1};
+uint32_t bar_pulses;
+int64_t bar_start;
+int bar_rate = -1;
 std::atomic<unsigned> active{0};
 static_assert(std::atomic<unsigned>::is_always_lock_free);
 bool connected;
@@ -24,9 +26,9 @@ Frame frame{};
 
 bool IRAM_ATTR sync_event(esp_lcd_panel_handle_t, esp_lcd_dpi_panel_event_data_t *, void *)
 {
-    if (!active.load(std::memory_order_relaxed)) return false;
     portENTER_CRITICAL_ISR(&gate);
-    ++pulses;
+    ++bar_pulses;
+    if (active.load(std::memory_order_relaxed)) ++pulses;
     portEXIT_CRITICAL_ISR(&gate);
     return false;
 }
@@ -116,7 +118,24 @@ extern "C" uint32_t __wrap_lv_timer_handler(void)
 }
 
 namespace v2 {
-int last_display_hz() { return latest_hz.load(); }
+// Called by LVGL only. PC sampling resets its own window independently.
+int display_hz_tenths()
+{
+    portENTER_CRITICAL(&gate);
+    const auto now = esp_timer_get_time();
+    const auto elapsed = now - bar_start;
+    const bool attached = connected;
+    const auto count = bar_pulses;
+    if (elapsed >= 1000000) {
+        bar_start = now;
+        bar_pulses = 0;
+    }
+    portEXIT_CRITICAL(&gate);
+    if (!attached) return -1;
+    if (elapsed >= 1000000)
+        bar_rate = int((int64_t(count)*10000000 + elapsed/2)/elapsed);
+    return bar_rate;
+}
 bool monitoring_display() { return active.load(std::memory_order_relaxed); }
 
 void monitor_display(bool on)
@@ -141,7 +160,9 @@ void observe_display(lv_display_t *display)
     totals.bytes = lv_display_get_draw_buf_size(display);
     totals.external = buf && buf->data ? int(esp_ptr_external_ram(buf->data)) : -1;
     portENTER_CRITICAL(&gate);
-    previous = esp_timer_get_time();
+    bar_start = previous = esp_timer_get_time();
+    bar_rate = -1;
+    bar_pulses = 0;
     pulses = 0;
     portEXIT_CRITICAL(&gate);
 }
@@ -159,8 +180,6 @@ DisplayStats display_stats()
     totals.bytes = out.bytes;
     totals.external = out.external;
     portEXIT_CRITICAL(&gate);
-    latest_hz.store(monitoring_display() && out.syncs >= 0 && out.elapsed_us >= 100000 ?
-        int((int64_t(out.syncs)*1000000 + out.elapsed_us/2)/out.elapsed_us) : -1);
     return out;
 }
 }

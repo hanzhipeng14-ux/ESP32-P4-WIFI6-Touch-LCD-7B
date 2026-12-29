@@ -13,7 +13,8 @@ lv_timer_t *timer;
 char digits[65];
 unsigned index_ap, generation;
 bool first_scan;
-wifi::Demand settings;
+// Browsing networks alone must not override a persisted OFF switch.
+wifi::Demand settings{wifi::Demand::Mode::scan_only};
 uint32_t instance, scan_parent;
 trace::Operation lifetime{};
 Resources owner;

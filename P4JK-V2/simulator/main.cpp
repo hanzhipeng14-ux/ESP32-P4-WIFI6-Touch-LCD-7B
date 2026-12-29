@@ -166,14 +166,17 @@ void verify()
     auto radio=wifi::view(0);
     radio.ip[0]='1';
     radio.signal=-52;
-    statusbar::draw(sample,radio,60,&clock);
+    statusbar::draw(sample,radio,604,&clock);
     lv_refr_now(lv_display_get_default());
     snapshot("limits.bmp");
     tap(620,190); check(desktop_scene()==5,"Settings");
     snapshot("settings.bmp");
     tap(730,174); check(wifi_visible(),"Settings WiFi");
     snapshot("wireless.bmp");
+    tap(765,445);
+    check(wifi::view(0).manual,"Retry keeps WiFi");
     swipe(false); check(!wifi_visible() && desktop_scene()==4,"Leave WiFi");
+    check(wifi::view(0).ip[0]!=0,"WiFi after Home");
     tap(860,190); check(desktop_scene()==1,"Monitor");
     advance(300);
     snapshot("diagnostics.bmp");

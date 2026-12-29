@@ -67,7 +67,10 @@ check("lv_timer_delete(" in page and "lv_obj_delete(" in page, "Missing page cle
 wifi = read(components/"v2_wifi/wifi.cpp")
 boot = wifi.split("esp_err_t start(Resources &)",1)[1].split("esp_err_t acquire(",1)[0]
 check(not re.search(r"\b(?:xTaskCreate\w*|init|esp_wifi_init|esp_wifi_start)\s*\(", boot),
-      "Radio must remain off during boot")
+      "Do not initialize radio hardware synchronously during boot")
+check("if (restore_power())" in boot and "acquire(manual)" in boot and
+      'nvs_get_u8(handle, "power"' in wifi and 'nvs_set_u8(storage, "power"' in wifi and
+      'flush_power();\n    auto off' in wifi, "Check startup preference and shutdown flush")
 check(not re.search(r"\besp_hosted_(?:de)?init\s*\(", wifi),
       "WiFi sessions must not initialize or tear down the resident Hosted transport")
 acquire = wifi.split("esp_err_t acquire(", 1)[1].split("void release(", 1)[0]

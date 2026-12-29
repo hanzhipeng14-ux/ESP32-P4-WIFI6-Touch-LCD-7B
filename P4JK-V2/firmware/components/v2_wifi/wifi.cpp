@@ -38,11 +38,16 @@ bool running, stopping, ready, enabled;
 bool attempted, warmed;
 esp_err_t shutdown_result = ESP_OK;
 Demand manual;
+// Coalesce switch changes on the existing internal-stack WiFi worker.
+int pending_power = -1;
+uint32_t power_parent;
+bool power_failed;
+unsigned network_users;
 uint32_t session = 1;
 unsigned users;
 void invalidate_clients()
 {
-    users = 0;
+    network_users = users = 0;
     if (!++session) ++session;
 }
 unsigned epoch;
@@ -313,6 +318,51 @@ void execute(const Command &cmd)
     }
 }
 
+bool restore_power()
+{
+    nvs_handle_t handle{};
+    auto err = nvs_flash_init();
+    if (err == ESP_OK) err = nvs_open("v2_wifi", NVS_READONLY, &handle);
+    if (err != ESP_OK) {
+        if (err != ESP_ERR_NVS_NOT_FOUND)
+            ESP_LOGW("v2_wifi", "WiFi preference unavailable: %s", esp_err_to_name(err));
+        return false;
+    }
+    uint8_t on = 0;
+    err = nvs_get_u8(handle, "power", &on);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        // Upgrade from profile-only firmware without writing a default.
+        Profile profile{};
+        size_t size = sizeof(profile);
+        err = nvs_get_blob(handle, "profile", &profile, &size);
+        on = err == ESP_OK && size == sizeof(profile) && valid(profile);
+        wipe(profile);
+    }
+    nvs_close(handle);
+    if ((err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) || on > 1)
+        ESP_LOGW("v2_wifi", "Invalid WiFi preference; starting offline");
+    return err == ESP_OK && on == 1;
+}
+
+void flush_power()
+{
+    int value;
+    uint32_t parent;
+    {
+        Guard guard;
+        if (pending_power < 0) return;
+        value = pending_power;
+        parent = power_parent;
+        pending_power = -1;
+    }
+    trace::Scope save({"wifi", "storage", "save_power"}, parent);
+    save.result = storage ? nvs_set_u8(storage, "power", uint8_t(value)) : ESP_ERR_INVALID_STATE;
+    if (save.result == ESP_OK) save.result = nvs_commit(storage);
+    if (save.result != ESP_OK) ESP_LOGE("v2_wifi", "WiFi switch not saved: %s", esp_err_to_name(save.result));
+    Guard guard;
+    power_failed = save.result != ESP_OK;
+}
+
 esp_err_t init()
 {
     if (nvs_flash_init() == ESP_OK &&
@@ -354,21 +404,32 @@ void worker(void *)
     if (result == ESP_OK) {
         state(storage ? "WiFi ON" : "WiFi ON - no storage");
         target = saved;
-        want = valid(target);
+        const bool has_profile = valid(target);
         {
             Guard guard;
+            want = has_profile && network_users && !stopping;
+            if (has_profile && !want) info.state = "WiFi OFF - Retry to connect";
             ready = !stopping;
         }
+        bool scan_only = has_profile && !want;
         for (;;) {
+            flush_power();
             Command cmd{};
             {
                 Guard guard;
                 if (stopping) break;
+                if (scan_only && network_users) {
+                    want = true;
+                    scan_only = false;
+                }
                 cmd = pending;
                 if (cmd.action == Action::join) wipe(pending.profile);
                 pending.action = Action::idle;
             }
-            if (cmd.action != Action::idle) execute(cmd);
+            if (cmd.action != Action::idle) {
+                if (cmd.action != Action::scan) scan_only = false;
+                execute(cmd);
+            }
             if (cmd.action == Action::join) wipe(cmd.profile);
             {
                 Guard guard;
@@ -386,6 +447,7 @@ void worker(void *)
         ready = false;
         stopping = true;
     }
+    flush_power();
     auto off = trace::begin({"wifi", "radio", "power_down"});
     close_list();
     trace::finish(attempt, ESP_ERR_INVALID_STATE);
@@ -430,10 +492,17 @@ void worker(void *)
 
 esp_err_t start(Resources &)
 {
-    Guard guard;
-    if (running || shutdown_result != ESP_OK) return ESP_ERR_INVALID_STATE;
-    enabled = true;
-    info.state = "WiFi OFF";
+    {
+        Guard guard;
+        if (running || shutdown_result != ESP_OK) return ESP_ERR_INVALID_STATE;
+        enabled = true;
+        info.state = "WiFi OFF";
+    }
+    if (restore_power()) {
+        trace::Scope boot({"wifi", "radio", "auto_on"});
+        boot.result = acquire(manual);
+        if (boot.result != ESP_OK) ESP_LOGW("v2_wifi", "Auto start failed; staying offline");
+    }
     return ESP_OK;
 }
 
@@ -445,6 +514,7 @@ esp_err_t acquire(Demand &client)
         if (client.session == session) return ESP_OK;
         client.session = session;
         ++users;
+        if (client.mode_ == Demand::Mode::network) ++network_users;
         if (running) return ESP_OK;
         attempted = true;
         started = initialized = online = trying = save_pending = want = false;
@@ -474,6 +544,7 @@ void release(Demand &client)
 {
     Guard guard;
     if (client.session != session) return;
+    if (client.mode_ == Demand::Mode::network) --network_users;
     client.session = 0;
     if (--users == 0) {
         stopping = true;
@@ -487,7 +558,14 @@ esp_err_t set_manual(bool on)
 {
     trace::Scope event({"wifi", "radio", on ? "manual_on" : "manual_off"});
     if (on) event.result = acquire(manual);
-    else release(manual);
+    if (event.result == ESP_OK) {
+        Guard guard;
+        if (running && !stopping) {
+            pending_power = on ? 1 : 0;
+            power_parent = event.id();
+        } else event.result = ESP_ERR_INVALID_STATE;
+    }
+    if (!on) release(manual);
     return event.result;
 }
 
@@ -516,6 +594,7 @@ View view(unsigned index)
 {
     Guard guard;
     View result = info;
+    if (power_failed) result.state = "WiFi switch not saved";
     result.manual = manual.session == session;
     result.shared = users > unsigned(result.manual);
     // Only synchronized state is read here. An open settings page holds a shared demand.
