@@ -150,3 +150,6 @@ PC 和固件需一起升级。应用启动时切换 UART0 至 921600，保留引
 | ui / resources | map_retry、map_alloc、close_audit、cleanup_failed。登记为会话持有，瓦片增量看 map_pixels，回收看 map_free |
 
 实机需复核同一镜像首屏、缺 Key、无定位、断网、错误响应、取消和结束重试。核对 lost、峰值、退出稳定差额与最大连续块。记录完整前不验收。
+
+地图 HTTPS 排查时选 map / https，查看 net_connect、net_retry1 和 net_retry2。新连接记录初始化至请求头发送的总耗时。复用失败看 net_reuse，下载总耗时按上级 vec_get 或 cva_get 查看。单次超时配置 10 秒，整轮可能更久。根据 SDK 返回内容记录 net_errno、net_transport、net_tls、net_cert，未提供的明细不推断。net_url、net_status、net_headers、net_read 依次表示切换地址、HTTP 状态、响应头、正文各阶段错误。无 URL 和密钥。
+net_ram、net_dma 低于 64、48 KiB 或 net_ram_block、net_dma_block 低于 32 KiB 时上报，结果字段编码为负的（可用字节数加一），仅这四项如此解码。释放旧客户端后若仍不足，终止请求。RAM 与 DMA 重叠不可相加。

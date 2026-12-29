@@ -36,6 +36,24 @@ class Operations(unittest.TestCase):
         self.h.ingest([line(i) for i in range(4,205)])
         self.assertEqual(ids(newest=True,recent=True), list(range(204,4,-1)))
 
+    def test_map_https_diagnostics(self):
+        from operations import NAMES
+        cases = [("net_connect",0x7002,"连接失败"), ("net_errno",118,"errno 118"),
+                 ("net_transport",0x8001,"DNS"), ("net_transport",0x8004,"TCP"),
+                 ("net_transport",0x801A,"TLS 握手"), ("net_tls",-0x2700,"-0x2700"),
+                 ("net_cert",0x208,"不受信任、尚未生效"), ("net_ram_block",-1,"可用 0 B"),
+                 ("net_dma",-32769,"32,768 B"), ("net_status",0x50000+403,"HTTP 403"),
+                 ("net_retry1",0,"成功")]
+        rows = [line(i,app="map",module="https",parent=50,action=a,result=r)
+                for i,(a,r,_) in enumerate(cases,1)]
+        self.assertEqual(self.h.ingest(rows),len(cases))
+        events = list(self.h.events(self.h.sessions()[0],app="map",module="https"))
+        self.assertEqual(len(events),len(cases))
+        for row,(action,_,expected) in zip(events,cases):
+            self.assertIn(action,NAMES)
+            self.assertEqual(row["parent"],50)
+            self.assertIn(expected,result_label(row))
+
     def test_map_layers(self):
         from operations import NAMES
         events = [("gps","map_position",261), ("download","vec_get",0),
@@ -49,7 +67,7 @@ class Operations(unittest.TestCase):
         self.assertEqual([r["action"] for r in self.h.events(session,module="download",failed=True)],["cva_get"])
         sources = list(components.glob("v2_map_*/*.cpp"))+[components/"v2_settings/map_page.inc"]
         for source in sources:
-            for tag in re.findall(r'"((?:map_|vec_|cva_)[a-z0-9_]+)"',source.read_text(encoding="utf8")):
+            for tag in re.findall(r'"((?:map_|vec_|cva_|net_)[a-z0-9_]+)"',source.read_text(encoding="utf8")):
                 if tag not in {"map_key"}:
                     self.assertIn(tag,NAMES)
 

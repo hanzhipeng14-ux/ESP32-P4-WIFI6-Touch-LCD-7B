@@ -33,7 +33,7 @@ esp_err_t layer(Cache &c,Slot &slot,Download &net,const Key &key,uint8_t *tmp,bo
     size_t size=0;
     {
         trace::Scope t({"map","download",label?"cva_get":"vec_get"},slot.parent);
-        t.result=net.get(slot.tile,label,key,tmp,input_limit,size,c.cancel);
+        t.result=net.get(slot.tile,label,key,tmp,input_limit,size,c.cancel,t.id());
         if (t.result) return t.result;
     }
     Raster raster{};

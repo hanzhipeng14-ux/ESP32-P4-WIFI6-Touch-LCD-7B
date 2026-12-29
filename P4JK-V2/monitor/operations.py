@@ -6,7 +6,13 @@ import sqlite3
 
 FIELDS = "v device boot firmware seq lost id parent app module action start end result ram dma psram remaining".split()
 TEXT = {"device", "boot", "firmware", "app", "module", "action"}
-NAMES = dict(home_map="桌面打开地图", map_settings="地图设置", map_submit="提交地图配置",
+NAMES = dict(net_connect="地图建立连接", net_retry1="地图重新连接 1", net_retry2="地图重新连接 2",
+             net_reuse="复用连接失败", net_url="切换瓦片地址失败", net_status="地图服务器响应",
+             net_headers="读取响应头失败", net_read="读取瓦片失败", net_errno="Socket 错误",
+             net_transport="网络连接诊断", net_tls="TLS 底层错误", net_cert="证书校验失败",
+             net_ram="内部 RAM 不足", net_dma="DMA 不足", net_ram_block="内部 RAM 连续块不足",
+             net_dma_block="DMA 连续块不足",
+             home_map="桌面打开地图", map_settings="地图设置", map_submit="提交地图配置",
              map_key_save="保存地图密钥", map_key_read="读取地图密钥", map_leave="退出地图设置",
              map_discard="放弃未保存的输入", map_open="创建地图视图", map_alloc="登记地图资源",
              map_receiver="启动地图定位", map_position="选取定位中心", map_plan="计算可见瓦片",
@@ -127,6 +133,23 @@ def result_label(row):
         return f"残留 {row['remaining']} 项 / {row['result']}"
     if row["result"] and row["app"] == "map":
         code = row["result"]
+        action = row["action"]
+        if action in ("net_ram", "net_ram_block", "net_dma", "net_dma_block") and code < 0:
+            return f"可用 {-1-code:,} B"
+        if action == "net_errno":
+            return f"errno {code}"
+        if action == "net_tls":
+            return f"TLS {code:#x}"
+        if action == "net_transport":
+            return {0x8001:"DNS 解析失败", 0x8002:"创建 Socket 失败",
+                    0x8003:"地址族不支持", 0x8004:"TCP 连接失败",
+                    0x8005:"Socket 配置失败", 0x8006:"连接超时",
+                    0x8008:"对端关闭连接", 0x8009:"握手超时",
+                    0x801A:"TLS 握手失败"}.get(code, f"传输错误 {code:#x}")
+        if action == "net_cert":
+            reasons = [text for flag,text in ((1,"已过期"),(4,"域名不匹配"),(8,"不受信任"),
+                                               (0x200,"尚未生效")) if code & flag]
+            return f"{code:#x} " + "、".join(reasons or ["校验失败"])
         if 0x50000 <= code < 0x50400:
             return f"HTTP {code - 0x50000}"
         if row["action"] == "map_position" and code == 261:

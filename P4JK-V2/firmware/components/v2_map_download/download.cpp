@@ -2,14 +2,57 @@
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "v2_trace.hpp"
 #include <cstdio>
 namespace v2::maps {
+namespace {
+void diagnostic(uint32_t parent,const char *action,int value)
+{
+    trace::Scope event({"map","https",action},parent);
+    event.result=value;
+}
+
+// The DMA heap overlaps internal RAM. Enforce each floor independently.
+bool memory_ready(uint32_t parent)
+{
+    constexpr unsigned ram=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
+    constexpr unsigned dma=MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA|MALLOC_CAP_8BIT;
+    bool ok=true;
+    auto check=[&](const char *name,size_t bytes,size_t minimum) {
+        if (bytes>=minimum) return;
+        // Nonzero even when no bytes are available. PC decodes only these actions.
+        diagnostic(parent,name,-1-int(bytes));
+        ok=false;
+    };
+    check("net_ram",heap_caps_get_free_size(ram),64*1024);
+    check("net_ram_block",heap_caps_get_largest_free_block(ram),32*1024);
+    check("net_dma",heap_caps_get_free_size(dma),48*1024);
+    check("net_dma_block",heap_caps_get_largest_free_block(dma),32*1024);
+    return ok;
+}
+
+bool transport_failure(esp_http_client_handle_t h,uint32_t parent)
+{
+    // Reading TLS details clears the shared transport error, including errno.
+    const int socket_error=esp_http_client_get_errno(h);
+    int tls=0,flags=0;
+    const auto error=esp_http_client_get_and_clear_last_tls_error(h,&tls,&flags);
+    if (socket_error>0) diagnostic(parent,"net_errno",socket_error);
+    if (error) diagnostic(parent,"net_transport",error);
+    if (tls) diagnostic(parent,"net_tls",tls);
+    if (flags) diagnostic(parent,"net_cert",flags);
+    return !flags && error!=ESP_ERR_NO_MEM;
+}
+}
 Download::~Download()
 {
     if (handle) esp_http_client_cleanup(static_cast<esp_http_client_handle_t>(handle));
 }
 esp_err_t Download::get(const Tile &t,bool labels,const char *key,uint8_t *out,
-                        size_t capacity,size_t &size,const std::atomic<bool> &cancel)
+                        size_t capacity,size_t &size,const std::atomic<bool> &cancel,uint32_t parent)
 {
     size=0;
     char url[384];
@@ -19,39 +62,75 @@ esp_err_t Download::get(const Tile &t,bool labels,const char *key,uint8_t *out,
         "&TILEMATRIX=%d&TILEROW=%d&TILECOL=%d&tk=%s",layer,layer,zoom,t.y,t.x,key);
     if (length<0 || size_t(length)>=sizeof url) return ESP_ERR_INVALID_SIZE;
     auto h=static_cast<esp_http_client_handle_t>(handle);
-    if (!h) {
-        esp_http_client_config_t cfg{};
-        cfg.url=url;
-        cfg.crt_bundle_attach=esp_crt_bundle_attach;
-        cfg.timeout_ms=3500;
-        cfg.disable_auto_redirect=true;
-        cfg.buffer_size=4096;
-        handle=h=esp_http_client_init(&cfg);
-        if (!h) return ESP_ERR_NO_MEM;
-    } else {
-        const auto e=esp_http_client_set_url(h,url);
-        if (e) return e;
+    auto reset=[&]() {
+        if (h) esp_http_client_cleanup(h);
+        handle=h=nullptr;
+    };
+    for (int attempt=0;attempt<3;++attempt) {
+        if (attempt) {
+            // Let a stale socket drain, without blocking the LVGL task.
+            for (int i=0;i<attempt*5 && !cancel;++i) vTaskDelay(pdMS_TO_TICKS(50));
+        }
+        if (cancel) { reset(); return ESP_ERR_INVALID_STATE; }
+        if (!memory_ready(parent)) {
+            const bool retained=h!=nullptr;
+            reset();
+            if (!retained || !memory_ready(parent)) return ESP_ERR_NO_MEM;
+        }
+        const bool reused=h!=nullptr;
+        trace::Operation connect{};
+        if (!reused) {
+            const char *name=attempt==0?"net_connect":attempt==1?"net_retry1":"net_retry2";
+            connect=trace::begin({"map","https",name},parent);
+            esp_http_client_config_t cfg{};
+            cfg.url=url;
+            cfg.crt_bundle_attach=esp_crt_bundle_attach;
+            cfg.timeout_ms=10000;
+            cfg.disable_auto_redirect=true;
+            cfg.buffer_size=4096;
+            handle=h=esp_http_client_init(&cfg);
+            if (!h) { trace::finish(connect,ESP_ERR_NO_MEM); return ESP_ERR_NO_MEM; }
+        } else {
+            const auto e=esp_http_client_set_url(h,url);
+            if (e) { diagnostic(parent,"net_url",e); reset(); return e; }
+        }
+        const auto e=esp_http_client_open(h,0);
+        if (!e) {
+            if (!reused) trace::finish(connect,ESP_OK);
+            break;
+        }
+        const auto id=reused?parent:connect.id;
+        if (reused) diagnostic(id,"net_reuse",e);
+        const bool retryable=transport_failure(h,id);
+        reset();
+        if (!reused) trace::finish(connect,e);
+        if (!retryable || attempt==2 || (e!=ESP_ERR_HTTP_CONNECT &&
+            e!=ESP_ERR_HTTP_WRITE_DATA && e!=ESP_ERR_TIMEOUT)) return e;
     }
-    auto fail=[h](esp_err_t e){ esp_http_client_close(h); return e; };
-    const auto deadline=esp_timer_get_time()+10000000;
-    auto e=esp_http_client_open(h,0);
-    if (e) return fail(e);
+    auto fail=[&](esp_err_t e,const char *stage) {
+        diagnostic(parent,stage,e);
+        if (e==ESP_ERR_TIMEOUT || e==ESP_ERR_INVALID_RESPONSE) transport_failure(h,parent);
+        reset();
+        return e;
+    };
+    if (cancel) { reset(); return ESP_ERR_INVALID_STATE; }
     int64_t len=esp_http_client_fetch_headers(h);
     int status=esp_http_client_get_status_code(h);
-    if (status && status!=200) return fail(0x50000+status);
-    if (len<0 || status!=200) return fail(ESP_ERR_INVALID_RESPONSE);
-    if (len>int64_t(capacity)) return fail(ESP_ERR_INVALID_SIZE);
+    if (len<0 || !status) return fail(ESP_ERR_INVALID_RESPONSE,"net_headers");
+    if (status!=200) return fail(0x50000+status,"net_status");
+    if (len>int64_t(capacity)) return fail(ESP_ERR_INVALID_SIZE,"net_headers");
+    const auto deadline=esp_timer_get_time()+10000000;
     while (size<capacity) {
-        if (cancel) return fail(ESP_ERR_INVALID_STATE);
-        if (esp_timer_get_time()>deadline) return fail(ESP_ERR_TIMEOUT);
+        if (cancel) { reset(); return ESP_ERR_INVALID_STATE; }
+        if (esp_timer_get_time()>deadline) return fail(ESP_ERR_TIMEOUT,"net_read");
         int n=esp_http_client_read(h,reinterpret_cast<char *>(out+size),int(capacity-size>4096?4096:capacity-size));
-        if (n<0) return fail(ESP_ERR_TIMEOUT);
+        if (n<0) return fail(n==-ESP_ERR_HTTP_EAGAIN?ESP_ERR_TIMEOUT:ESP_ERR_INVALID_RESPONSE,"net_read");
         if (!n) break;
         size+=n;
         if (len && size==size_t(len)) break;
     }
     if (!size || !esp_http_client_is_complete_data_received(h))
-        return fail(size==capacity?ESP_ERR_INVALID_SIZE:ESP_ERR_INVALID_RESPONSE);
+        return fail(size==capacity?ESP_ERR_INVALID_SIZE:ESP_ERR_INVALID_RESPONSE,"net_read");
     return ESP_OK;
 }
 }
