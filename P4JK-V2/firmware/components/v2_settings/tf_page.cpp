@@ -1,6 +1,3 @@
-#ifndef P4_SIM
-#include "v2_fonts.hpp"
-#endif
 #include "v2_settings.hpp"
 #include "v2_trace.hpp"
 #include <cstdint>
@@ -157,26 +154,10 @@ struct Painter {
         lv_draw_label_dsc_t l;
         lv_draw_label_dsc_init(&l);
         l.text=s;
-#ifndef P4_SIM
-        if (font==&settings_body)
-            font=fonts::face(fonts::Role::Detail,font);
-        else if (font==&settings_title)
-            font=fonts::face(fonts::Role::Title,font);
-        else if (font==&settings_number)
-            font=fonts::face(fonts::Role::Number,font);
-#endif
         l.font=font;
         l.color=lv_color_hex(color);
         lv_area_t area{x,top+y,1023,top+y+font->line_height-1};
         lv_draw_label(layer,&l,&area);
-    }
-    void action(int x,int y,const char *s,uint32_t color)
-    {
-#ifdef P4_SIM
-        text(x,y,s,color,&settings_title);
-#else
-        text(x,y,s,color,fonts::face(fonts::Role::Body,&settings_title));
-#endif
     }
     void icon(int x,int y,const char *s,uint32_t color=muted)
     {
@@ -225,15 +206,15 @@ void paint(lv_event_t *e)
             p.rect(25,y,194,45,10,0x184d72,0x48cfff,0x22608b);
         }
         p.icon(38,y+11,icons[i],i==3 ? aqua : i==4 ? white : dim);
-        p.action(74,y+10,tabs[i],i==3 || i==4 ? white : muted);
+        p.text(74,y+10,tabs[i],i==3 || i==4 ? white : muted,&settings_title);
     }
     p.rect(28,462,188,1,0,0x365077);
     p.icon(38,475,LV_SYMBOL_LIST);
     p.text(74,476,"系统信息");
     p.text(252,29,"TF 卡管理",white,&settings_title);
-    p.rect(390,25,237,32,9,card ? 0x0a3435 : 0x213047);
-    p.rect(400,37,8,8,4,card ? 0x44dd91 : muted);
-    p.text(414,31,card ? bus : headline(),
+    p.rect(368,25,259,32,9,card ? 0x0a3435 : 0x213047);
+    p.rect(380,37,8,8,4,card ? 0x44dd91 : muted);
+    p.text(396,31,card ? bus : headline(),
            card ? 0x5be5a1 : muted);
     if (demo) p.text(629,31,"模拟数据",0xffc666);
     p.rect(735,17,124,47,12,0x172b49,0x365071);
@@ -323,7 +304,7 @@ void paint(lv_event_t *e)
                i==3 ? 0x974759 : enabled ? 0x4f739e : 0x364866);
         const auto color=i==3 && !enabled ? 0xe4959e : enabled ? white : dim;
         p.icon(x+22,475,symbols[i],color);
-        p.action(x+54,474,buttons[i],color);
+        p.text(x+54,476,buttons[i],color);
     }
 }
 
