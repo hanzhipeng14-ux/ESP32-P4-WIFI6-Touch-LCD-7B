@@ -32,6 +32,9 @@ struct Stop {
     const std::atomic<int> &service;
     const std::atomic<bool> &shutdown;
     const std::atomic<bool> &touching;
+    const std::atomic<bool> &cancel;
+    const std::atomic<uint32_t> &activity;
+    uint32_t snapshot;
     int64_t deadline;
     bool paused() const;
 };
@@ -41,11 +44,14 @@ struct Store {
     std::atomic<unsigned> used{},count{},hits{};
     std::atomic<int> state{}; // 1 reading, 2 writing, -1 unavailable, -2 bad record, -3 pressure
     unsigned peak{};
-    bool flushing{};
+    bool flushing{},small_batch{};
+    std::atomic<bool> driving{}; // Includes short stops. Unknown speed uses idle policy.
+    int64_t small_after{};
+    int64_t retry_after{};
     Item *stage(Key,const uint8_t *,size_t,uint32_t);
     void accept(Item *,bool,uint32_t);
     bool lookup(Window &,Key,uint8_t *,size_t &,uint32_t);
-    bool due() const;
+    bool due(int64_t idle_seconds,uint32_t parent);
     void flush(const Stop &,uint32_t);
     void clear(uint32_t);
 };

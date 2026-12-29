@@ -9,7 +9,24 @@
 
 namespace v2::maps::store {
 namespace {
-constexpr unsigned MiB=1024*1024, high=4*MiB, ceiling=6*MiB;
+constexpr unsigned MiB=1024*1024, ceiling=6*MiB;
+constexpr unsigned idle_seconds(unsigned bytes,bool driving=false)
+{
+    if (driving && bytes>=2*MiB) return bytes>=4*MiB?5:60;
+    return bytes>=4*MiB?3:bytes>=2*MiB?10:bytes>=MiB?20:bytes>=MiB/2?30:60;
+}
+static_assert(idle_seconds(MiB/2-1)==60 && idle_seconds(MiB/2)==30);
+static_assert(idle_seconds(MiB-1)==30 && idle_seconds(MiB)==20);
+static_assert(idle_seconds(2*MiB-1)==20 && idle_seconds(2*MiB)==10);
+static_assert(idle_seconds(4*MiB-1)==10 && idle_seconds(4*MiB)==3);
+static_assert(idle_seconds(2*MiB-1,true)==20 && idle_seconds(2*MiB,true)==60);
+static_assert(idle_seconds(4*MiB-1,true)==60 && idle_seconds(4*MiB,true)==5);
+constexpr bool cooling(bool driving,unsigned bytes,int64_t now,int64_t until)
+{
+    return driving && bytes<2*MiB && now<until;
+}
+static_assert(cooling(true,MiB,60,180) && !cooling(true,MiB,180,180));
+static_assert(!cooling(false,MiB,60,180) && !cooling(true,2*MiB,60,180));
 constexpr unsigned caps=MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT;
 void value(const char *name,unsigned n,uint32_t parent)
 {
@@ -26,7 +43,7 @@ void *reserve(size_t bytes)
 bool Stop::paused() const
 {
     if (deadline) return esp_timer_get_time()>=deadline;
-    return service!=2 || shutdown || touching;
+    return service!=2 || shutdown || touching || cancel || activity.load()!=snapshot;
 }
 Item *Store::stage(Key k,const uint8_t *src,size_t n,uint32_t parent)
 {
@@ -69,7 +86,6 @@ void Store::accept(Item *it,bool ok,uint32_t parent)
     ++count;
     unsigned bytes=(used+=it->cost());
     if (bytes>peak) peak=bytes;
-    if (bytes>=high) flushing=true;
     if (state==-3) state=0;
     value("map_tf_queue",bytes,parent);
     if (count==1 || count%32==0) value("map_tf_count",count,parent);
@@ -93,7 +109,21 @@ bool Store::lookup(Window &window,Key k,uint8_t *dst,size_t &size,uint32_t paren
     if (!result) ++hits;
     return result==ESP_OK;
 }
-bool Store::due() const { return head && flushing; }
+bool Store::due(int64_t idle,uint32_t parent)
+{
+    if (!head) return false;
+    if (flushing) return true;
+    const auto bytes=used.load();
+    const bool road=driving.load();
+    const auto now=esp_timer_get_time();
+    if (idle<idle_seconds(bytes,road) || now<retry_after || cooling(road,bytes,now,small_after))
+        return false;
+    small_batch=bytes<2*MiB;
+    trace::Scope trigger({"map","storage",!road?"map_tf_idle":
+        small_batch?"map_tf_small":"map_tf_road"},parent);
+    flushing=true;
+    return true;
+}
 void Store::flush(const Stop &stop,uint32_t parent)
 {
     if (!head || stop.paused()) return;
@@ -124,6 +154,8 @@ void Store::flush(const Stop &stop,uint32_t parent)
             link=&it->next;
         }
     }
+    if (!result && small_batch && !stop.deadline) small_after=esp_timer_get_time()+180000000;
+    if (result && !yield && !bad) retry_after=esp_timer_get_time()+5000000;
     if (skipped) value("map_tf_drop",skipped,parent);
     if (!head) flushing=false;
 }

@@ -29,7 +29,7 @@ struct Session {
     uint32_t planned{},changed{},poll{},receiver_try{};
     int fix_state{-1};
     uint32_t browse{},motion_start{};
-    int64_t first_sample{};
+    int64_t first_sample{},slow_since{};
     Camera filtered{};
     int forward_x{},forward_y{};
     bool tracking{},moving{},filtered_valid{};
@@ -44,6 +44,7 @@ void locate(lv_event_t *);
 void refresh(Session &s)
 {
     s.cache.cancel=true;
+    ++s.cache.activity;
     s.dirty=true;
     s.changed=lv_tick_get();
 }
@@ -53,6 +54,7 @@ void touch(int n,int x,int y,int u,int v)
     if (!s || s->paused || s->restart) return;
     bool moving=s->nav.drag || s->nav.pinch;
     bool commit=s->nav.input(n,x,y,u,v,s->target,s->cache.parent,s->view.cs,s->view.sn);
+    if (moving && !s->nav.active) ++s->cache.activity;
     s->cache.touching=s->nav.active;
     if (moving || s->nav.drag || s->nav.pinch)
         s->cache.labels_after=uint32_t(esp_timer_get_time()/1000)+350;
@@ -139,6 +141,7 @@ esp_err_t show(Session &s,uint32_t parent)
     s.view.highlight(s.selected);
     gesture::observer=touch;
     s.nav={};
+    s.slow_since=0;
     s.tracking=s.moving=s.filtered_valid=false;
     s.forward_x=s.forward_y=0;
     s.planned=0;
@@ -168,7 +171,13 @@ void follow(Session &s)
         sample.state==sensors::State::Valid;
     if (valid && (sample.valid&sensors::Course) && sample.values.course_deg>=0 &&
         sample.values.course_deg<=360) heading=int(std::round(sample.values.course_deg))%360;
-    const float speed=valid && (sample.valid&sensors::Speed)?sample.values.speed_mps:0;
+    const bool measured=valid && (sample.valid&sensors::Speed) &&
+        std::isfinite(sample.values.speed_mps) && sample.values.speed_mps>=0;
+    const float speed=measured?sample.values.speed_mps:0;
+    // Parking and map idleness advance independently. Stale speed cannot prove a stop.
+    if (!measured || speed>=3.0f/3.6f) s.slow_since=0;
+    else if (!s.slow_since) s.slow_since=sample.sample_ms;
+    s.cache.disk.driving=measured && (!s.slow_since || sample.sample_ms-s.slow_since<180000);
     if (!(speed>=(s.moving?0.6f:1.0f))) {
         s.tracking=s.moving=false;
     } else if (!s.tracking) {

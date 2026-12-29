@@ -198,4 +198,5 @@ map_ppa、map_ppa_free 是独立 SRM 客户端注册和注销。map_pack 记录�
 
 - map_l1 与 map_needed 按可见底图张数统计，含预取。map_l2_hit 为待写原图命中，map_tf_read 以有效字节区分命中和未命中，含打开、索引、读取和 CRC。L2 分母为 L2 命中加进入卡查询次数，卡不可用跳过的查询不计。统计包括周边预取。map_local_tile、map_local_label 反映实际解码提交，map_local_full 表示本地凑齐整屏，须结合来源判读。map_prev_* 只是预览。
 - map_tf_queue 为入队后字节占用，map_tf_count 为首张和每 32 张采样，map_tf_peak 是队列分段峰值。队列和索引不包含在 map_peak/map_left 内，不直接相加估算物理峰值。map_tf_skip、map_tf_drop 表示跳过及丢弃可再下载数据，单独显示告警。
+- map_tf_small、map_tf_road、map_tf_idle 分别记录行车小批、行车大批、长停或无有效速度的调度触发。实际写入结果以 map_tf_batch 为准。
 - map_tf_batch 记录提交的图片字节与整批耗时，包含同步开销，map_tf_sync 为子操作，不重复相加。map_tf_pause 表示暂停，零字节批次不计入写速率。map_tf_khz 是实际协商频率。统计平均、P95、最长、有效 KiB/s；对照显示慢帧和最大连续块，不把有效速度当总线带宽。操作缺号不验收。

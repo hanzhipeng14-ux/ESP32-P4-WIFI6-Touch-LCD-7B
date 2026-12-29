@@ -739,7 +739,9 @@ void worker(void *arg)
         c.done=true;
         const auto since=esp_timer_get_time();
         int checks=0;
-        int64_t retry=0;
+        auto idle_since=since;
+        uint32_t activity=c.activity.load();
+        c.disk.flushing=false;
         while (c.service==2) {
             auto age=esp_timer_get_time()-since;
             // Use one snapshot through teardown. A late shutdown must not skip
@@ -748,17 +750,27 @@ void worker(void *arg)
             if (stopping || !(checks++%10) || pool.pending==2) pool.maintain(c);
             if (stopping) {
                 if (pool.pending) { vTaskDelay(pdMS_TO_TICKS(30)); continue; }
-                store::Stop tail{c.service,c.shutdown,c.touching,esp_timer_get_time()+3000000};
+                store::Stop tail{c.service,c.shutdown,c.touching,c.cancel,c.activity,activity,esp_timer_get_time()+3000000};
                 while (c.disk.head && !tail.paused()) {
                     unsigned before=c.disk.used;
                     c.disk.flush(tail,c.parent);
                     if (before==c.disk.used) break;
                 }
                 c.disk.clear(c.parent);
-            } else if (age>=2000000 && age>=retry && c.disk.due() && !c.touching && !c.cancel &&
-                       (!c.labels_after || int32_t(uint32_t(esp_timer_get_time()/1000)-c.labels_after.load())>=1650)) {
-                c.disk.flush({c.service,c.shutdown,c.touching,0},c.parent);
-                if (c.disk.state==-1) retry=age+5000000;
+            } else if (c.disk.head) {
+                const auto now=esp_timer_get_time();
+                const auto serial=c.activity.load();
+                if (activity!=serial || c.touching || c.cancel || c.service!=2) {
+                    activity=serial;
+                    idle_since=now;
+                    c.disk.flushing=false;
+                } else if (c.disk.due((now-idle_since)/1000000,c.parent)) {
+                    c.disk.flush({c.service,c.shutdown,c.touching,c.cancel,c.activity,activity,0},c.parent);
+                    if (c.disk.state<0) {
+                        c.disk.flushing=false;
+                        idle_since=esp_timer_get_time();
+                    }
+                }
             }
             if (stopping && !c.disk.head) {
                 int idle=2;

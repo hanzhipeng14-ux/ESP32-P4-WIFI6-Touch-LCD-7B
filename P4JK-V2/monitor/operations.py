@@ -38,6 +38,7 @@ NAMES = dict(net_connect="地图建立连接", net_retry1="地图重新连接 1"
              map_l1="已解码命中", map_needed="可见底图需求", map_local_tile="本地底图解码",
              map_local_label="本地注记合成", map_local_full="本地整屏命中",
              map_local_bases="查询本地底图", map_local_labels="查询本地注记",
+             map_tf_idle="空闲分档触发写卡", map_tf_small="行车小批写卡", map_tf_road="行车大批写卡",
              map_l2_hit="待写缓存命中", map_tf_read="读取瓦片包", map_tf_batch="批量回写",
              map_tf_sync="同步文件", map_tf_queue="待写占用", map_tf_count="队列数量采样",
              map_tf_peak="待写峰值", map_tf_khz="TF 协商频率", map_tf_pause="写卡让出",
