@@ -1,1 +1,2 @@
-idf_component_register(SRCS "SensorManager.cpp" INCLUDE_DIRS "include" PRIV_REQUIRES freertos)
+idf_component_register(SRCS "SensorManager.cpp" "Detection.cpp" "Battery.cpp" "GPS.cpp"
+    INCLUDE_DIRS "include" PRIV_REQUIRES freertos esp_driver_gpio esp_rom esp_driver_uart esp_timer heap v2_trace)

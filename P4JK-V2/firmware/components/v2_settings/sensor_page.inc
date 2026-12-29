@@ -1,0 +1,292 @@
+// Shared settings navigation and Painter live in tf_page.cpp.
+namespace sense=sensors;
+constexpr uint32_t mint=0x72ffc0, sky=0x70d4ff;
+enum class Panel { Both, Power, GPS, Signals };
+struct SensorView {
+    sense::Detection d{};
+    Panel panel{};
+    uint32_t tick{}, last_sample{};
+    uint16_t mv[32]{};
+    unsigned used{}, group{};
+    char strings[42][36]{};
+    unsigned next{};
+    template<class... Args> const char *fmt(const char *format,Args... args)
+    {
+        if (next>=42) return "--";
+        auto &s=strings[next++];
+        const int n=std::snprintf(s,sizeof(s),format,args...);
+        return n>=0 && unsigned(n)<sizeof(s) ? s : "--";
+    }
+    const char *value(bool valid,double x,const char *format)
+    {
+        return valid && std::isfinite(x) ? fmt(format,x) : "--";
+    }
+};
+SensorView *sensor_view;
+bool sensor_failed;
+
+void sensor_enter()
+{
+    trace::Scope op({"system","sensors","sensor_open"});
+    if (sensor_view) return;
+#ifdef P4_SIM
+    sensor_view=new(std::nothrow) SensorView{};
+#else
+    void *mem=heap_caps_malloc(sizeof(SensorView),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    if (mem && sense::detect_open(op.id())) sensor_view=new(mem) SensorView{};
+    else heap_caps_free(mem);
+#endif
+    sensor_failed=!sensor_view;
+    if (sensor_failed) op.result=ESP_ERR_INVALID_STATE;
+    lv_obj_invalidate(page);
+}
+void sensor_leave()
+{
+    trace::Scope op({"system","sensors","sensor_close"});
+#ifdef P4_SIM
+    delete sensor_view;
+#else
+    sense::detect_close();
+    sensor_view->~SensorView();
+    heap_caps_free(sensor_view);
+#endif
+    sensor_view=nullptr;
+}
+void sensor_poll()
+{
+    auto &v=*sensor_view;
+    if (v.tick && lv_tick_elaps(v.tick)<1000) return;
+    v.tick=lv_tick_get();
+#ifndef P4_SIM
+    sense::detect_read(v.d);
+    if (v.d.power.state!=sense::State::Valid) v.used=0;
+    else if (v.last_sample!=v.d.samples) {
+        v.last_sample=v.d.samples;
+        if (v.used==32) {
+            for (int i=1;i<32;++i) v.mv[i-1]=v.mv[i];
+            --v.used;
+        }
+        v.mv[v.used++]=uint16_t(v.d.power.values.volts*1000+0.5f);
+    }
+#endif
+    lv_area_t area{247,top+16,1010,top+444};
+    lv_obj_invalidate_area(page,&area);
+}
+void sensor_click(int x,int y)
+{
+    auto &v=*sensor_view;
+    if ((x>=25 && x<219 && y>=248 && y<293) ||
+        (x>=736 && x<859 && y>=17 && y<64)) {
+        sensor_leave();
+        update();
+    } else if (x>=250 && x<1008 && y>=76 && y<438 && v.panel==Panel::Both) {
+        trace::Scope op({"system","sensors","sensor_info"});
+        v.panel=x<629 ? Panel::Power : Panel::GPS;
+    } else if (v.panel==Panel::Signals && x>=870 && x<1008 && y>=138 && y<185 && v.d.fix.points>7) {
+        trace::Scope op({"system","sensors","sensor_tab"});
+        v.group=(v.group+1)%((v.d.fix.points+6)/7);
+    } else if (x>=845 && x<1008 && y>=450 && y<510) {
+        trace::Scope op({"system","sensors","sensor_info"});
+        v.panel=v.panel==Panel::Both ? Panel::Power : Panel::Both;
+    } else if (x>=470 && x<626 && y>=450 && y<510 &&
+               (v.panel==Panel::GPS || v.panel==Panel::Signals)) {
+        trace::Scope op({"system","sensors","sensor_tab"});
+        v.panel=v.panel==Panel::GPS ? Panel::Signals : Panel::GPS;
+    } else if (x>=638 && x<837 && y>=450 && y<510 && v.panel!=Panel::Both) {
+        trace::Scope op({"system","sensors","sensor_tab"});
+        v.panel=v.panel==Panel::Power ? Panel::GPS : Panel::Power;
+    } else return;
+    lv_obj_invalidate(page);
+}
+void stroke(Painter &p,int x,int y,int u,int v,uint32_t color,int width=1)
+{
+    lv_draw_line_dsc_t line;
+    lv_draw_line_dsc_init(&line);
+    line.p1.x=x; line.p1.y=top+y;
+    line.p2.x=u; line.p2.y=top+v;
+    line.width=width;
+    line.color=lv_color_hex(color);
+    lv_draw_line(p.layer,&line);
+}
+void plot(Painter &p,const SensorView &v)
+{
+    if (v.used<2) return;
+    int lo=v.mv[0], hi=lo;
+    for (unsigned i=1;i<v.used;++i) {
+        if (v.mv[i]<lo) lo=v.mv[i];
+        if (v.mv[i]>hi) hi=v.mv[i];
+    }
+    int x=0,y=0;
+    for (unsigned i=0;i<v.used;++i) {
+        int u=450+int(i)*134/int(v.used-1);
+        int w=181-(2*v.mv[i]-lo-hi)*30/(hi-lo+10);
+        if (i) stroke(p,x,y,u,w,mint,2);
+        x=u; y=w;
+    }
+    p.rect(x-5,y-5,11,11,6,0x238d73);
+    p.rect(x-3,y-3,7,7,4,0xbbffdb);
+}
+void satellites(Painter &p,const sense::Fix &f)
+{
+    constexpr int cx=919,cy=184;
+    for (int r:{56,36,16}) {
+        lv_draw_arc_dsc_t a;
+        lv_draw_arc_dsc_init(&a);
+        a.center.x=cx; a.center.y=cy+top;
+        a.radius=r; a.width=1; a.start_angle=0; a.end_angle=360;
+        a.color=lv_color_hex(0x397cb0);
+        lv_draw_arc(p.layer,&a);
+    }
+    stroke(p,cx-61,cy,cx+61,cy,0x397cb0);
+    stroke(p,cx,cy-61,cx,cy+61,0x397cb0);
+    for (unsigned i=0;i<f.points;++i) {
+        const auto &s=f.sky[i];
+        const int r=(90-s.elevation)*56/90;
+        const int x=cx+r*lv_trigo_sin(s.azimuth)/32768;
+        const int y=cy-r*lv_trigo_cos(s.azimuth)/32768;
+        p.rect(x-3,y-3,7,7,4,s.signal>=30 ? mint : s.signal ? aqua : muted);
+    }
+}
+void row(Painter &p,int x,int y,const char *label,const char *value)
+{
+    p.text(x,y,label,0xb6c9e3);
+    p.text(x+108,y,value,white,&settings_body,x+324);
+}
+void paint_sensor(Painter &p)
+{
+    auto &v=*sensor_view;
+    v.next=0;
+    const auto &d=v.d;
+    const auto &b=d.power.values;
+    const auto &g=d.position.values;
+    const auto &f=d.fix;
+    const auto mask=d.position.valid;
+    const bool ok=d.power.state==sense::State::Valid;
+    const bool located=f.fixed && (mask&sense::Latitude);
+    const int online=int(ok)+int(d.locked);
+    p.text(252,28,"传感器检测",white,&settings_title);
+    p.rect(412,36,9,9,5,online ? mint : muted);
+    p.text(432,30,demo ? "模拟数据" : v.fmt("%d 台在线",online),online ? mint : muted);
+    p.rect(736,17,123,47,12,0x172b49,0x365071);
+    p.button(755,30,"TF 卡管理");
+    const char *volt=v.value(ok,b.volts,"%.3f V");
+    const char *amp=v.value(ok,b.amps*1000.0,"%+.2f mA");
+    const char *watts=v.value(ok,b.watts,"%+.3f W");
+    const char *drop=v.value(ok,d.shunt_mv,"%+.4f mV");
+    const char *speed=v.value(mask&sense::Speed,g.speed_mps*3.6,"%.1f km/h");
+    const char *alt=v.value(mask&sense::Altitude,g.altitude_m,"%.1f m");
+    const char *hdop=v.value(f.gga_ms && located,f.hdop,"%.2f");
+    const char *used=mask&sense::Satellites ? v.fmt("%u 颗",unsigned(g.satellites)) : "--";
+    const char *status=located ? "已定位" : d.locked ? "未定位" : d.gps_error ? "离线" : "搜索中";
+    if (v.panel==Panel::Both) {
+        p.rect(250,76,372,362,16,0x0a493e,0x247365,0x0c1c34);
+        p.rect(636,76,372,362,16,0x1b3476,0x3857a3,0x0c1c34);
+        p.icon(271,97,LV_SYMBOL_CHARGE,mint);
+        p.section(305,94,"供电电池");
+        p.text(528,97,"INA226",mint);
+        p.icon(657,97,LV_SYMBOL_GPS,sky);
+        p.section(690,94,"卫星定位");
+        p.text(918,97,"LC76G",sky);
+        p.text(271,151,v.value(ok,b.volts,"%.2f"),white,&settings_sensor);
+        if (ok) p.section(402,176,"V");
+        else p.text(272,215,d.power_error ? "通信异常" : "等待采集",muted);
+        plot(p,v);
+        p.text(660,140,located && f.gsa_ms && f.dimension==3 ? "3D" :
+               located && f.gsa_ms && f.dimension==2 ? "2D" : "--",white,&settings_sensor);
+        p.text(661,209,status,located ? sky : muted);
+        satellites(p,f);
+        for (int x:{250,636}) {
+            p.rect(x+1,246,370,1,0,0x315071);
+            p.rect(x+17,391,338,1,0,0x315071);
+            p.icon(x+337,403,LV_SYMBOL_RIGHT);
+        }
+        row(p,272,257,"电流",amp);
+        row(p,272,291,"功率",watts);
+        row(p,272,325,"分流电压",drop);
+        row(p,272,359,"额定容量","2550 mAh");
+        row(p,658,257,"参与定位",used);
+        row(p,658,291,"速度",speed);
+        row(p,658,325,"海拔",alt);
+        row(p,658,359,"水平精度因子",hdop);
+        p.text(270,403,"I2C   0x40    ·    SDA 51    SCL 52",muted);
+        p.text(655,403,d.locked?v.fmt("UART   %d   ·   RX 4   TX 30",d.baud):"UART   --   ·   RX 4   TX 30",muted);
+        p.text(255,468,"待接入",white);
+        p.text(350,468,"温湿度      环境光      气压      姿态",muted);
+        p.button(884,467,"查看详情",aqua);
+        p.icon(974,468,LV_SYMBOL_RIGHT,aqua);
+        return;
+    }
+    const bool power=v.panel==Panel::Power;
+    const auto accent=power ? mint : sky;
+    p.rect(250,76,758,362,16,power ? 0x0d403b : 0x193265,0x385676,0x0c1c34);
+    p.section(274,96,power ? "供电电池" : "卫星定位");
+    p.text(423,100,power?"INA226":"LC76G",accent);
+    p.text(872,100,power ? (ok?"在线":"等待采集") : status,accent);
+    p.rect(270,136,716,1,0,0x395571);
+    p.rect(631,156,1,258,0,0x395571);
+    if (v.panel==Panel::Signals) {
+        p.text(273,157,"GPS 卫星信号",sky);
+        p.text(273,197,"可见卫星",muted);
+        p.text(459,197,f.gsv_ms && f.visible>=0?v.fmt("%d 颗",f.visible):"--");
+        p.text(273,238,"定位质量",muted);
+        p.text(459,238,f.gga_ms && f.quality>=0?v.fmt("%d",f.quality):"--");
+        p.text(273,279,"大地水准面差",muted);
+        p.text(459,279,v.value(f.gga_ms && located,f.geoid,"%.1f m"));
+        p.text(273,320,"数据年龄",muted);
+        p.text(459,320,mask?v.fmt("%lld ms",(long long)(d.now_ms-d.position.sample_ms)):"--");
+        p.text(273,361,"北京时间",muted);
+        if (f.utc[0]) {
+            const int hour=((f.utc[0]-'0')*10+f.utc[1]-'0'+8)%24;
+            p.text(459,361,v.fmt("%02d%s",hour,f.utc+2));
+        } else p.text(459,361,"--");
+        p.text(652,154,"编号    方位    仰角    dB-Hz",sky);
+        if (v.group*7>=f.points) v.group=0;
+        if (f.points>7) p.text(888,154,v.fmt("下一组 %u/%u",v.group+1,(f.points+6)/7),aqua);
+        if (!f.points) p.text(654,230,"等待 GPS 卫星报文",muted);
+        for (unsigned i=0;i+v.group*7<f.points && i<7;++i) {
+            const auto &s=f.sky[i+v.group*7];
+            const int y=192+int(i)*33;
+            p.text(652,y,v.fmt("%02u",unsigned(s.id)));
+            p.text(710,y,v.fmt("%03u°",unsigned(s.azimuth)));
+            p.text(766,y,v.fmt("%02u°",unsigned(s.elevation)));
+            p.text(826,y,s.signal?v.fmt("%02u",unsigned(s.signal)):"--");
+            p.rect(891,y+6,88,7,4,0x263d60);
+            if (s.signal) p.rect(891,y+6,s.signal>55 ? 88 : int(s.signal)*88/55,7,4,sky);
+        }
+    } else if (power) {
+        row(p,272,154,"电压",volt);
+        row(p,272,193,"电流",amp);
+        row(p,272,232,"功率",watts);
+        row(p,272,271,"分流电压",drop);
+        row(p,272,310,"最低 / 最高",d.samples?v.fmt("%.3f / %.3f V",d.min_v,d.max_v):"--");
+        row(p,272,349,"额定参数","3.7 V  /  2550 mAh");
+        row(p,272,388,"采样电阻","R010  /  10 mOhm");
+        row(p,655,154,"通信地址","I2C   0x40");
+        row(p,655,193,"引脚","SDA 51   SCL 52");
+        row(p,655,232,"厂商 / 芯片",d.die?v.fmt("%04X / %04X",unsigned(d.manufacturer),unsigned(d.die)):"--");
+        row(p,655,271,"配置寄存器",ok?v.fmt("0x%04X",unsigned(d.config)):"--");
+        row(p,655,310,"采样 / 错误",v.fmt("%u / %u",d.samples,unsigned(d.power.errors)));
+        row(p,655,349,"数据年龄",ok?v.fmt("%lld ms",(long long)(d.now_ms-d.power.sample_ms)):"--");
+        row(p,655,388,"错误码",v.fmt("0x%X",unsigned(d.power_error)));
+    } else {
+        row(p,272,154,"纬度",v.value(mask&sense::Latitude,g.latitude_e7/1e7,"%.7f"));
+        row(p,272,193,"经度",v.value(mask&sense::Longitude,g.longitude_e7/1e7,"%.7f"));
+        row(p,272,232,"海拔",alt);
+        row(p,272,271,"速度",speed);
+        row(p,272,310,"航向",v.value(mask&sense::Course,g.course_deg,"%.1f°"));
+        row(p,272,349,"日期 UTC",f.date[0]?f.date:"--");
+        row(p,272,388,"时间 UTC",f.utc[0]?f.utc:"--");
+        row(p,655,154,"串口 RX4",d.baud?v.fmt("%s%d  8N1",d.locked?"":"探测 ",d.baud):"--");
+        row(p,655,193,"参与定位",used);
+        row(p,655,232,"GPS 可见",f.gsv_ms && f.visible>=0?v.fmt("%d 颗",f.visible):"--");
+        row(p,655,271,"HDOP",hdop);
+        row(p,655,310,"PDOP / VDOP",f.gsa_ms && std::isfinite(f.pdop) && std::isfinite(f.vdop) ?
+            v.fmt("%.2f / %.2f",f.pdop,f.vdop):"--");
+        row(p,655,349,"报文 / 丢弃",v.fmt("%u / %u",d.frames,d.rejected));
+        row(p,655,388,"错误码",v.fmt("0x%X",unsigned(d.gps_error)));
+    }
+    p.hint(265,469,power ? "电流正负方向待校准" : "仅接收，TX 30 未启用");
+    if (!power) p.button(486,467,v.panel==Panel::Signals?"定位详情":"卫星信号",sky);
+    p.button(670,467,power?"卫星定位":"供电电池",accent);
+    p.button(886,467,"返回概览",aqua);
+}

@@ -7,6 +7,8 @@ import sqlite3
 FIELDS = "v device boot firmware seq lost id parent app module action start end result ram dma psram remaining".split()
 TEXT = {"device", "boot", "firmware", "app", "module", "action"}
 NAMES = dict(home_settings="桌面设置", home_monitor="打开系统监控", home_wifi="桌面无线网络",
+             sensor_open="打开传感器检测", sensor_session="传感器采集及回收", sensor_close="退出传感器检测",
+             ina_status="电池通信状态", gps_link="定位通信状态", sensor_tab="切换传感器", sensor_info="切换通信详情",
              home_test="桌面测试应用", home_back="返回桌面", files_toggle="文件服务开关", files_on="启动文件服务", files_off="关闭文件服务",
              file_request="文件请求", list="浏览目录", get="下载", exists="检查重名", upload="上传", replace="覆盖文件", mkdir="创建目录", rename="重命名",
              tf_clean_prompt="确认缓存清理", tf_format_prompt="确认格式化", tf_scan="目录统计",

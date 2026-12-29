@@ -1,5 +1,7 @@
 # APP 操作监控
 
+设置中心传感器检测使用 system/sensors。sensor_open 记录页面申请，sensor_session 跟踪临时采集任务至驱动清理，ina_status、gps_link 合并同状态采样，仅记录首次结果和通信状态变化。sensor_info 进出详情，sensor_tab 切换详情，sensor_close 表示界面退出。退出后另核对 sensor_session 的结果及稳定后资源差额。GPS 通信成功不代表已定位。操作记录不存经纬度或原始报文。
+
 TF 文件服务由 files_toggle 触发 files_on / files_off。核对启动、停止及 list、exists、get、upload、replace、mkdir、rename、delete 的结果和资源差额。操作记录不含用户路径、文件内容和凭据。服务持卡时禁止卸载和格式化，关闭后检查资源回收。
 
 P3 的 tf_format_prompt、tf_clean_prompt 记录用户确认或取消，确认后 tf_format、tf_clean 跟踪后台实际完成。子操作 tf_mkfs、tf_dirs、tf_purge、tf_capacity、tf_scan 分别记录格式化重挂、建目录、清理、容量和分类统计。确认取消或状态失效不会发起破坏性操作。分类按文件逻辑字节统计，文件系统及簇开销单独以底色保留。清理只处理 /sys/cache 直属、非隐藏、非系统、非只读的 .tmp 临时文件。

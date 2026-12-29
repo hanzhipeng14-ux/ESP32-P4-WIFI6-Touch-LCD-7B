@@ -82,14 +82,14 @@ bool publish(Binding key, int64_t sample_ms, uint16_t valid, const Values &value
 
 bool fail(Binding key, int64_t now_ms, State reason)
 {
-    if (reason!=State::Offline && reason!=State::Fault) return false;
+    if (reason!=State::Offline && reason!=State::Fault && reason!=State::Waiting) return false;
     Guard lock;
     auto *s=lookup(key);
     if (!s || now_ms<=s->last_ms) return false;
     s->last_ms=now_ms;
     s->data.state=reason;
     s->data.valid=0;
-    if (s->data.errors!=UINT32_MAX) ++s->data.errors;
+    if (reason!=State::Waiting && s->data.errors!=UINT32_MAX) ++s->data.errors;
     return true;
 }
 

@@ -1,0 +1,28 @@
+#pragma once
+#include "SensorManager.hpp"
+#include "../Battery.hpp"
+
+namespace v2::sensors {
+struct Satellite { uint16_t azimuth; uint8_t elevation, signal, id; };
+struct Fix {
+    int64_t gga_ms, rmc_ms, gsa_ms, gsv_ms;
+    char utc[9], date[11];
+    float hdop, pdop, vdop, geoid;
+    int quality, dimension, visible;
+    bool fixed;
+    Satellite sky[24];
+    unsigned points;
+};
+struct Detection : PowerDetail {
+    Snapshot power, position;
+    Fix fix;
+    int baud, power_error, gps_error;
+    unsigned frames, rejected;
+    bool locked;
+    int64_t now_ms;
+};
+// Called only by the settings view. Drivers live on the temporary worker.
+bool detect_open(uint32_t parent);
+void detect_close();
+void detect_read(Detection &out);
+}

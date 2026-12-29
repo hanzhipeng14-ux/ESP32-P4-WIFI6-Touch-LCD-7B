@@ -7,11 +7,19 @@
 #include <cstdio>
 #include "v2_storage.hpp"
 #include "v2_file_server.hpp"
+#include "../v2_sensors/include/Detection.hpp"
+#include <cmath>
+#include <new>
+#include <initializer_list>
+#ifndef P4_SIM
+#include "esp_heap_caps.h"
+#endif
 
 extern "C" {
 LV_FONT_DECLARE(settings_body)
 LV_FONT_DECLARE(settings_title)
 LV_FONT_DECLARE(settings_number)
+LV_FONT_DECLARE(settings_sensor)
 }
 
 namespace v2::settings {
@@ -152,7 +160,7 @@ struct Painter {
         }
         lv_draw_rect(layer,&r,&area);
     }
-    void text(int x,int y,const char *s,uint32_t color=white,const lv_font_t *font=&settings_body)
+    void text(int x,int y,const char *s,uint32_t color=white,const lv_font_t *font=&settings_body,int right=0)
     {
         lv_draw_label_dsc_t l;
         lv_draw_label_dsc_init(&l);
@@ -167,7 +175,8 @@ struct Painter {
 #endif
         l.font=font;
         l.color=lv_color_hex(color);
-        lv_area_t area{x,top+y,1023,top+y+font->line_height-1};
+        if (right) l.align=LV_TEXT_ALIGN_RIGHT;
+        lv_area_t area{x,top+y,right ? right : 1023,top+y+font->line_height-1};
         lv_draw_label(layer,&l,&area);
     }
     void action(int x,int y,const char *s,uint32_t color,bool selected=false)
@@ -209,6 +218,8 @@ struct Painter {
     }
 };
 
+#include "sensor_page.inc"
+
 void paint(lv_event_t *e)
 {
     Painter p{lv_event_get_layer(e)};
@@ -245,28 +256,32 @@ void paint(lv_event_t *e)
                                LV_SYMBOL_WIFI,LV_SYMBOL_UPLOAD,LV_SYMBOL_IMAGE};
     for (int i=0;i<7;++i) {
         const int y=89+i*53;
-        if (i==3) {
+        const bool selected=i==(sensor_view?2:3);
+        if (selected) {
             p.rect(14,y,4,45,2,aqua);
             p.rect(25,y,194,45,10,0x184d72,0x48cfff,0x22608b);
         }
-        p.icon(38,y+11,icons[i],i==3 ? aqua : i==4 ? white : dim);
-        p.action(74,y+8,tabs[i],i==3 || i==4 ? white : muted,i==3);
+        p.icon(38,y+11,icons[i],selected ? aqua : i>=2 && i<=4 ? white : dim);
+        p.action(74,y+8,tabs[i],selected || (i>=2 && i<=4) ? white : muted,selected);
     }
     p.rect(28,462,188,1,0,0x365077);
     p.icon(38,475,LV_SYMBOL_LIST);
     p.button(74,476,"系统信息");
+    p.rect(869,17,139,47,12,0x203553,0x445f81);
+    p.icon(885,29,LV_SYMBOL_LEFT,white);
+    p.button(907,30,"返回桌面");
+    if (sensor_view) { paint_sensor(p); return; }
     p.text(252,29,"TF 卡管理",white,&settings_title);
     p.rect(390,25,237,32,9,card ? 0x0a3435 : 0x213047);
     p.rect(400,37,8,8,4,card ? 0x44dd91 : muted);
     p.text(414,31,card ? bus : headline(),
            card ? 0x5be5a1 : muted);
-    if (demo) p.text(629,31,"模拟数据",0xffc666);
+    p.rect(632,17,98,47,12,0x10354a,0x286384);
+    p.button(653,30,"传感器",aqua);
+    if (demo) p.text(645,90,"模拟数据",0xffc666);
     p.rect(735,17,124,47,12,0x172b49,0x365071);
     p.icon(750,29,LV_SYMBOL_WIFI,aqua);
     p.button(779,30,"WiFi 设置");
-    p.rect(869,17,139,47,12,0x203553,0x445f81);
-    p.icon(885,29,LV_SYMBOL_LEFT,white);
-    p.button(907,30,"返回桌面");
 
     p.rect(250,76,758,220,16,0x1b2944,0x354a68,0x14223c);
     p.section(270,89,"容量总览");
@@ -338,7 +353,8 @@ void paint(lv_event_t *e)
     if (service || phase==Phase::Failed) p.text(270,408,transfer,muted);
     else p.hint(270,408,"文件上传无需密码，仅在可信局域网开启");
     if (service) p.hint(756,370,"关闭服务后可管理存储卡");
-    if (card && feedback[0]) p.text(744,408,feedback,data.error ? 0xff988c : aqua);
+    if (sensor_failed) p.text(744,408,"采集未启动，请重试",0xff988c);
+    else if (card && feedback[0]) p.text(744,408,feedback,data.error ? 0xff988c : aqua);
     else if (refreshed && card) p.text(850,408,"已刷新统计",aqua);
     const char *const buttons[]={"刷新统计","清理缓存",data.attached() ? "安全卸载" : "重新挂载","格式化 TF 卡"};
     const char *const symbols[]={LV_SYMBOL_REFRESH,LV_SYMBOL_TRASH,LV_SYMBOL_EJECT,LV_SYMBOL_WARNING};
@@ -406,6 +422,23 @@ void click(lv_event_t *e)
         return;
     }
     if (y>=17 && y<64 && x>=869 && x<1008) { route(Route::Home); return; }
+    if (sensor_view) {
+        if (x>=25 && x<219 && y>=301 && y<346) {
+            sensor_leave();
+            update();
+            lv_obj_invalidate(page);
+            route(Route::Wifi);
+            return;
+        }
+        if (x>=25 && x<219 && y>=463 && y<510) { route(Route::Monitor); return; }
+        sensor_click(x,y);
+        return;
+    }
+    if ((x>=25 && x<219 && y>=195 && y<240) ||
+        (x>=632 && x<730 && y>=17 && y<64)) {
+        sensor_enter();
+        return;
+    }
     if ((y>=17 && y<64 && x>=735 && x<859) ||
         (x>=25 && x<219 && y>=301 && y<346)) { route(Route::Wifi); return; }
     if (x>=25 && x<219 && y>=463 && y<510) { route(Route::Monitor); return; }
@@ -444,6 +477,7 @@ bool open(lv_obj_t *parent,Navigate callback)
     page=lv_obj_create(parent);
     if (!page) return false;
     route=callback;
+    sensor_failed=false;
     update();
     refreshed=false;
     lv_obj_remove_style_all(page);
@@ -466,6 +500,7 @@ bool open(lv_obj_t *parent,Navigate callback)
 void poll()
 {
     if (!page) return;
+    if (sensor_view) { sensor_poll(); return; }
     const auto current=storage::view();
     if (current.revision==data.revision) {
         if (current.state==State::Formatting && current.elapsed_s!=data.elapsed_s) {
@@ -491,6 +526,7 @@ void poll()
 
 void close()
 {
+    if (sensor_view) sensor_leave();
     dismiss();
     if (page) lv_obj_delete(page);
     page=nullptr;
