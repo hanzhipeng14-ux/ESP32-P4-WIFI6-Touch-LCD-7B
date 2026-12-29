@@ -170,12 +170,37 @@ struct Painter {
         lv_area_t area{x,top+y,1023,top+y+font->line_height-1};
         lv_draw_label(layer,&l,&area);
     }
-    void action(int x,int y,const char *s,uint32_t color)
+    void action(int x,int y,const char *s,uint32_t color,bool selected=false)
     {
 #ifdef P4_SIM
+        (void)selected;
         text(x,y,s,color,&settings_title);
 #else
-        text(x,y,s,color,fonts::face(fonts::Role::Body,&settings_title));
+        text(x,y,s,color,fonts::face(selected ? fonts::Role::Selected : fonts::Role::Body,&settings_title));
+#endif
+    }
+    void section(int x,int y,const char *s)
+    {
+#ifdef P4_SIM
+        text(x,y,s,white,&settings_title);
+#else
+        text(x,y,s,white,fonts::face(fonts::Role::Section,&settings_title));
+#endif
+    }
+    void button(int x,int y,const char *s,uint32_t color=white)
+    {
+#ifdef P4_SIM
+        text(x,y,s,color);
+#else
+        text(x,y,s,color,fonts::face(fonts::Role::Button,&settings_body));
+#endif
+    }
+    void hint(int x,int y,const char *s)
+    {
+#ifdef P4_SIM
+        text(x,y,s,muted);
+#else
+        text(x,y,s,muted,fonts::face(fonts::Role::Hint,&settings_body));
 #endif
     }
     void icon(int x,int y,const char *s,uint32_t color=muted)
@@ -204,9 +229,9 @@ void paint(lv_event_t *e)
         p.text(193,257,format ? "格式化期间请勿断电或拔卡。提前松开或移出按钮可停止确认。" :
             "地图、轨迹、字体和升级包将保留。",muted);
         p.rect(496,331,164,65,13,0x2c405e,0x486589);
-        p.text(561,353,"取消");
+        p.button(560,353,"取消");
         p.rect(678,331,248,65,13,format ? 0x922e3c : 0x116081,format ? 0xf46870 : aqua);
-        p.text(738,352,format ? "长按 3 秒格式化" : "确认清理缓存");
+        p.button(738,352,format ? "长按 3 秒格式化" : "确认清理缓存");
         if (progress) p.rect(689,385,int(progress*226/30),5,2,0xffdf9d);
         return;
     }
@@ -225,11 +250,11 @@ void paint(lv_event_t *e)
             p.rect(25,y,194,45,10,0x184d72,0x48cfff,0x22608b);
         }
         p.icon(38,y+11,icons[i],i==3 ? aqua : i==4 ? white : dim);
-        p.action(74,y+10,tabs[i],i==3 || i==4 ? white : muted);
+        p.action(74,y+8,tabs[i],i==3 || i==4 ? white : muted,i==3);
     }
     p.rect(28,462,188,1,0,0x365077);
     p.icon(38,475,LV_SYMBOL_LIST);
-    p.text(74,476,"系统信息");
+    p.button(74,476,"系统信息");
     p.text(252,29,"TF 卡管理",white,&settings_title);
     p.rect(390,25,237,32,9,card ? 0x0a3435 : 0x213047);
     p.rect(400,37,8,8,4,card ? 0x44dd91 : muted);
@@ -238,14 +263,14 @@ void paint(lv_event_t *e)
     if (demo) p.text(629,31,"模拟数据",0xffc666);
     p.rect(735,17,124,47,12,0x172b49,0x365071);
     p.icon(750,29,LV_SYMBOL_WIFI,aqua);
-    p.text(779,30,"WiFi 设置");
+    p.button(779,30,"WiFi 设置");
     p.rect(869,17,139,47,12,0x203553,0x445f81);
     p.icon(885,29,LV_SYMBOL_LEFT,white);
-    p.text(907,30,"返回桌面");
+    p.button(907,30,"返回桌面");
 
     p.rect(250,76,758,220,16,0x1b2944,0x354a68,0x14223c);
-    p.text(270,89,"容量总览",white,&settings_title);
-    if (idle && data.attached()) p.text(880,89,"刷新统计",aqua);
+    p.section(270,89,"容量总览");
+    if (idle && data.attached()) p.button(880,89,"刷新统计",aqua);
     if (data.error==ESP_ERR_NO_MEM && card) p.text(471,89,"资源不足，请重试",0xffab87);
     if (card) {
         p.text(270,119,used_text,white,&settings_number);
@@ -297,10 +322,10 @@ void paint(lv_event_t *e)
             p.text(504,248,slow ? "耗时较长，请保持供电，勿拔卡" : "请勿断电或拔卡",slow ? 0xffab87 : muted);
         }
         else if (data.error!=ESP_OK) p.text(520,221,detail,0xffab87);
-        else if (!data.busy()) p.text(516,221,"点击下方重新挂载",muted);
+        else if (!data.busy()) p.hint(516,221,"点击下方重新挂载");
     }
     p.rect(250,310,758,139,16,0x192944,0x364d71,0x1a3258);
-    p.text(270,325,"WiFi 文件服务",white,&settings_title);
+    p.section(270,325,"WiFi 文件服务");
     using files::Phase;
     const auto phase=server.phase;
     const char *caption=phase==Phase::Waiting ? "等待网络" : phase==Phase::Closing ? "关闭中" :
@@ -310,8 +335,9 @@ void paint(lv_event_t *e)
     p.rect(service ? 953 : 927,327,24,24,12,white);
     p.text(270,370,demo ? "本机测试地址" : "局域网上传地址",muted);
     p.text(404,370,server.address[0] ? server.address : service ? "请稍候" : "服务未开启",service ? aqua : muted);
-    p.text(270,408,service || phase==Phase::Failed ? transfer : "文件上传无需密码，仅在可信局域网开启",muted);
-    if (service) p.text(756,370,"关闭服务后可管理存储卡",muted);
+    if (service || phase==Phase::Failed) p.text(270,408,transfer,muted);
+    else p.hint(270,408,"文件上传无需密码，仅在可信局域网开启");
+    if (service) p.hint(756,370,"关闭服务后可管理存储卡");
     if (card && feedback[0]) p.text(744,408,feedback,data.error ? 0xff988c : aqua);
     else if (refreshed && card) p.text(850,408,"已刷新统计",aqua);
     const char *const buttons[]={"刷新统计","清理缓存",data.attached() ? "安全卸载" : "重新挂载","格式化 TF 卡"};
@@ -323,7 +349,7 @@ void paint(lv_event_t *e)
                i==3 ? 0x974759 : enabled ? 0x4f739e : 0x364866);
         const auto color=i==3 && !enabled ? 0xe4959e : enabled ? white : dim;
         p.icon(x+22,475,symbols[i],color);
-        p.action(x+54,474,buttons[i],color);
+        p.action(x+54,472,buttons[i],color);
     }
 }
 

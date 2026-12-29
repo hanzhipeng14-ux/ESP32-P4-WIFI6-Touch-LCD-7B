@@ -29,7 +29,7 @@ extern const FT_Renderer_Class_ ft_smooth_renderer_class;
 namespace v2::fonts {
 namespace {
 constexpr unsigned roles=unsigned(Role::Count);
-constexpr unsigned sizes[]={16,16,20,22,26,28,72,29,20};
+constexpr unsigned sizes[]={16,16,18,20,24,28,72,29,20,20,18,14,18};
 static_assert(sizeof(sizes)/sizeof(*sizes)==roles);
 lv_font_t faces[roles]{};
 struct Key { uint32_t cp; unsigned role; };
@@ -155,7 +155,8 @@ unsigned preferred(Key key)
 {
     auto role=Role(key.role);
     if (role==Role::Clock || role==Role::Number) return 2;
-    if (role==Role::Menu || role==Role::Title || role==Role::Date) return 1;
+    if (role==Role::Menu || role==Role::Title || role==Role::Date ||
+        role==Role::Section || role==Role::Selected) return 1;
     return key.cp<128 ? 3 : 0;
 }
 
