@@ -1,6 +1,8 @@
 #include "v2_settings.hpp"
 #include "v2_trace.hpp"
 #include <cstdint>
+#include <cstdio>
+#include "v2_storage.hpp"
 
 extern "C" {
 LV_FONT_DECLARE(settings_body)
@@ -18,7 +20,58 @@ constexpr bool demo=true;
 #else
 constexpr bool demo=false;
 #endif
-bool card, service, refreshed;
+using storage::State;
+using storage::Action;
+storage::View data{};
+bool service, refreshed;
+char bus[64], used_text[32], total_text[32], free_text[48], detail[96];
+
+void capacity(char *out,size_t size,uint64_t bytes)
+{
+    const uint64_t unit=bytes>=1000000000000ULL ? 1000000000000ULL :
+                        bytes>=1000000000 ? 1000000000 : 1000000;
+    const char *suffix=unit==1000000000000ULL ? "TB" : unit==1000000000 ? "GB" : "MB";
+    const auto n=(bytes+unit/20)/(unit/10);
+    std::snprintf(out,size,"%u.%u %s",unsigned(n/10),unsigned(n%10),suffix);
+}
+
+const char *headline()
+{
+    if (data.error==ESP_ERR_NO_MEM) return "资源不足";
+    switch (data.state) {
+    case State::Offline: return "TF 卡已安全卸载";
+    case State::Mounting: return "挂载中";
+    case State::MountFailed: return "检查卡或文件系统";
+    case State::Reading: return "正在刷新";
+    case State::ReadFailed: return "容量读取失败";
+    case State::Ejecting: return "正在卸载";
+    case State::CleanupFailed: return "卸载失败请重启";
+    default: return "未就绪";
+    }
+}
+
+void update()
+{
+    data=storage::view();
+    if (data.state!=State::Ready) {
+        if (data.state!=State::Reading) service=false;
+        refreshed=false;
+        std::snprintf(detail,sizeof(detail),"错误码 0x%X",unsigned(data.error));
+        return;
+    }
+    if (data.khz)
+        std::snprintf(bus,sizeof(bus),"已挂载  SDMMC %u-bit  %u.%u MHz",data.width,data.khz/1000,data.khz%1000/100);
+    else std::snprintf(bus,sizeof(bus),"已挂载  SDMMC %u-bit",data.width);
+    capacity(used_text,sizeof(used_text),data.total-data.available);
+    char temp[28];
+    capacity(temp,sizeof(temp),data.total);
+    std::snprintf(total_text,sizeof(total_text),"/ %s",temp);
+    capacity(temp,sizeof(temp),data.available);
+    const unsigned pct=unsigned((data.available*1000+data.total/2)/data.total);
+    std::snprintf(free_text,sizeof(free_text),"%s  (%u.%u%%)",temp,pct/10,pct%10);
+    std::snprintf(detail,sizeof(detail),"已用 %llu B     可用 %llu B",
+                  (unsigned long long)(data.total-data.available),(unsigned long long)data.available);
+}
 constexpr int top=44;
 
 // Coordinates relative to the usable area between status and gesture bars.
@@ -66,6 +119,8 @@ struct Painter {
 void paint(lv_event_t *e)
 {
     Painter p{lv_event_get_layer(e)};
+    const bool card=data.state==State::Ready;
+    const bool idle=!data.busy() && data.state!=State::CleanupFailed;
     p.rect(0,0,1024,520,0,0x050c22,0,0x102750);
     p.rect(14,10,216,502,18,0x19263f,0x395278,0x183761);
     p.icon(35,31,LV_SYMBOL_SETTINGS);
@@ -89,7 +144,7 @@ void paint(lv_event_t *e)
     p.text(252,29,"TF 卡管理",white,&settings_title);
     p.rect(368,25,250,32,9,card ? 0x0a3435 : 0x213047);
     p.rect(380,37,8,8,4,card ? 0x44dd91 : muted);
-    p.text(396,31,card ? "已挂载  FAT32  /  SDMMC 4-bit" : demo ? "已安全卸载" : "存储驱动未接入",
+    p.text(396,31,card ? bus : headline(),
            card ? 0x5be5a1 : muted);
     if (demo) p.text(629,31,"模拟数据",0xffc666);
     p.rect(735,17,124,47,12,0x172b49,0x365071);
@@ -101,11 +156,20 @@ void paint(lv_event_t *e)
 
     p.rect(250,76,758,220,16,0x1b2944,0x354a68,0x14223c);
     p.text(270,89,"容量总览",white,&settings_title);
+    if (idle && data.attached()) p.text(880,89,"刷新统计",aqua);
+    if (data.error==ESP_ERR_NO_MEM && card) p.text(471,89,"资源不足，请重试",0xffab87);
     if (card) {
-        p.text(270,119,"11.4 GB",white,&settings_number);
-        p.text(391,129,"/ 32.0 GB",muted,&settings_title);
-        p.text(713,130,"可用容量",muted);
-        p.text(791,126,"20.6 GB  (64.4%)",white,&settings_title);
+        p.text(270,119,used_text,white,&settings_number);
+        p.text(451,129,total_text,muted,&settings_title);
+        p.text(660,130,"可用容量",muted);
+        p.text(739,126,free_text,data.available ? white : 0xff8181,&settings_title);
+        if (!demo || !data.available) {
+            const int used=int((data.total-data.available)*718/data.total);
+            p.rect(270,164,718,17,6,0x35435b);
+            if (used) p.rect(270,164,used,17,6,data.available ? 0x428dff : 0xf05255);
+            p.text(270,202,detail);
+            p.text(270,249,data.available ? "目录分类统计暂未接入" : "存储卡已满",data.available ? muted : 0xff8181);
+        } else {
         // Tenths of a decimal GB. The final 206 units are unallocated.
         constexpr int units[]={62,18,11,9,7,4,3};
         constexpr uint32_t colors[]={0x428dff,0x30c780,0xffc62f,0xb05cf8,0xff8638,0x32d6e3,0xa9b8ce};
@@ -124,25 +188,27 @@ void paint(lv_event_t *e)
             p.rect(x,y+5,12,12,3,colors[i]);
             p.text(x+20,y,items[i],0xd3def0);
         }
+        }
     } else {
         p.icon(615,141,LV_SYMBOL_SD_CARD);
-        p.text(527,181,demo ? "TF 卡已安全卸载" : "TF 卡驱动尚未接入",white,&settings_title);
-        p.text(505,221,demo ? "点击下方重新挂载恢复模拟数据" : "容量及文件统计将在挂载后显示",muted);
+        p.text(527,181,headline(),white,&settings_title);
+        if (data.error!=ESP_OK) p.text(520,221,detail,0xffab87);
+        else if (!data.busy()) p.text(516,221,"点击下方重新挂载",muted);
     }
     p.rect(250,310,758,139,16,0x192944,0x364d71,0x1a3258);
     p.text(270,325,"WiFi 文件服务",white,&settings_title);
-    p.text(832,329,service ? "模拟开启" : card ? "已关闭" : "不可用",service ? 0x59e29a : muted);
+    p.text(832,329,!demo ? "未接入" : service ? "模拟开启" : card ? "已关闭" : "不可用",service ? 0x59e29a : muted);
     p.rect(923,323,60,32,16,service ? 0x22b76b : 0x415573);
     p.rect(service ? 953 : 927,327,24,24,12,white);
     p.text(270,370,"局域网上传地址",muted);
     p.text(404,370,service ? "http://192.0.2.1:8080/tf" : "服务未开启",service ? aqua : muted);
     p.text(270,408,service ? "仅模拟显示，未启动网络服务" : "文件上传无需密码，仅在可信局域网开启",muted);
-    if (refreshed) p.text(850,408,"已刷新模拟统计",aqua);
-    const char *const buttons[]={"刷新统计","清理缓存",card ? "安全卸载" : "重新挂载","格式化 TF 卡"};
+    if (refreshed && card) p.text(850,408,"已刷新统计",aqua);
+    const char *const buttons[]={"刷新统计","清理缓存",data.attached() ? "安全卸载" : "重新挂载","格式化 TF 卡"};
     const char *const symbols[]={LV_SYMBOL_REFRESH,LV_SYMBOL_TRASH,LV_SYMBOL_EJECT,LV_SYMBOL_WARNING};
     for (int i=0;i<4;++i) {
         const int x=250+192*i;
-        const bool enabled=demo && ((i==0 && card) || i==2);
+        const bool enabled=idle && ((i==0 && data.attached()) || i==2);
         p.rect(x,463,182,47,11,i==3 ? 0x612638 : enabled ? 0x24476d : 0x20324c,
                i==3 ? 0x974759 : enabled ? 0x4f739e : 0x364866);
         const auto color=i==3 ? 0xe4959e : enabled ? white : dim;
@@ -162,17 +228,18 @@ void click(lv_event_t *e)
     if ((y>=17 && y<64 && x>=735 && x<859) ||
         (x>=25 && x<219 && y>=301 && y<346)) { route(Route::Wifi); return; }
     if (x>=25 && x<219 && y>=463 && y<510) { route(Route::Monitor); return; }
-    if (!demo) return;
-    if (card && x>=815 && x<997 && y>=312 && y<364) {
+    if (data.busy() || data.state==State::CleanupFailed) return;
+    if (demo && data.state==State::Ready && x>=815 && x<997 && y>=312 && y<364) {
         trace::Scope toggle({"system","settings","tf_demo_share"});
         service=!service;
     } else if (x>=634 && x<816 && y>=463 && y<510) {
-        trace::Scope mount({"system","settings","tf_demo_mount"});
-        card=!card;
         service=refreshed=false;
-    } else if (card && x>=250 && x<432 && y>=463 && y<510) {
-        trace::Scope refresh({"system","settings","tf_demo_refresh"});
-        refreshed=true;
+        storage::request(data.attached() ? Action::Eject : Action::Mount);
+        update();
+    } else if (data.attached() && ((x>=250 && x<432 && y>=463 && y<510) ||
+                                  (x>=853 && x<989 && y>=77 && y<120))) {
+        refreshed=storage::request(Action::Refresh)==ESP_OK;
+        update();
     } else return;
     lv_obj_invalidate(lv_event_get_target_obj(e));
 }
@@ -184,7 +251,7 @@ bool open(lv_obj_t *parent,Navigate callback)
     page=lv_obj_create(parent);
     if (!page) return false;
     route=callback;
-    card=demo;
+    update();
     service=refreshed=false;
     lv_obj_remove_style_all(page);
     lv_obj_set_pos(page,0,top);
@@ -199,15 +266,23 @@ bool open(lv_obj_t *parent,Navigate callback)
     return true;
 }
 
+void poll()
+{
+    if (!page || storage::view().revision==data.revision) return;
+    update();
+    if (data.state==State::Ready && data.error==ESP_OK) refreshed=true;
+    lv_obj_invalidate(page);
+}
+
 void close()
 {
     if (page) lv_obj_delete(page);
     page=nullptr;
     route=nullptr;
-    card=service=refreshed=false;
+    service=refreshed=false;
 }
 #ifdef P4_SIM
-bool mounted() { return card; }
+bool mounted() { return data.attached(); }
 bool sharing() { return service; }
 #endif
 }

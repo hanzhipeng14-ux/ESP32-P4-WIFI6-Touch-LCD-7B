@@ -2,6 +2,7 @@
 #include "gesture.hpp"
 #include "launcher.hpp"
 #include "v2_settings.hpp"
+#include "v2_storage.hpp"
 #include "settings_pixels.h"
 #include "v2_statusbar.hpp"
 #include "v2_app.hpp"
@@ -98,6 +99,7 @@ void run_window()
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
+        v2::storage::complete();
         ticks=GetTickCount();
         lv_timer_handler();
         Sleep(5);
@@ -177,10 +179,31 @@ void verify()
     check(settings::mounted() && !settings::sharing(),"TF demo default");
     tap(950,382); check(settings::sharing(),"Demo sharing");
     snapshot("tf-share.bmp");
+    const auto finish_tf=[]() { storage::complete(); advance(350); };
     tap(359,528);
-    tap(704,528); check(!settings::mounted() && !settings::sharing(),"TF unload");
+    check(storage::view().state==storage::State::Reading,"TF refresh queued");
+    check(storage::request(storage::Action::Eject)==ESP_ERR_INVALID_STATE,"TF busy protects eject");
+    finish_tf();
+    check(storage::view().available==20600000000ULL,"TF 64-bit capacity");
+    tap(704,528); finish_tf();
+    check(!settings::mounted() && !settings::sharing(),"TF unload");
     snapshot("tf-off.bmp");
-    tap(704,528); check(settings::mounted(),"TF reload");
+    storage::simulate(false);
+    tap(704,528); finish_tf();
+    check(storage::view().state==storage::State::MountFailed,"TF missing");
+    snapshot("tf-missing.bmp");
+    storage::simulate(true,false);
+    tap(704,528); finish_tf();
+    check(storage::view().state==storage::State::ReadFailed && !storage::view().total,"TF read error");
+    snapshot("tf-error.bmp");
+    storage::simulate(true,true,true);
+    tap(922,142); finish_tf();
+    check(storage::view().state==storage::State::Ready && !storage::view().available,"TF full");
+    snapshot("tf-full.bmp");
+    storage::simulate(true);
+    tap(704,528); finish_tf();
+    tap(704,528); finish_tf();
+    check(settings::mounted(),"TF reload");
     tap(942,84); check(desktop_scene()==4,"Settings back");
     tap(620,190);
     swipe(false); check(desktop_scene()==4,"Settings gesture");
@@ -244,8 +267,11 @@ try {
     lv_indev_set_read_cb(in,read_pointer);
     Resources owner;
     check(start_panel(owner)==ESP_OK && start_page(owner)==ESP_OK,"Start");
+    check(storage::start(owner)==ESP_OK,"TF start");
+    storage::complete();
     const bool test=argc==2 && !std::strcmp(argv[1],"--verify");
     if (test) verify(); else run_window();
+    check(storage::stop()==ESP_OK && storage::view().state==storage::State::Offline,"TF stop");
     check(owner.drain()==ESP_OK && !owner.count() && !statusbar::visible(),"Shutdown");
     if (test) std::puts("PASS P4 simulator");
     return 0;

@@ -13,6 +13,8 @@
 
 设置默认进入 TF 管理，模拟挂载、刷新、卸载与服务开关。settings.bmp、tf-share.bmp、tf-off.bmp 分别为默认、模拟共享、卸载状态。不会开启网络监听或读写真实存储卡。
 
+P2 模拟器复用存储请求和状态切换，以模拟设备代替 SDMMC 和 FAT VFS。增加 tf-missing.bmp、tf-error.bmp、tf-full.bmp，分别检查缺卡、读失败、满卡。实机目录分类和文件服务未接入。
+
 ## 资源
 
 原始设计来自用户提供的 esp32_p4_rgb888.html。gemini.bgr 保留原 SVG 背景和卡片在 1024×600 下的静态渲染，动态读数和时钟由 LVGL 生成。共 1843200 字节，按 B、G、R 顺序存储。faces.a4 为首页数字、状态栏与设置文案的 4 位灰度字形，索引见 home_fonts.c。更改文案时检查字形覆盖和资源大小。TF 字库未接入。

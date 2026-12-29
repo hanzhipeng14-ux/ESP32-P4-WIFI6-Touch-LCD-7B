@@ -1,5 +1,7 @@
 # APP 操作监控
 
+P2 系统存储操作使用 system/storage 下的 tf_mount、tf_refresh、tf_eject，tf_capacity 通过 parent 关联挂载或刷新。请求结束记录实际结果，忙时拒绝，误差包括其他并行活动。启动早于 PC 连接时可能缺少开机操作，连接后可手动卸载、挂载、刷新核实。文件服务开关仅模拟。
+
 TF 界面 P1 沿用 home_settings、home_back、home_wifi、home_monitor 和 swipe_home。模拟器 system/settings 下的 tf_demo_refresh、tf_demo_mount、tf_demo_share 仅用于界面演示，不能作为存储操作成功记录。
 
 操作时间线实时、历史与筛选列表按开机时间从新到旧，同一时刻按 seq 倒序。实时仅取最近 200 条，回放按原时间正序。

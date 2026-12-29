@@ -271,6 +271,7 @@ bool mount(lv_obj_t *page, const Desktop &hooks)
 
 void draw(const std::tm &local)
 {
+    if (current.load()==5) settings::poll();
     if (!ui.root || current.load()!=4 || (ui.hooks.foreground && ui.hooks.foreground())) return;
     char buf[64];
     move_hands((local.tm_hour%12)*3600+local.tm_min*60+local.tm_sec);
