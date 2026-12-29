@@ -6,9 +6,11 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <initializer_list>
 
 extern "C" {
 LV_FONT_DECLARE(home_clock)
+LV_FONT_DECLARE(home_date)
 LV_FONT_DECLARE(home_small)
 LV_FONT_DECLARE(home_ui)
 #ifdef P4_SIM
@@ -22,6 +24,7 @@ namespace v2::launcher {
 const lv_font_t *font(Face face)
 {
     switch (face) {
+    case Face::Date: return &home_date;
     case Face::Clock: return &home_clock;
     case Face::Status: return &home_small;
     default: return &home_ui;
@@ -33,6 +36,9 @@ constexpr uint32_t colors[] = {0x4fe8ff,0xffcc45,0x54edb2,0xffa659,0xc59aff};
 struct Screen {
     lv_obj_t *root, *settings, *clock, *date, *small, *value[5], *bar[5], *hz, *pulse[6];
     lv_obj_t *com, *signal[4], *error;
+    lv_obj_t *hands[3];
+    lv_point_precise_t points[3][2];
+    int seconds = -1;
     Desktop hooks;
     unsigned tick;
     int previous[5];
@@ -104,6 +110,84 @@ lv_obj_t *label(lv_obj_t *parent,int x,int y,const char *text,Face face=Face::Te
     return obj;
 }
 
+// Angles run clockwise from twelve. The dial uses local coordinates.
+lv_point_precise_t radial(int degrees,int length)
+{
+    lv_point_precise_t p{};
+    p.x=150+lv_trigo_sin(degrees)*length/LV_TRIGO_SIN_MAX;
+    p.y=150-lv_trigo_sin(degrees+90)*length/LV_TRIGO_SIN_MAX;
+    return p;
+}
+
+void ticks(lv_event_t *event)
+{
+    lv_area_t bounds;
+    lv_obj_get_coords(lv_event_get_target_obj(event),&bounds);
+    auto *layer=lv_event_get_layer(event);
+    lv_draw_line_dsc_t mark;
+    lv_draw_line_dsc_init(&mark);
+    mark.round_start=mark.round_end=1;
+    for (int i=0;i<60;++i) {
+        const bool major=i%5==0;
+        mark.width=major ? 4 : 2;
+        mark.color=lv_color_hex(major ? 0xcceaff : 0x506784);
+        mark.p1=radial(i*6,major ? 122 : 133);
+        mark.p2=radial(i*6,138);
+        mark.p1.x+=bounds.x1;
+        mark.p1.y+=bounds.y1;
+        mark.p2.x+=bounds.x1;
+        mark.p2.y+=bounds.y1;
+        lv_draw_line(layer,&mark);
+    }
+}
+
+bool dial(lv_obj_t *root)
+{
+    auto *face=box(root,110,72,300,300,0x091832,150);
+    if (!face || !lv_obj_add_event_cb(face,ticks,LV_EVENT_DRAW_MAIN,nullptr)) return false;
+    lv_obj_set_style_bg_opa(face,LV_OPA_70,0);
+    lv_obj_set_style_border_color(face,lv_color_hex(0x30476a),0);
+    lv_obj_set_style_border_width(face,1,0);
+    lv_obj_set_style_pad_all(face,-1,0);
+    const char *const hours[]={"12","3","6","9"};
+    for (int i=0;i<4;++i) {
+        auto *n=label(face,0,0,hours[i],Face::Date,0xe0edff);
+        if (!n) return false;
+        const auto pos=radial(i*90,105);
+        lv_obj_align(n,LV_ALIGN_CENTER,pos.x-150,pos.y-150);
+    }
+    for (int i=0;i<3;++i) {
+        auto *hand=ui.hands[i]=lv_line_create(face);
+        if (!hand) return false;
+        lv_obj_set_style_line_width(hand,i==0 ? 9 : i==1 ? 5 : 2,0);
+        lv_obj_set_style_line_color(hand,lv_color_hex(i==2 ? 0x2de5ff : 0xf8fafc),0);
+        lv_obj_set_style_line_rounded(hand,true,0);
+        hide(hand,true);
+    }
+    return box(face,142,142,16,16,0x32dcff,8) && box(face,147,147,6,6,0x0a1631,3);
+}
+
+void move_hands(int seconds)
+{
+    if (ui.seconds==seconds) return;
+    const int angles[]={seconds/120,seconds/10%360,seconds%60*6};
+    constexpr int lengths[]={58,84,89};
+    for (int i=0;i<3;++i) {
+        auto *hand=ui.hands[i];
+        if (seconds<0) { hide(hand,true); continue; }
+        auto &points=ui.points[i];
+        const auto tip=radial(angles[i],lengths[i]);
+        if (ui.seconds>=0 && points[1].x==tip.x && points[1].y==tip.y) continue;
+        lv_obj_invalidate(hand);
+        points[0]=radial(angles[i],i==2 ? -24 : -7);
+        points[1]=tip;
+        lv_line_set_points(hand,points,2);
+        hide(hand,false);
+        lv_obj_invalidate(hand);
+    }
+    ui.seconds=seconds;
+}
+
 bool button(lv_obj_t *parent,int x,int y,int w,int h,Action action,const char *text=nullptr)
 {
     auto *obj = box(parent,x,y,w,h,text ? 0x183253 : 0x9ceaff,text ? 14 : 26);
@@ -152,8 +236,14 @@ bool mount(lv_obj_t *page, const Desktop &hooks)
     if (!root) return false;
     lv_image_set_src(root,&image);
     lv_obj_add_flag(root,LV_OBJ_FLAG_CLICKABLE);
-    ui.clock = label(root,58,153,"--:--",Face::Clock);
-    ui.date = label(root,90,318,"时间未同步");
+    if (!dial(root)) return false;
+    ui.clock = label(root,30,386,"--:--:--",Face::Clock);
+    ui.date = label(root,30,470,"时间未同步",Face::Date,0xd8e7ff);
+    if (!ui.clock || !ui.date) return false;
+    for (auto *text : {ui.clock,ui.date}) {
+        lv_obj_set_width(text,460);
+        lv_obj_set_style_text_align(text,LV_TEXT_ALIGN_CENTER,0);
+    }
     ui.small = label(root,961,11,"--:--",Face::Status);
     auto *strip = box(root,0,0,858,43,0x050a19,0);
     ui.com = box(root,899,17,8,8,0x64748b,4);
@@ -209,12 +299,15 @@ bool mount(lv_obj_t *page, const Desktop &hooks)
         !label(menu,40,243,"存储管理    暂未接入",Face::Text,0x95a7bb) ||
         !label(menu,40,300,"系统更新    暂未接入",Face::Text,0x95a7bb) ||
         !button(menu,24,370,424,68,Back,"返回桌面")) return false;
-    ui.error = label(root,90,375,"无法打开 请重试",Face::Text,0xffaa88);
+    ui.error = label(root,155,522,"无法打开 请重试",Face::Text,0xffaa88);
     if (!ui.error) return false;
     back();
     return true;
 }
 
+#ifdef P4_SIM
+const std::tm *test_time = nullptr;
+#endif
 void draw(const Sample &sample,const wifi::View &radio)
 {
     if (!ui.root || current.load()==1) return;
@@ -222,19 +315,23 @@ void draw(const Sample &sample,const wifi::View &radio)
     const auto now = std::time(nullptr);
     std::tm local{};
 #ifdef P4_SIM
-    const bool valid = localtime_s(&local,&now)==0;
+    const bool valid = test_time || localtime_s(&local,&now)==0;
+    if (test_time) local=*test_time;
 #else
     const bool valid = localtime_r(&now,&local)!=nullptr;
 #endif
     if (valid && local.tm_year>=124) {
-        std::strftime(buf,sizeof(buf),"%H:%M",&local);
+        move_hands((local.tm_hour%12)*3600+local.tm_min*60+local.tm_sec);
+        std::strftime(buf,sizeof(buf),"%H:%M:%S",&local);
         set(ui.clock,buf);
+        buf[5]=0;
         set(ui.small,buf);
         const char *const days[] = {"日","一","二","三","四","五","六"};
         std::snprintf(buf,sizeof(buf),"%d月%d日 星期%s",local.tm_mon+1,local.tm_mday,days[local.tm_wday]);
         set(ui.date,buf);
     } else {
-        set(ui.clock,"--:--");
+        move_hands(-1);
+        set(ui.clock,"--:--:--");
         set(ui.small,"--:--");
         set(ui.date,"时间未同步");
     }

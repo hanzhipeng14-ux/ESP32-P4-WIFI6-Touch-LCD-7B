@@ -5,6 +5,8 @@
 #include "wifi_page.hpp"
 #include <windows.h>
 #include <cstdio>
+#include <ctime>
+namespace v2::launcher { extern const std::tm *test_time; }
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -12,7 +14,7 @@
 
 extern "C" {
 uint8_t backdrop[1024*600*3];
-uint8_t sim_pixels[44390];
+uint8_t sim_pixels[30607];
 }
 
 namespace {
@@ -132,6 +134,25 @@ void verify()
     advance(450);
     check(desktop_scene()==4,"Home");
     snapshot("home.bmp");
+    std::tm clock{};
+    launcher::test_time=&clock;
+    advance(300);
+    snapshot("unsynced.bmp");
+    clock.tm_year=126;
+    clock.tm_mon=11;
+    clock.tm_mday=29;
+    clock.tm_wday=2;
+    clock.tm_hour=11;
+    clock.tm_min=59;
+    clock.tm_sec=59;
+    advance(300);
+    snapshot("before.bmp");
+    clock.tm_hour=12;
+    clock.tm_min=clock.tm_sec=0;
+    advance(300);
+    snapshot("noon.bmp");
+    launcher::test_time=nullptr;
+    advance(300);
     auto sample=events().read();
     sample.cpu[0]=1000;
     sample.cpu[1]=810;
