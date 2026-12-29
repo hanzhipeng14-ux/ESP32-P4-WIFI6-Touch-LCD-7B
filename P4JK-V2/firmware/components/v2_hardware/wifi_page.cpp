@@ -1,3 +1,6 @@
+#ifndef P4_SIM
+#include "v2_fonts.hpp"
+#endif
 #include "wifi_page.hpp"
 #include "v2_statusbar.hpp"
 #include "v2_trace.hpp"
@@ -203,7 +206,11 @@ void open_wifi(lv_event_t *)
     lv_obj_set_style_bg_color(panel, lv_color_hex(0x102333), 0);
     lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
     lv_obj_set_style_text_color(panel, lv_color_hex(0xE5F2F4), 0);
-    lv_obj_set_style_text_font(panel, &lv_font_montserrat_20, 0);
+    const lv_font_t *wifi_font=&lv_font_montserrat_20;
+#ifndef P4_SIM
+    wifi_font=fonts::face(fonts::Role::Wifi,wifi_font);
+#endif
+    lv_obj_set_style_text_font(panel, wifi_font, 0);
     networks = label(68, "");
     link = label(405, "");
     password = label(212, digits);
@@ -217,7 +224,7 @@ void open_wifi(lv_event_t *)
         return;
     }
     lv_obj_set_pos(keys, 524, 14);
-    lv_obj_set_style_text_font(keys, &lv_font_montserrat_20, LV_PART_ITEMS);
+    lv_obj_set_style_text_font(keys, wifi_font, LV_PART_ITEMS);
     lv_obj_set_size(keys, 484, 492);
     lv_obj_add_flag(keys, LV_OBJ_FLAG_PRESS_LOCK);
     lv_buttonmatrix_set_map(keys, map);

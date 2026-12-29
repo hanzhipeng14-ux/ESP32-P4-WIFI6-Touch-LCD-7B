@@ -32,6 +32,7 @@ constexpr esp_freertos_tick_cb_t callbacks[]={tick0,tick1};
 unsigned registered;
 enum class State { Initial, Checking, Done };
 State state;
+uint32_t verified;
 int64_t started;
 
 void restore()
@@ -52,6 +53,8 @@ void restore()
              unsigned(REG_READ(SYSTIMER_INT_ENA_REG)));
 }
 }
+
+bool ready() { return __atomic_load_n(&verified,__ATOMIC_ACQUIRE)!=0; }
 
 void stop()
 {
@@ -84,8 +87,10 @@ void check(int64_t now_us)
     const auto b=__atomic_load_n(&ticks[1],__ATOMIC_RELAXED);
     if (!a || !b || !(REG_READ(SYSTIMER_INT_ENA_REG)&irq))
         ESP_LOGE("cpu_guard","Tick verification failed %u/%u",unsigned(a),unsigned(b));
-    else
+    else {
+        __atomic_store_n(&verified,1u,__ATOMIC_RELEASE);
         ESP_LOGI("cpu_guard","Tick verified %u/%u",unsigned(a),unsigned(b));
+    }
     stop();
 }
 }

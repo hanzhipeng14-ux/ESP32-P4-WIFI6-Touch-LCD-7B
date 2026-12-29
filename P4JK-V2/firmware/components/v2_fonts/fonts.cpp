@@ -1,4 +1,5 @@
 #include "v2_fonts.hpp"
+#include "v2_cpu_guard.hpp"
 #include "v2_storage.hpp"
 #include "v2_trace.hpp"
 #include "esp_heap_caps.h"
@@ -167,14 +168,22 @@ esp_err_t load()
             }
         }
         if (job.absent) return ESP_ERR_NOT_FOUND;
+        // No published glyphs reference the cache during the first allocation.
+        if (!cache) {
+            void *p=heap_caps_malloc(sizeof(Cache),caps);
+            if (!p) return ESP_ERR_NO_MEM;
+            cache=new(p) Cache;
+        }
     }
     FT_MemoryRec_ mem{nullptr,allocate,discard,resize};
     FT_Library lib=nullptr;
     if (FT_New_Library(&mem,&lib)) return ESP_ERR_NO_MEM;
-    FT_Add_Module(lib,&psnames_module_class);
-    FT_Add_Module(lib,&sfnt_module_class);
-    FT_Add_Module(lib,reinterpret_cast<const FT_Module_Class *>(&tt_driver_class));
-    FT_Add_Module(lib,reinterpret_cast<const FT_Module_Class *>(&ft_smooth_renderer_class));
+    if (FT_Add_Module(lib,&psnames_module_class) || FT_Add_Module(lib,&sfnt_module_class) ||
+        FT_Add_Module(lib,reinterpret_cast<const FT_Module_Class *>(&tt_driver_class)) ||
+        FT_Add_Module(lib,reinterpret_cast<const FT_Module_Class *>(&ft_smooth_renderer_class))) {
+        FT_Done_Library(lib);
+        return ESP_FAIL;
+    }
     unsigned first=job.count;
     for (unsigned i=0;i<job.n && job.count<limit;++i) {
         unsigned j=0;
@@ -209,6 +218,7 @@ void worker(void *)
     {
         trace::Scope op({"system","fonts","font_load"});
         op.result=load();
+        if (op.result!=ESP_OK && !job.count) job.absent=true;
     }
     storage::release_fonts();
     work.store(Work::Done);
@@ -246,6 +256,7 @@ void reset()
 
 void poll()
 {
+    if (!cpu_guard::ready()) return;
     const auto state=work.load();
     if (state==Work::Loading) return;
     const auto epoch=storage::font_epoch();
@@ -275,15 +286,6 @@ void poll()
     }
     queued=unique;
     if (!queued) { storage::release_fonts(); return; }
-    if (!cache) {
-        void *p=heap_caps_malloc(sizeof(Cache),caps);
-        if (p) cache=new(p) Cache;
-    }
-    if (!cache) {
-        storage::release_fonts();
-        dormant=true;
-        return;
-    }
     job.count=count;
     job.used=used;
     job.n=queued;

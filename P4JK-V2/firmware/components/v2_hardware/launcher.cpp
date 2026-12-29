@@ -1,3 +1,6 @@
+#ifndef P4_SIM
+#include "v2_fonts.hpp"
+#endif
 #include "launcher.hpp"
 #include "v2_settings.hpp"
 #include "wifi_page.hpp"
@@ -24,12 +27,21 @@ extern const uint8_t backdrop[] asm("_binary_gemini_bgr_start");
 namespace v2::launcher {
 const lv_font_t *font(Face face)
 {
+#ifndef P4_SIM
+    switch (face) {
+    case Face::Date: return fonts::face(fonts::Role::Date,&home_date);
+    case Face::Clock: return fonts::face(fonts::Role::Clock,&home_clock);
+    case Face::Status: return fonts::face(fonts::Role::Status,&home_small);
+    default: return fonts::face(fonts::Role::Menu,&home_ui);
+    }
+#else
     switch (face) {
     case Face::Date: return &home_date;
     case Face::Clock: return &home_clock;
     case Face::Status: return &home_small;
     default: return &home_ui;
     }
+#endif
 }
 
 namespace {
@@ -201,6 +213,17 @@ bool button(lv_obj_t *parent,int x,int y,int w,int h,Action action,const char *t
     auto *obj = box(parent,x,y,w,h,text ? 0x183253 : 0x9ceaff,text ? 14 : 26);
     if (!obj) return false;
     if (!text) lv_obj_set_style_bg_opa(obj,0,0);
+#ifndef P4_SIM
+    if (!text && unsigned(action)<4) {
+        static const char *const captions[]={"设置","系统监控","无线网络","测试应用"};
+        auto *strip=box(obj,27,140,152,38,0x091431,6);
+        if (!strip) return false;
+        auto *caption=label(strip,0,0,captions[unsigned(action)]);
+        if (!caption) return false;
+        lv_obj_remove_flag(caption,LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_center(caption);
+    }
+#endif
     lv_obj_set_style_bg_opa(obj,LV_OPA_30,LV_STATE_PRESSED);
     lv_obj_add_flag(obj,LV_OBJ_FLAG_CLICKABLE);
     if (text) {
@@ -226,7 +249,15 @@ void navigate(bool wireless)
 }
 
 unsigned layout() { return current.load(); }
-void reset() { settings::close(); ui = {}; current.store(1); }
+void reset()
+{
+    settings::close();
+    ui = {};
+    current.store(1);
+#ifndef P4_SIM
+    fonts::reset();
+#endif
+}
 
 void back()
 {
