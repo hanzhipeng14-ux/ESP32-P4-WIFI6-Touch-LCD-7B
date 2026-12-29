@@ -76,15 +76,38 @@ void worker(void *context)
     uint8_t previous_lines=0;
     InaStage previous_stage=InaStage::None;
     int last_status=-1;
-    unsigned seen=0;
+    unsigned seen=0, retry=0;
     while (wanted.load()) {
         auto ms=now();
         if (due(bat,ms)) {
             Values v{};
-            d.power_error=meter.sample(d,v);
-            if (d.power_error==ESP_OK) publish(bat,ms,Volts|Amps|Watts,v);
-            else fail(bat,ms,State::Fault);
-            if (previous!=d.power_error || previous_lines!=d.lines || previous_stage!=d.stage) {
+            trace::Operation attempt{};
+            if (retry) attempt=trace::begin({"system","sensors",retry==1?"ina_retry1":"ina_retry2"},session.id);
+            const auto error=meter.sample(d,v);
+            if (retry) trace::finish(attempt,error);
+            else if (error!=ESP_OK) {
+                trace::Scope first({"system","sensors","ina_first_fail"},session.id);
+                first.result=error;
+            }
+            if (error==ESP_OK) {
+                if (retry) ++d.recovered;
+                retry=0;
+                d.failed_cycles=0;
+                d.power_error=ESP_OK;
+                publish(bat,ms,Volts|Amps|Watts,v);
+            } else {
+                ++d.failed_attempts;
+                meter.invalidate();
+                if (retry<2 && (error==ESP_ERR_NOT_FOUND || error==ESP_ERR_TIMEOUT)) {
+                    ++retry;
+                } else {
+                    retry=0;
+                    if (d.failed_cycles<2) ++d.failed_cycles;
+                    d.power_error=error;
+                    fail(bat,ms,State::Fault);
+                }
+            }
+            if (!retry && (previous!=d.power_error || previous_lines!=d.lines || previous_stage!=d.stage)) {
                 trace::Scope state({"system","sensors","ina_status"},session.id);
                 state.result=previous=d.power_error;
                 previous_lines=d.lines;
@@ -153,7 +176,7 @@ void worker(void *context)
             last_status=link;
             if (!active && nav.generation) fail(nav,ms,State::Fault);
         }
-        if (ms-last_update>=250) {
+        if (!retry && ms-last_update>=250) {
             last_update=ms;
             d.fix=parser.fix;
             d.frames=parser.frames;
@@ -165,7 +188,7 @@ void worker(void *context)
             *latest=d;
             portEXIT_CRITICAL(&mux);
         }
-        vTaskDelay(pdMS_TO_TICKS(active?10:100));
+        vTaskDelay(pdMS_TO_TICKS((active || retry)?10:100));
     }
     if (bat.generation) stop(bat);
     if (nav.generation) stop(nav);

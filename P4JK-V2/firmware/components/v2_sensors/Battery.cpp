@@ -9,7 +9,8 @@ namespace {
 constexpr auto sda=gpio_num_t(pins::battery_soft.sda);
 constexpr auto scl=gpio_num_t(pins::battery_soft.scl);
 static_assert(sda!=scl && GPIO_IS_VALID_OUTPUT_GPIO(sda) && GPIO_IS_VALID_OUTPUT_GPIO(scl));
-void pause_bit() { esp_rom_delay_us(5); }
+// Leave at least 10 us per half-cycle, including repeated START and STOP.
+void pause_bit() { esp_rom_delay_us(10); }
 uint8_t levels() { return 4 | (gpio_get_level(scl)<<1) | gpio_get_level(sda); }
 bool high()
 {
@@ -37,7 +38,7 @@ esp_err_t pulse(bool release, bool *bit=nullptr)
     if (!high()) return ESP_ERR_TIMEOUT;
     if (bit) *bit=gpio_get_level(sda);
     gpio_set_level(scl,0);
-    esp_rom_delay_us(1);
+    esp_rom_delay_us(2);
     return ESP_OK;
 }
 esp_err_t send(uint8_t byte)
@@ -92,7 +93,6 @@ esp_err_t Battery::sample(PowerDetail &d, Values &values)
 {
     d.stage=InaStage::Pins;
     d.lines=0;
-    d.manufacturer=d.die=d.config=0;
     if (!opened) {
         gpio_config_t cfg{};
         cfg.pin_bit_mask=(1ULL<<sda)|(1ULL<<scl);
@@ -105,23 +105,31 @@ esp_err_t Battery::sample(PowerDetail &d, Values &values)
         opened=true;
     }
     // Read only. Use the shunt drop directly, independent of the CAL register.
-    auto e=reg(d,0xfe,d.manufacturer);
-    if (e==ESP_OK) e=reg(d,0xff,d.die);
-    if (e!=ESP_OK) return e;
-    d.stage=InaStage::Identity;
-    if (d.manufacturer!=0x5449 || (d.die & 0xfff0)!=0x2260) return ESP_ERR_INVALID_RESPONSE;
-    e=reg(d,0,d.config);
-    if (e!=ESP_OK) return e;
-    d.stage=InaStage::Mode;
-    if ((d.config&7)!=7) return ESP_ERR_INVALID_STATE;
+    if (!verified_left) {
+        d.manufacturer=d.die=d.config=0;
+        auto e=reg(d,0xfe,d.manufacturer);
+        if (e==ESP_OK) e=reg(d,0xff,d.die);
+        if (e!=ESP_OK) return e;
+        d.stage=InaStage::Identity;
+        if (d.manufacturer!=0x5449 || (d.die & 0xfff0)!=0x2260) return ESP_ERR_INVALID_RESPONSE;
+        e=reg(d,0,d.config);
+        if (e!=ESP_OK) return e;
+        d.stage=InaStage::Mode;
+        if ((d.config&7)!=7) return ESP_ERR_INVALID_STATE;
+        verified_left=60;
+    }
     uint16_t voltage=0,drop=0;
-    e=reg(d,2,voltage);
+    auto e=reg(d,2,voltage);
     if (e==ESP_OK) e=reg(d,1,drop);
     if (e!=ESP_OK) return e;
     d.shunt_mv=int16_t(drop)*0.0025f;
     values.volts=voltage*0.00125f;
     values.amps=d.shunt_mv/pins::shunt_milliohm;
     values.watts=values.amps*values.volts;
+    --verified_left;
+    d.last_volts=values.volts;
+    d.last_amps=values.amps;
+    d.last_watts=values.watts;
     if (!d.samples || values.volts<d.min_v) d.min_v=values.volts;
     if (!d.samples || values.volts>d.max_v) d.max_v=values.volts;
     ++d.samples;
@@ -130,6 +138,7 @@ esp_err_t Battery::sample(PowerDetail &d, Values &values)
 }
 esp_err_t Battery::close()
 {
+    invalidate();
     if (!opened) return ESP_OK;
     gpio_set_level(scl,1);
     gpio_set_level(sda,1);

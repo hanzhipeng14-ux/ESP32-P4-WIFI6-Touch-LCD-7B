@@ -130,3 +130,6 @@ PC 和固件需一起升级。应用启动时切换 UART0 至 921600，保留引
 - radio 记录 init、scan、join、connect、link_lost、disconnect、reconnect、forget，storage 记录 save_profile。UI 请求成功与实际连接成功分开看。连接超时和取消保留错误码。
 - P4 在线暂存最近 64 条完成事件，每次最多发送 8 条。PC 按设备和启动确认已落库进度，不跨越未解释的缺口，重试按序号去重。未接 TF 卡，当前重启会丢失缓冲，覆盖时返回 lost。接口缓冲不足返回错误，不输出半条记录。
 - v=1，device、boot、firmware 标识来源，seq 按完成顺序递增，id 和 parent 关联操作。start、end 为开机微秒，result 为 ESP 错误码。ram、dma、psram 为这段时间系统已用字节差额，DMA 是内部 RAM 的子集。remaining 为已登记的剩余项数，非检查事件使用 -1。并发操作的差额有重叠，不能累加或直接判定泄漏。
+
+### INA226 采样重试
+按同一次检测会话统计。ina_first_fail 记录首次采样失败事件（耗时不含原采样），ina_retry1、ina_retry2 记录两次重试各自的耗时及结果。三者的非零结果合计为失败尝试数，重试成功次数为重试恢复数。ina_status 和原因、线电平为最终状态变化诊断，不重复计数。共享数据在整轮失败时失效，界面仅在首次连续通信故障且上次读数不足 3 秒时标注旧值。

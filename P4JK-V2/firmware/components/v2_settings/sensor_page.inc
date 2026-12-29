@@ -52,6 +52,14 @@ void sensor_leave()
 #endif
     sensor_view=nullptr;
 }
+bool recent_power(const sense::Detection &d)
+{
+    const auto age=d.now_ms-d.power.sample_ms;
+    return d.power.state==sense::State::Fault && d.samples && d.failed_cycles==1 &&
+           (d.power_error==ESP_ERR_NOT_FOUND || d.power_error==ESP_ERR_TIMEOUT) &&
+           age>=0 && age<3000;
+}
+
 void sensor_poll()
 {
     auto &v=*sensor_view;
@@ -59,7 +67,7 @@ void sensor_poll()
     v.tick=lv_tick_get();
 #ifndef P4_SIM
     sense::detect_read(v.d);
-    if (v.d.power.state!=sense::State::Valid) v.used=0;
+    if (v.d.power.state!=sense::State::Valid) { if (!recent_power(v.d)) v.used=0; }
     else if (v.last_sample!=v.d.samples) {
         v.last_sample=v.d.samples;
         if (v.used==32) {
@@ -168,12 +176,13 @@ void paint_sensor(Painter &p)
     auto &v=*sensor_view;
     v.next=0;
     const auto &d=v.d;
-    const auto &b=d.power.values;
+    const bool held=recent_power(d);
     const auto &g=d.position.values;
     const auto &f=d.fix;
     const auto mask=d.position.valid;
     const bool ok=d.power.state==sense::State::Valid;
     const bool located=f.fixed && (mask&sense::Latitude);
+    const bool display=ok || held;
     const int online=int(ok)+int(d.locked);
     p.text(252,28,"传感器检测",white,&settings_title);
     p.rect(412,36,9,9,5,online ? mint : muted);
@@ -182,10 +191,10 @@ void paint_sensor(Painter &p)
         p.rect(745,17,114,47,12,0x172b49,0x365071);
         p.button(766,30,v.panel==Panel::Signals?"定位详情":"卫星信号",sky);
     }
-    const char *volt=v.value(ok,b.volts,"%.3f V");
-    const char *amp=v.value(ok,b.amps*1000.0,"%+.2f mA");
-    const char *watts=v.value(ok,b.watts,"%+.3f W");
-    const char *drop=v.value(ok,d.shunt_mv,"%+.4f mV");
+    const char *volt=v.value(display,d.last_volts,"%.3f V");
+    const char *amp=v.value(display,d.last_amps*1000.0,"%+.2f mA");
+    const char *watts=v.value(display,d.last_watts,"%+.3f W");
+    const char *drop=v.value(display,d.shunt_mv,"%+.4f mV");
     const char *speed=v.value(mask&sense::Speed,g.speed_mps*3.6,"%.1f km/h");
     const char *alt=v.value(mask&sense::Altitude,g.altitude_m,"%.1f m");
     const char *hdop=v.value(f.gga_ms && located,f.hdop,"%.2f");
@@ -200,9 +209,10 @@ void paint_sensor(Painter &p)
         p.icon(657,97,LV_SYMBOL_GPS,sky);
         p.section(690,94,"卫星定位");
         p.text(918,97,"LC76G",sky);
-        p.text(271,151,v.value(ok,b.volts,"%.2f"),white,&settings_sensor);
-        if (ok) p.section(402,176,"V");
-        else p.text(272,215,power_status(d),d.power_error?0xffb178:muted);
+        p.text(271,151,v.value(display,d.last_volts,"%.2f"),white,&settings_sensor);
+        if (display) p.section(402,176,"V");
+        if (held) p.text(272,215,v.fmt("上次读数 %lld ms",(long long)(d.now_ms-d.power.sample_ms)),0xffb178);
+        else if (!ok) p.text(272,215,power_status(d),d.power_error?0xffb178:muted);
         plot(p,v);
         p.text(660,140,located && f.gsa_ms && f.dimension==3 ? "3D" :
                located && f.gsa_ms && f.dimension==2 ? "2D" : "--",white,&settings_sensor);
@@ -278,8 +288,8 @@ void paint_sensor(Painter &p)
         row(p,655,193,"引脚","SDA 51   SCL 52");
         row(p,655,232,"释放后电平",d.lines&4?v.fmt("SDA %d   SCL %d",d.lines&1,(d.lines>>1)&1):"--");
         row(p,655,271,"厂商 / 芯片",d.die || d.stage==sense::InaStage::Identity?v.fmt("%04X / %04X",unsigned(d.manufacturer),unsigned(d.die)):"--");
-        row(p,655,310,"采样 / 错误",v.fmt("%u / %u",d.samples,unsigned(d.power.errors)));
-        if (ok) row(p,655,349,"数据年龄",v.fmt("%lld ms",(long long)(d.now_ms-d.power.sample_ms)));
+        row(p,655,310,"采样 / 失败",v.fmt("%u / %u",d.samples,d.failed_attempts));
+        if (display) row(p,655,349,held?"上次读数":"数据年龄",v.fmt("%lld ms",(long long)(d.now_ms-d.power.sample_ms)));
         else {
             constexpr const char *stages[]={"--","引脚","起始","写地址","寄存器","重复起始","读地址","读取数据","停止","芯片校验","模式","完成"};
             row(p,655,349,"检测阶段",d.lines?v.fmt("%s  0x%02X",stages[unsigned(d.stage)],unsigned(d.reg_index)):stages[unsigned(d.stage)]);
@@ -302,7 +312,7 @@ void paint_sensor(Painter &p)
         row(p,655,349,"报文 / 丢弃",v.fmt("%u / %u",d.frames,d.rejected));
         row(p,655,388,"错误码",v.fmt("0x%X",unsigned(d.gps_error)));
     }
-    p.hint(265,469,power ? "电流正负方向待校准" : "仅接收，TX 30 未启用");
+    p.hint(265,469,power ? (d.recovered?v.fmt("重试恢复 %u 次",d.recovered):"电流正负方向待校准") : "仅接收，TX 30 未启用");
     if (power && (ok || d.stage==sense::InaStage::Mode))
         p.text(504,467,v.fmt("配置寄存器 0x%04X",unsigned(d.config)),muted);
     p.button(766,467,power?"卫星定位":"供电电池",accent);

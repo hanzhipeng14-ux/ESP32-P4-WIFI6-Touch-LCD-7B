@@ -13,6 +13,7 @@ NAMES = dict(home_settings="桌面设置", home_monitor="打开系统监控", ho
              ina_both_high="释放后两线均高", ina_id="INA226 标识不匹配", ina_mode="INA226 采集模式不符",
              ina_reg_nack="寄存器无应答", ina_addr_nack="地址无应答", ina_pins="引脚配置失败", ina_timeout="总线超时",
              sensor_open="打开传感器检测", sensor_session="传感器采集及回收", sensor_close="退出传感器检测",
+             ina_first_fail="电池首次读取失败", ina_retry1="电池重试 1", ina_retry2="电池重试 2",
              ina_status="电池通信状态", gps_link="定位通信状态", sensor_tab="切换传感器", sensor_info="切换通信详情",
              home_test="桌面测试应用", home_back="返回桌面", files_toggle="文件服务开关", files_on="启动文件服务", files_off="关闭文件服务",
              file_request="文件请求", list="浏览目录", get="下载", exists="检查重名", upload="上传", replace="覆盖文件", mkdir="创建目录", rename="重命名",
@@ -114,6 +115,8 @@ class History:
 def result_label(row):
     if row["remaining"] > 0:
         return f"残留 {row['remaining']} 项 / {row['result']}"
+    if row["result"] == 261 and row["action"] in ("ina_first_fail","ina_retry1","ina_retry2"):
+        return "无应答"
     if row["result"]:
         return {257:"内存不足", 258:"参数无效", 259:"状态冲突", 261:"未找到",
                 263:"超时"}.get(row["result"], f"失败 {row['result']}")
