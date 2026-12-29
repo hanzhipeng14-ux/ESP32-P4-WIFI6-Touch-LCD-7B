@@ -1,0 +1,145 @@
+#include "pack.hpp"
+#include "map_decode.hpp"
+#include "v2_storage.hpp"
+#include "v2_trace.hpp"
+#include "esp_heap_caps.h"
+#include "esp_timer.h"
+#include <cstring>
+#include <new>
+
+namespace v2::maps::store {
+namespace {
+constexpr unsigned MiB=1024*1024, high=4*MiB, ceiling=6*MiB;
+constexpr unsigned caps=MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT;
+void value(const char *name,unsigned n,uint32_t parent)
+{
+    auto op=trace::begin({"map","storage",name},parent);
+    trace::finish(op,ESP_OK,int(n));
+}
+}
+void *reserve(size_t bytes)
+{
+    if (heap_caps_get_free_size(caps)<4*MiB+bytes || heap_caps_get_largest_free_block(caps)<bytes)
+        return nullptr;
+    return heap_caps_malloc(bytes,caps);
+}
+bool Stop::paused() const
+{
+    if (deadline) return esp_timer_get_time()>=deadline;
+    return service!=2 || shutdown || touching;
+}
+Item *Store::stage(Key k,const uint8_t *src,size_t n,uint32_t parent)
+{
+    if (!n || n>input_limit) return nullptr;
+    if (!storage::view().attached()) { state=-1; return nullptr; }
+    size_t cost=n+sizeof(Item);
+    // Leave space for visible pixels and the pack transaction in addition to the system floor.
+    void *p=(used+cost<=ceiling && heap_caps_get_free_size(caps)>=4*MiB+quantum*4+cost)?reserve(cost):nullptr;
+    if (!p) {
+        state=-3;
+        value("map_tf_skip",n,parent);
+        return nullptr;
+    }
+    auto *it=new(p) Item{nullptr,k,uint32_t(n),false};
+    memcpy(it->data(),src,n);
+    return it;
+}
+void Store::accept(Item *it,bool ok,uint32_t parent)
+{
+    if (!it) return;
+    if (!ok) { heap_caps_free(it); return; }
+    Item **link=&head;
+    Item *prev=nullptr;
+    while (*link) {
+        auto *old=*link;
+        if (old->key.same(it->key)) {
+            *link=old->next;
+            if (tail==old) tail=prev;
+            used-=old->cost();
+            --count;
+            heap_caps_free(old);
+            break;
+        }
+        prev=old;
+        link=&old->next;
+    }
+    if (tail) tail->next=it;
+    else head=it;
+    tail=it;
+    ++count;
+    unsigned bytes=(used+=it->cost());
+    if (bytes>peak) peak=bytes;
+    if (bytes>=high) flushing=true;
+    if (state==-3) state=0;
+    value("map_tf_queue",bytes,parent);
+    if (count==1 || count%32==0) value("map_tf_count",count,parent);
+}
+bool Store::lookup(Window &window,Key k,uint8_t *dst,size_t &size,uint32_t parent)
+{
+    for (auto *it=head;it;it=it->next) if (it->key.same(k)) {
+        size=it->size;
+        memcpy(dst,it->data(),size);
+        value("map_l2_hit",size,parent);
+        return true;
+    }
+    if (!storage::view().attached()) { state=-1; return false; }
+    state=1;
+    auto op=trace::begin({"map","storage","map_tf_read"},parent);
+    size=0;
+    auto result=read_pack(window,k,dst,size,op.id);
+    bool miss=result==ESP_ERR_NOT_FOUND;
+    state=result==ESP_ERR_INVALID_STATE?-1:result && !miss?-2:0;
+    trace::finish(op,miss?ESP_OK:result,int(size));
+    if (!result) ++hits;
+    return result==ESP_OK;
+}
+bool Store::due() const { return head && flushing; }
+void Store::flush(const Stop &stop,uint32_t parent)
+{
+    if (!head || stop.paused()) return;
+    state=2;
+    auto op=trace::begin({"map","storage","map_tf_batch"},parent);
+    unsigned bytes=0;
+    auto result=write_pack(head,stop,op.id,bytes);
+    bool yield=result==ESP_ERR_TIMEOUT && stop.paused();
+    trace::finish(op,yield?ESP_OK:result,result?0:int(bytes));
+    if (yield) { trace::Scope paused({"map","storage","map_tf_pause"},parent); }
+    const bool bad=result==ESP_ERR_INVALID_CRC || result==ESP_ERR_INVALID_SIZE;
+    const auto group=head->key;
+    unsigned skipped=0;
+    state=!result || yield?0:bad?-2:-1;
+    Item **link=&head;
+    tail=nullptr;
+    while (*link) {
+        Item *it=*link;
+        if ((it->staged && !result) || (bad && it->key.samePack(group))) {
+            if (bad) skipped+=it->cost();
+            *link=it->next;
+            used-=it->cost();
+            --count;
+            heap_caps_free(it);
+        } else {
+            it->staged=false;
+            tail=it;
+            link=&it->next;
+        }
+    }
+    if (skipped) value("map_tf_drop",skipped,parent);
+    if (!head) flushing=false;
+}
+void Store::clear(uint32_t parent)
+{
+    if (head) value("map_tf_drop",used,parent);
+    while (head) {
+        auto *it=head;
+        head=it->next;
+        heap_caps_free(it);
+    }
+    tail=nullptr;
+    flushing=false;
+    count=0;
+    used=0;
+    if (peak) value("map_tf_peak",peak,parent);
+    peak=0;
+}
+}

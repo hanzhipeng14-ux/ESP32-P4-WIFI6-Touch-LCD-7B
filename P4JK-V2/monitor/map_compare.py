@@ -62,6 +62,33 @@ def summarize(db, boot, seconds=180):
         elapsed=sum(b-a for a,b,_ in downloads)
         if elapsed:
             out.append(f"{name} {len(downloads)} 张 {total} B 有效速率 {total*1e6/1024/elapsed:.1f} KiB/s")
+    need=sum(n for _,_,n in actions("map_needed"))
+    if need:
+        hits=sum(n for _,_,n in actions("map_l1"))
+        out.append(f"L1 可见底图 {hits}/{need} ({hits/need:.1%})，含预取；整屏本地完成 {len(actions('map_local_full'))} 次")
+    reads=[(a,b,n) for a,b,n in actions("map_tf_read") if n>0]
+    attempts=sum(k=="map_tf_read" for k,*_ in ops)
+    l2=len(actions("map_l2_hit"))
+    if attempts or l2:
+        out.append(f"L2 待写命中 {l2}/{l2+attempts}，TF 读命中 {len(reads)}/{attempts}" +
+                   (f" ({len(reads)/attempts:.1%})" if attempts else "（无读卡请求）"))
+    clocks=sorted({n/1000 for _,_,n in actions("map_tf_khz")})
+    if clocks: out.append("TF 协商频率 "+" / ".join(f"{v:g} MHz" for v in clocks))
+    for title,spans in [("TF 读取",reads),("TF 批写",[s for s in actions("map_tf_batch") if s[2]>0]),
+                        ("TF 同步",actions("map_tf_sync"))]:
+        if not spans: continue
+        elapsed=sorted((b-a)/1000 for a,b,_ in spans)
+        total=sum(elapsed)
+        size=sum(n for _,_,n in spans if n>0)
+        rate=f" 有效 {size*1000/1024/total:.1f} KiB/s" if size and total else ""
+        out.append(f"{title} {len(spans)} 次 平均 {total/len(spans):.2f} ms "
+                   f"P95 {elapsed[(95*len(spans)-1)//100]:.2f} ms 最长 {elapsed[-1]:.2f} ms{rate}")
+    if need:
+        high=max((n for name in ("map_tf_queue","map_tf_peak") for _,_,n in actions(name)),default=None)
+        failures=sum(bool(e) for k,a,b,e,n in ops if k in ("map_tf_read","map_tf_batch"))
+        out.append("队列峰值 "+(f"{high} B" if high is not None else "未记录")+
+                   f" 读写失败 {failures} 次 让出 {len(actions('map_tf_pause'))} 次 "
+                   f"跳过或清退 {sum(n for name in ('map_tf_drop','map_tf_skip') for _,_,n in actions(name))} B")
     ahead=len(actions("map_ahead_put"))
     used=len(actions("map_ahead_hit"))
     if ahead:

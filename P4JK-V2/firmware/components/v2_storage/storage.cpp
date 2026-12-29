@@ -259,11 +259,11 @@ bool claim_files()
     ++status.revision;
     return true;
 }
-void release_files()
+void release_files(bool fonts_changed)
 {
     Guard guard;
     files_held=false;
-    ++epoch;
+    if (fonts_changed) ++epoch;
     ++status.revision;
 }
 esp_err_t request(Action action,uint32_t parent)

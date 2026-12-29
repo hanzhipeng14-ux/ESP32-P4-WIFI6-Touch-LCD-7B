@@ -1,4 +1,5 @@
 #include "map_cache.hpp"
+#include "v2_storage.hpp"
 #include "map_config.hpp"
 #include "map_download.hpp"
 #include "map_decode.hpp"
@@ -29,6 +30,11 @@ uint8_t *allocate(Cache &c,size_t size)
     auto *p=c.memory.take(size);
     while (!p && c.retained) {
         evict(c);
+        p=c.memory.take(size);
+    }
+    if (!p && c.disk.head) {
+        // Only the coordinator calls allocate(). Never sacrifice visible tiles for pending writes.
+        c.disk.clear(c.parent);
         p=c.memory.take(size);
     }
     return p;
@@ -249,7 +255,7 @@ int lanes(Cache &c,Pool &pool,Lane *jobs,const Key &key,int wanted,uint32_t pare
 
 // Publish ready bases in completion order. Labels use a single copy-on-write
 // slot. The UI acknowledges the exchange before the loader recycles old pixels.
-esp_err_t publish(Cache &c,Lane &l,Decoder &decoder,uint32_t parent,uint8_t *&spare)
+esp_err_t publish(Cache &c,Lane &l,Decoder &decoder,uint32_t parent,uint8_t *&spare,bool local=false)
 {
     if (l.result) return l.result;
     Slot out{};
@@ -262,10 +268,15 @@ esp_err_t publish(Cache &c,Lane &l,Decoder &decoder,uint32_t parent,uint8_t *&sp
         if (!out.pixels) return alloc.result=ESP_ERR_NO_MEM;
     }
     if (l.label) memcpy(out.pixels,c.slots[l.index].pixels,bytes);
+    // PNG unpack compacts IDAT in place. Stage the original response first,
+    // but never commit it until the decoder has accepted the complete image.
+    auto *raw=local?nullptr:c.disk.stage(store::key(c.style,l.label,l.tile),l.tmp,l.size,parent);
     auto err=decoder.run(out,l.tmp,l.size,l.label);
+    c.disk.accept(raw,!err,parent);
     if (!err && !c.shutdown && (!l.label || !c.cancel)) {
         if (!l.label) {
             int at=c.ready;
+            if (local && at!=l.index) c.slots[l.index]=c.slots[at];
             c.slots[at]=out;
             c.ready=at+1;
             return ESP_OK;
@@ -352,6 +363,8 @@ void prefetch(Cache &c,Lane *jobs,int n,Decoder &decoder,uint32_t parent)
     const int dx=c.ahead_x,dy=c.ahead_y;
     const bool forward=dx || dy;
     int active=0;
+    store::Window window;
+    bool local[3]{};
     for (int i=0;i<count && active<n && !c.cancel;++i) {
         if (!c.memory.room((active+1)*bytes)) break;
         Tile tile=c.slots[i].tile;
@@ -377,7 +390,12 @@ void prefetch(Cache &c,Lane *jobs,int n,Decoder &decoder,uint32_t parent)
         l.tile=tile;
         l.label=false;
         l.parent=parent;
-        l.submit();
+        if (!c.bypass && c.disk.lookup(window,store::key(c.style,false,tile),l.tmp,l.size,parent)) {
+            local[active-1]=true;
+            l.result=ESP_OK;
+            l.state=2;
+        } else if (!c.cancel) l.submit();
+        else { --active; break; }
     }
     // Reserve once, otherwise filling a full cache would evict the preceding prediction.
     while (c.retained && count+c.retained+active>Cache::capacity) evict(c);
@@ -390,7 +408,10 @@ void prefetch(Cache &c,Lane *jobs,int n,Decoder &decoder,uint32_t parent)
             s.parent=parent;
             s.pixels=c.memory.take(bytes);
             if (s.pixels) {
-                if (!decoder.run(s,l.tmp,l.size,false)) {
+                auto *raw=local[i]?nullptr:c.disk.stage(store::key(c.style,false,l.tile),l.tmp,l.size,parent);
+                auto err=decoder.run(s,l.tmp,l.size,false);
+                c.disk.accept(raw,!err,parent);
+                if (!err) {
                     trace::Scope put({"map","cache","map_ahead_put"},parent);
                     s.predicted=true;
                     c.slots[count+c.retained++]=s;
@@ -400,6 +421,69 @@ void prefetch(Cache &c,Lane *jobs,int n,Decoder &decoder,uint32_t parent)
         }
         l.state=0;
     }
+}
+
+// Look up bases before requiring a key, a network connection or a valid clock.
+// After a hit, displace the first pending miss into the vacated slot. This
+// keeps the visible prefix contiguous for the UI and misses available to HTTP.
+void local_phase(Cache &c,Decoder &decoder,uint8_t *tmp,bool labels,uint32_t parent)
+{
+    if (c.bypass || c.cancel) return;
+    trace::Scope phase({"map","storage",labels?"map_local_labels":"map_local_bases"},parent);
+    store::Window window;
+    Lane l{};
+    l.label=labels;
+    l.tmp=tmp;
+    uint8_t *spare=nullptr;
+    const int end=labels?c.ready.load():c.count.load();
+    for (int i=labels?0:c.ready.load();i<end && !c.cancel;++i) {
+        auto &slot=c.slots[i];
+        if (labels && (slot.complete || slot.checked)) continue;
+        if (labels) {
+            while (!c.cancel && delay_labels(c)) {
+                c.waiting_labels=true;
+                vTaskDelay(1);
+            }
+            c.waiting_labels=false;
+            if (c.cancel) break;
+            slot.checked=true;
+        }
+        l.tile=slot.tile;
+        l.index=i;
+        if (!c.disk.lookup(window,store::key(c.style,labels,l.tile),tmp,l.size,phase.id())) continue;
+        if (c.cancel) break;
+        trace::Scope hit({"map","storage",labels?"map_local_label":"map_local_tile"},phase.id());
+        hit.result=publish(c,l,decoder,hit.id(),spare,true);
+        if (hit.result==ESP_ERR_NO_MEM) break;
+    }
+    c.memory.drop(spare,bytes);
+    if (c.cancel) phase.result=ESP_ERR_INVALID_STATE;
+}
+bool local_view(Cache &c,uint32_t parent)
+{
+    if (c.bypass || c.cancel) return false;
+    auto card=storage::view();
+    if (!card.attached() && !c.disk.head) { c.disk.state=-1; return false; }
+    if (card.attached()) {
+        auto clk=trace::begin({"map","storage","map_tf_khz"},parent);
+        trace::finish(clk,ESP_OK,int(card.khz));
+    }
+    auto *tmp=allocate(c,work);
+    if (!tmp) return false;
+    c.step=Step::Loading;
+    Decoder decoder(c);
+    decoder.open(parent);
+    local_phase(c,decoder,tmp,false,parent);
+    // Missing visible bases must not wait behind the 350 ms label gate while dragging.
+    if (c.ready==c.count || !wifi::view(0).ip[0])
+        local_phase(c,decoder,tmp,true,parent);
+    decoder.close(parent);
+    c.memory.drop(tmp,work);
+    if (c.cancel || c.ready!=c.count) return false;
+    for (int i=0;i<c.ready;++i) if (!c.slots[i].complete) return false;
+    c.step=Step::Complete;
+    trace::Scope full({"map","storage","map_local_full"},parent);
+    return true;
 }
 
 esp_err_t load_tiles(Cache &c,const Key &key,uint32_t parent,Pool &pool,int count)
@@ -428,6 +512,7 @@ esp_err_t load_tiles(Cache &c,const Key &key,uint32_t parent,Pool &pool,int coun
         c.predicting=false;
         if (c.cancel) t.result=ESP_ERR_INVALID_STATE;
     }
+    if (!c.cancel && c.ready) local_phase(c,decoder,jobs[0].tmp,true,parent);
     esp_err_t labels=ESP_OK;
     if (!c.cancel && c.ready) labels=phase(c,jobs,n,decoder,true,parent);
     if (!ahead && !base && !labels && !c.cancel && !c.shutdown) {
@@ -493,6 +578,9 @@ esp_err_t run(Cache &c,uint32_t parent,Pool &pool)
         read_preview(c);
         c.reading=false;
     }
+    if (local_view(c,parent)) return ESP_OK;
+    if (c.cancel) return ESP_ERR_INVALID_STATE;
+    c.step=Step::Key;
     Key key{};
     auto err=load(key,parent);
     if (err || c.cancel) return err?err:ESP_ERR_INVALID_STATE;
@@ -525,6 +613,7 @@ void worker(void *arg)
         c.done=true;
         const auto since=esp_timer_get_time();
         int checks=0;
+        int64_t retry=0;
         while (c.service==2) {
             auto age=esp_timer_get_time()-since;
             const char *reason=nullptr;
@@ -536,8 +625,21 @@ void worker(void *arg)
                 else if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<96*1024)
                     reason="net_trim_limit";
             }
-            if (reason) {
-                pool.trim(0,c.parent,reason);
+            if (reason) pool.trim(0,c.parent,reason);
+            if (c.shutdown) {
+                store::Stop tail{c.service,c.shutdown,c.touching,esp_timer_get_time()+3000000};
+                while (c.disk.head && !tail.paused()) {
+                    unsigned before=c.disk.used;
+                    c.disk.flush(tail,c.parent);
+                    if (before==c.disk.used) break;
+                }
+                c.disk.clear(c.parent);
+            } else if (age>=2000000 && age>=retry && c.disk.due() && !c.touching && !c.cancel &&
+                       (!c.labels_after || int32_t(uint32_t(esp_timer_get_time()/1000)-c.labels_after.load())>=1650)) {
+                c.disk.flush({c.service,c.shutdown,c.touching,0},c.parent);
+                if (c.disk.state==-1) retry=age+5000000;
+            }
+            if (reason && !c.disk.head) {
                 int idle=2;
                 if (c.service.compare_exchange_strong(idle,0)) {
                     vTaskDeleteWithCaps(nullptr);
@@ -580,9 +682,14 @@ esp_err_t start(Cache &c,Camera camera,bool force)
             trace::Scope used({"map","cache","map_ahead_hit"},t.id());
             c.slots[hits].predicted=false;
         }
+        c.slots[hits].checked=false;
         c.slots[hits].tile=tiles[i];
         tiles[i]=tiles[hits++];
     }
+    auto l1=trace::begin({"map","cache","map_l1"},t.id());
+    trace::finish(l1,ESP_OK,hits);
+    auto need=trace::begin({"map","cache","map_needed"},t.id());
+    trace::finish(need,ESP_OK,n);
     if (hits) { trace::Scope hit({"map","cache","map_hit"},t.id()); }
     // Compact unused tiles, preferring those from the most recent viewport.
     int keep=0;
@@ -604,6 +711,7 @@ esp_err_t start(Cache &c,Camera camera,bool force)
     c.count=n;
     c.ready=hits;
     while (c.retained && !c.memory.room((n-hits)*bytes+work)) evict(c);
+    c.disk.hits=0;
     c.saved=0;
     c.result=ESP_OK;
     c.cancel=false;
@@ -627,6 +735,7 @@ void clear(Cache &c)
     c.prior.available=false;
     c.prior.tried=false;
     c.memory.drop(c.prior.pixels,Preview::bytes);
+    c.disk.clear(c.parent);
     c.memory.report(c.parent);
 }
 }

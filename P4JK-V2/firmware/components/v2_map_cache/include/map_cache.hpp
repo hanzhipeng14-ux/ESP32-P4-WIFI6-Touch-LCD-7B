@@ -1,12 +1,13 @@
 #pragma once
 #include "map_core.hpp"
 #include "map_memory.hpp"
+#include "map_store.hpp"
 #include "esp_err.h"
 #include <atomic>
 #include <cstdint>
 namespace v2::maps {
 enum class Step { Key,Network,Clock,Loading,Base,Labels,Memory,Complete,Cancelled };
-struct Slot { Tile tile; uint8_t *pixels; uint32_t parent; bool complete; unsigned changed; bool predicted; };
+struct Slot { Tile tile; uint8_t *pixels; uint32_t parent; bool complete; unsigned changed; bool predicted; bool checked; };
 struct Preview {
     static constexpr int w=512,h=278,bytes=w*h*3;
     uint8_t *pixels{};
@@ -17,6 +18,9 @@ struct Preview {
 };
 struct Cache {
     Preview prior;
+    store::Store disk;
+    std::atomic<bool> touching{};
+    bool bypass{};
     Style style{};
     std::atomic<int> saved{};
     std::atomic<int> active{},opening{},workers{};

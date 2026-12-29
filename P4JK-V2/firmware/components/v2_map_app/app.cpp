@@ -41,6 +41,7 @@ void touch(int n,int x,int y,int u,int v)
     if (!s || s->paused || s->restart) return;
     bool moving=s->nav.drag || s->nav.pinch;
     bool commit=s->nav.input(n,x,y,u,v,s->target,s->cache.parent);
+    s->cache.touching=s->nav.active;
     if (moving || s->nav.drag || s->nav.pinch)
         s->cache.labels_after=uint32_t(esp_timer_get_time()/1000)+350;
     if (commit) {
@@ -218,6 +219,7 @@ void tick(lv_timer_t *timer)
                 if (std::abs(dx)>=std::abs(dy)) c.ahead_x=dx>0?1:-1;
                 else c.ahead_y=dy>0?1:-1;
             }
+            c.bypass=s.force && s.selected==c.style;
             if (s.selected!=c.style) {
                 s.view.switch_layer(c,s.selected);
                 s.force=true;
@@ -275,6 +277,7 @@ esp_err_t pause(app::Id,void *)
     }
     s->paused=true;
     s->restart=false;
+    s->cache.touching=false;
     s->cache.shutdown=true;
     s->cache.cancel=true;
     stop_gps(*s);

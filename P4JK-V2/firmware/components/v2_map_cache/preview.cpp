@@ -28,7 +28,7 @@ uint32_t checksum(const Header &h,const uint8_t *p)
 }
 struct Access {
     bool held=storage::claim_files();
-    ~Access() { if (held) storage::release_files(); }
+    ~Access() { if (held) storage::release_files(false); }
 };
 }
 

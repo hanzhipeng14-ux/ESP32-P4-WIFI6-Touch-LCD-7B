@@ -251,7 +251,8 @@ void View::update(Cache &c)
     if (prior && done) snprintf(text,sizeof text,"天地图   历史预览   %s",msg);
     int active=c.active.load(),opening=c.opening.load(),saved=c.saved.load();
     const bool issue=failed || (done && code && !c.cancel);
-    const char *state=issue?"加载异常":c.writing?"写入 TF 预览":c.reading?"读取 TF 预览":
+    int disk=c.disk.state.load();
+    const char *state=disk==2?"写入 TF 瓦片":disk==1?"读取 TF 瓦片":issue?"加载异常":c.writing?"写入 TF 预览":c.reading?"读取 TF 预览":
         c.cancel?"切换视野":c.predicting?"方向预取":opening?"建立连接":
         active?"下载中":c.decoding?"解码中":c.waiting_labels?"等待注记":
         done?(saved>0?"空闲 · TF 预览已写入":saved<0?"空闲 · TF 预览未保存":"空闲"):step==Step::Network?"等待网络":step==Step::Clock?"等待校时":"准备地图";
@@ -262,10 +263,22 @@ void View::update(Cache &c)
     else if (!c.workers) snprintf(detail,sizeof detail,"%s",state);
     else snprintf(detail,sizeof detail,"%s   下载 %d/%d%s",state,active,int(c.workers),
                   active && c.decoding?"   解码中":"");
+    if (done && !issue && disk!=2 && disk!=1) {
+        if (disk==-1) state="TF 暂不可用";
+        if (disk==-2) state="TF 数据异常";
+        if (disk==-3) state="缓存受限";
+        unsigned pending=c.disk.used.load();
+        if (pending) snprintf(detail,sizeof detail,"%s   待写 %u KiB",state,(pending+1023)/1024);
+        else snprintf(detail,sizeof detail,"%s",state);
+        if (c.disk.hits) {
+            auto offset=strlen(detail);
+            snprintf(detail+offset,sizeof detail-offset,"   TF 命中 %u",c.disk.hits.load());
+        }
+    }
     if (strcmp(detail,last_activity)) {
         strcpy(last_activity,detail);
         lv_label_set_text(activity,last_activity);
-        lv_obj_set_style_text_color(activity,lv_color_hex(issue?0xff9078:done?0x6cf5ae:0x64dcff),0);
+        lv_obj_set_style_text_color(activity,lv_color_hex(issue || disk<0?0xff9078:done?0x6cf5ae:0x64dcff),0);
     }
     if (strcmp(text,line)) {
         strcpy(line,text);

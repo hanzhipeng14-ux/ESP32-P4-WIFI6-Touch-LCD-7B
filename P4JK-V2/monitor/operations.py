@@ -33,6 +33,13 @@ NAMES = dict(net_connect="地图建立连接", net_retry1="地图重新连接 1"
              map_fast="申请解码内存", map_fast_free="归还解码内存", map_ppa="注册地图加速",
              map_scale="硬件缩放预览", map_ppa_fail="硬件拼接回退", map_ppa_free="释放地图加速",
              map_sheet_hit="复用拖动画布", map_canvas="申请地图画布", map_pack="拼接地图瓦片", map_sheet="启用拖动画布",
+             map_l1="已解码命中", map_needed="可见底图需求", map_local_tile="本地底图解码",
+             map_local_label="本地注记合成", map_local_full="本地整屏命中",
+             map_local_bases="查询本地底图", map_local_labels="查询本地注记",
+             map_l2_hit="待写缓存命中", map_tf_read="读取瓦片包", map_tf_batch="批量回写",
+             map_tf_sync="同步文件", map_tf_queue="待写占用", map_tf_count="队列数量采样",
+             map_tf_peak="待写峰值", map_tf_khz="TF 协商频率", map_tf_pause="写卡让出",
+             map_tf_drop="清退未写缓存", map_tf_skip="内存保护跳过",
              map_peak="地图缓冲峰值", map_left="地图缓冲未归还",
              map_marker="更新定位标记", map_hit="复用地图瓦片", map_pan="拖动地图", map_pinch="双指缩放", map_follow="回到定位",
              gps_restore="恢复上次位置", gps_save="保存定位", gps_status="定位状态变化",
@@ -94,6 +101,11 @@ def validate(row):
         raise ValueError("回收检查缺少资源数")
 
 
+MEASURED = ("cva_blend","map_peak","net_lane1","net_lane2","net_lane3",
+            "map_l1","map_needed","map_l2_hit","map_tf_read","map_tf_batch","map_tf_khz",
+            "map_tf_queue","map_tf_count","map_tf_peak")
+
+
 class History:
     def __init__(self, path):
         self.db = sqlite3.connect(path)
@@ -142,7 +154,8 @@ class History:
                 sql += f" AND {key}=?"
                 params.append(value)
         if failed:
-            sql += " AND (result<>0 OR (remaining>0 AND action NOT IN ('cva_blend','map_peak','net_lane1','net_lane2','net_lane3')))"
+            sql += " AND (result<>0 OR (remaining>0 AND action NOT IN ("+",".join("?" for _ in MEASURED)+")))"
+            params.extend(MEASURED)
         if recent:
             sql = "SELECT * FROM (" + sql + " ORDER BY seq DESC LIMIT 200)"
         order = " ORDER BY start DESC,seq DESC" if newest else " ORDER BY start,seq"
@@ -150,7 +163,15 @@ class History:
 
 
 def result_label(row):
-    if row["action"] in ("net_lane1","net_lane2","net_lane3") and not row["result"]:
+    action=row["action"]
+    if not row["result"]:
+        n=row["remaining"]
+        if action=="map_tf_khz": return f"{n/1000:g} MHz"
+        if action in ("map_l1","map_needed","map_tf_count"): return f"{n} 张"
+        if action in ("map_l2_hit","map_tf_queue","map_tf_peak","map_tf_drop","map_tf_skip"): return f"{n:,} B"
+        if action=="map_tf_read" and not n: return "未命中"
+        if action=="map_tf_batch" and not n: return "已让出"
+    if action in ("net_lane1","net_lane2","net_lane3","map_tf_read","map_tf_batch") and not row["result"]:
         size=row["remaining"]
         dt=row["end"]-row["start"]
         return f"{size:,} B · {size*1e6/1024/dt:.1f} KiB/s" if dt else f"{size:,} B"
@@ -332,7 +353,7 @@ def launch():
                     break
                 r = current
                 count += 1
-                residual = -1 if r["action"] in ("cva_blend","map_peak","net_lane1","net_lane2","net_lane3") else r["remaining"]
+                residual = -1 if r["action"] in MEASURED else r["remaining"]
                 tag = "fail" if r["result"] or residual>0 else "audit" if residual==0 else ""
                 last = table.insert("", "end", tags=(tag,), values=(
                     "%.3f"%(r["start"]/1e6), r["id"], r["parent"] or "—", r["app"], r["module"],

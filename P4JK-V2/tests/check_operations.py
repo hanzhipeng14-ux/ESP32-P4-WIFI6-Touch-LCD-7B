@@ -79,6 +79,26 @@ class Operations(unittest.TestCase):
                          ["旧版未统计","无可见变化","改变 10,368 像素"])
         self.assertFalse(list(self.h.events(session,failed=True)))
 
+    def test_tf_metrics(self):
+        from map_compare import summarize
+        db=self.h.db
+        db.execute("CREATE TABLE samples(boot TEXT,uptime INTEGER,seq INTEGER,payload TEXT)")
+        boot="0000000000000001"
+        db.execute("INSERT INTO samples VALUES(?,1,1,?)",
+                   (boot,json.dumps(dict(firmware="test",image="abc",uptime=1))))
+        events=[("map_l1",8),("map_needed",16),("map_tf_read",0),("map_tf_read",4096),
+                ("map_tf_batch",65536),("map_tf_sync",-1),("map_tf_khz",40000),
+                ("map_tf_queue",4000000),("map_l2_hit",512),("map_tf_count",32)]
+        self.h.ingest([line(i,app="map",module="storage",action=a,remaining=n,start=i*10000,end=i*10000+2000)
+                       for i,(a,n) in enumerate(events,1)])
+        session=self.h.sessions()[0]
+        self.assertFalse(list(self.h.events(session,failed=True)))
+        text=" ".join(summarize(db,boot))
+        for expected in ("8/16","1/3","1/2","40 MHz","4000000 B","P95 2.00 ms","32000.0 KiB/s"):
+            self.assertIn(expected,text)
+        self.h.ingest([line(11,app="map",module="storage",action="map_tf_read",result=264,remaining=0)])
+        self.assertEqual(len(list(self.h.events(session,failed=True))),1)
+
     def test_map_prefetch_report(self):
         from map_compare import summarize
         db = self.h.db
