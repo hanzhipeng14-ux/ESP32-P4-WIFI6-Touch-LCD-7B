@@ -162,31 +162,24 @@ bool mount(lv_obj_t *page, const Desktop &hooks)
     constexpr const char *titles[] = {"C0","C1","RAM","DMA","PSRAM"};
     for (int i=0;i<6;++i) {
         const int w=left[i+1]-left[i]-8;
-        auto *pill=box(strip,left[i],6,w,31,0x10213d,16);
-        if (!pill) return false;
-        lv_obj_set_style_bg_grad_dir(pill,LV_GRAD_DIR_VER,0);
-        lv_obj_set_style_bg_grad_color(pill,lv_color_hex(0x071127),0);
-        lv_obj_set_style_border_width(pill,1,0);
-        lv_obj_set_style_border_color(pill,lv_color_hex(0x20496b),0);
+        const int x=left[i]+1;
         if (i==5) {
-            ui.hz=label(pill,54,4,"--Hz",Face::Status,0x99efff);
+            ui.hz=label(strip,x+54,11,"--Hz",Face::Status,0x99efff);
             if (!ui.hz) return false;
             for (int j=0;j<6;++j) {
-                ui.pulse[j]=box(pill,14+5*j,14,3,2,0x5dd6ff,1);
+                ui.pulse[j]=box(strip,x+14+5*j,21,3,2,0x5dd6ff,1);
                 if (!ui.pulse[j]) return false;
             }
             continue;
         }
-        auto *name=label(pill,8,6,titles[i],Face::Status,colors[i]);
-        ui.value[i]=label(pill,w-48,4,"--",Face::Status);
-        auto *track=box(pill,w-82,12,34,5,0x26344e,3);
-        ui.bar[i]=box(pill,w-82,12,1,5,colors[i],3);
+        auto *name=label(strip,x+8,13,titles[i],Face::Status,colors[i]);
+        ui.value[i]=label(strip,x+w-48,11,"--",Face::Status);
+        auto *track=box(strip,x+w-82,19,34,5,0x26344e,3);
+        ui.bar[i]=box(strip,x+w-82,19,1,5,colors[i],3);
         if (!name || !ui.value[i] || !track || !ui.bar[i]) return false;
         lv_obj_set_style_text_font(name,&lv_font_montserrat_14,0);
         lv_obj_set_width(ui.value[i],39);
         lv_obj_set_style_text_align(ui.value[i],LV_TEXT_ALIGN_RIGHT,0);
-        lv_obj_set_style_shadow_width(ui.bar[i],7,0);
-        lv_obj_set_style_shadow_opa(ui.bar[i],LV_OPA_50,0);
         hide(ui.bar[i],true);
     }
     ui.signal[0]=box(strip,839,27,5,5,0xffffff,3);
@@ -264,7 +257,6 @@ void draw(const Sample &sample,const wifi::View &radio)
         if (v) lv_obj_set_width(ui.bar[i],(34*v+999)/1000);
         const auto color=lv_color_hex(v>950 ? 0xff5661 : v>800 ? 0xff913d : colors[i]);
         lv_obj_set_style_bg_color(ui.bar[i],color,0);
-        lv_obj_set_style_shadow_color(ui.bar[i],color,0);
         lv_obj_set_style_text_color(ui.value[i],color,0);
     }
     ui.initialized=true;
@@ -287,7 +279,7 @@ void draw(const Sample &sample,const wifi::View &radio)
     for (unsigned i=0;i<6;++i) {
         const int height = hz>0 ? wave[(ui.tick+i)%6] : 2;
         lv_obj_set_height(ui.pulse[i],height);
-        lv_obj_set_y(ui.pulse[i],14-height/2);
+        lv_obj_set_y(ui.pulse[i],21-height/2);
     }
     ++ui.tick;
 }
