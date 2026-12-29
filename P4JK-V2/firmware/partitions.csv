@@ -2,4 +2,5 @@
 # Name,    Type, SubType,  Offset,    Size,    Flags
 nvs,       data, nvs,      0x9000,    0x6000,
 phy_init,  data, phy,      0xf000,    0x1000,
-factory,   app,  factory,  0x100000,  4M,
+factory,   app,  factory,  0x100000,  10M,
+# Leave 0xB00000..0x1FFFFFF unallocated for expansion, recovery, assets and spare space.

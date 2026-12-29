@@ -14,6 +14,8 @@ import esptool
 ROOT = Path(__file__).resolve().parents[1]
 PORT = "COM6"
 APP = 0x100000
+APP_SIZE = 10 * 1024 * 1024
+TABLE_SHA256 = "54a45b004c6894076e5086898eeb676727a5bb7aedfee476a042a8ff604388f4"
 
 
 class Tee:
@@ -33,11 +35,11 @@ def validate(folder):
     if not (folder / "任务已完成").is_file() or (folder / "任务失败").exists():
         raise RuntimeError("Build did not finish successfully")
     table = (folder / "partition-table.bin").read_bytes()
-    # Only accept the verified 4 MiB factory layout. OTA layouts need a different updater.
-    if hashlib.sha256(table).hexdigest() != "be643bb24c664287dbfb601c4b0b747c00082a6cef9f34c04d628c3e0dbcc143":
-        raise RuntimeError("Unexpected partition layout")
+    # Only accept the verified 10 MiB factory layout. OTA layouts need a different updater.
+    if hashlib.sha256(table).hexdigest() != TABLE_SHA256:
+        raise RuntimeError("Expected the 10 MiB factory layout. Rebuild before flashing.")
     data = (folder / "p4jk_v2.bin").read_bytes()
-    if not 288 <= len(data) <= 0x400000 or data[:1] != b"\xe9" or data[12:14] != b"\x12\x00":
+    if not 288 <= len(data) <= APP_SIZE or data[:1] != b"\xe9" or data[12:14] != b"\x12\x00":
         raise RuntimeError("Invalid ESP32-P4 image or size")
     if data[80:112].split(b"\0")[0] != b"p4jk_v2" or data[23] != 1 or hashlib.sha256(data[:-32]).digest() != data[-32:]:
         raise RuntimeError("Invalid project name or image digest")
@@ -82,7 +84,7 @@ def run(stamp):
         esp.change_baud(460800)
         esptool.attach_flash(esp)
         if esptool.read_flash(esp, 0x8000, len(table)) != table:
-            raise RuntimeError("Device partition table differs. Flash cancelled.")
+            raise RuntimeError("Device partition table differs from the 10 MiB layout. Flash cancelled. Separate partition migration required.")
         images = [(APP, data)]
         print("Writing factory application only at 0x100000")
         with timed("刷写"):

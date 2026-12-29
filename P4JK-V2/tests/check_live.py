@@ -347,6 +347,14 @@ class Live(unittest.TestCase):
         self.assertEqual(link,"c"*16)
         self.assertEqual(h.db.execute("SELECT count(*) FROM faults WHERE link_boot IS NOT NULL").fetchone()[0],1)
 
+    def test_factory_capacity_from_device(self):
+        for mib in (4,10):
+            total=mib*1024*1024
+            rows=[measured(i,flash=[4118960,total,33554432]) for i in range(1,live.WINDOW+1)]
+            metrics=live.resource_summary(rows)
+            self.assertEqual(metrics["应用分区容量"],[total,"B"])
+            self.assertAlmostEqual(metrics["应用分区占用"][0],100*4118960/total)
+
     def test_baseline_and_resume(self):
         history = History(":memory:")
         self.addCleanup(history.db.close)

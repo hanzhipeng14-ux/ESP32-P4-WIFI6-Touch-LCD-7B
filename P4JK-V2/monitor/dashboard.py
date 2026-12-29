@@ -553,7 +553,10 @@ def install(root, parent, history, path, on_events):
             lines.append(f"{k.upper():6} {used/1024:9.1f} / {total/1024:8.1f}   {used/total:7.1%}   {tail}" if total else k.upper()+"   N/A")
         lines.extend(["", *gps_summary(s).split("    ", 1)])
         numbers.set("\n".join(lines))
-        details.set(f"{s['device']}   ·   {s['firmware']}   ·   开机 {s['uptime']//1000000} 秒   ·   采样 #{s['seq']}   ·   DMA 属于 RAM，Flash 按应用分区计算")
+        used,capacity,_ = s["flash"]
+        partition = (f"应用分区 {capacity/1048576:g} MiB，剩余 {(capacity-used)/1024:,.1f} KiB"
+                     if capacity else "应用分区容量缺测")
+        details.set(f"{s['device']}   ·   {s['firmware']}   ·   开机 {s['uptime']//1000000} 秒   ·   采样 #{s['seq']}   ·   DMA 属于 RAM   ·   Flash {partition}")
 
     def poll():
         nonlocal received
