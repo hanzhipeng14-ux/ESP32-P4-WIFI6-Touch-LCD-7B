@@ -5,6 +5,7 @@
 #include "esp_app_desc.h"
 #include "esp_system.h"
 #include "esp_attr.h"
+#include "esp_cpu.h"
 #include "esp_log.h"
 #include <cstdio>
 #include <cstring>
@@ -29,6 +30,10 @@ Record previous{};
 unsigned sent, replayed;
 bool initialized, watching;
 DRAM_ATTR uint32_t ticks[2], visits[2];
+// Temporary CPU1 idle experiment. Only idle1 writes after registration.
+enum : uint32_t { off, armed, active, ready, timed_out };
+DRAM_ATTR uint32_t guard_state, first_cycle;
+constexpr uint32_t guard_cycles = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ * 200000u;
 static_assert(__atomic_always_lock_free(sizeof(uint32_t), nullptr));
 
 // Each counter has one writer. No locks, allocation, time calls or logging here.
@@ -39,7 +44,26 @@ inline __attribute__((always_inline)) void bump(uint32_t *p)
 void IRAM_ATTR tick0() { bump(&ticks[0]); }
 void IRAM_ATTR tick1() { bump(&ticks[1]); }
 bool IRAM_ATTR idle0() { bump(&visits[0]); return true; }
-bool IRAM_ATTR idle1() { bump(&visits[1]); return true; }
+bool IRAM_ATTR idle1()
+{
+    bump(&visits[1]);
+    const auto state = __atomic_load_n(&guard_state,__ATOMIC_ACQUIRE);
+    if (state != armed && state != active) return true;
+    const uint32_t now = esp_cpu_get_cycle_count();
+    if (state == armed) {
+        first_cycle = now;
+        __atomic_store_n(&guard_state,active,__ATOMIC_RELEASE);
+    }
+    // Unsigned subtraction also works across a cycle-counter wrap.
+    if (now - first_cycle >= guard_cycles)
+        __atomic_store_n(&guard_state,timed_out,__ATOMIC_RELEASE);
+    else if (__atomic_load_n(&ticks[0],__ATOMIC_RELAXED) >= 5 &&
+             __atomic_load_n(&ticks[1],__ATOMIC_RELAXED) >= 5)
+        __atomic_store_n(&guard_state,ready,__ATOMIC_RELEASE);
+    else
+        return false; // Skip only this idle wait. Interrupts stay enabled.
+    return true;
+}
 constexpr esp_freertos_tick_cb_t tick_fn[] = {tick0,tick1};
 constexpr esp_freertos_idle_cb_t idle_fn[] = {idle0,idle1};
 
@@ -66,6 +90,8 @@ void begin()
     for (unsigned core = 0; core < 2; ++core) {
         if (esp_register_freertos_tick_hook_for_cpu(tick_fn[core],core) == ESP_OK)
             retained.mask |= 1u << core;
+        if (core == 1 && retained.mask == 7)
+            __atomic_store_n(&guard_state,armed,__ATOMIC_RELEASE);
         if (esp_register_freertos_idle_hook_for_cpu(idle_fn[core],core) == ESP_OK)
             retained.mask |= 4u << core;
     }
@@ -100,6 +126,13 @@ void sample(int64_t now, const uint32_t *idle)
     }
     ++retained.count;
     __atomic_store_n(&retained.seal,checksum(retained),__ATOMIC_RELEASE);
+    if (retained.count == 2 && retained.mask == 15) {
+        const auto state = __atomic_load_n(&guard_state,__ATOMIC_ACQUIRE);
+        ESP_LOGI("probe","CPU1 WFI guard: %s, ticks=%u/%u",
+                 state == ready ? "ready" : state == timed_out ? "timeout" :
+                 state == active ? "active" : "no idle entry",
+                 unsigned(p.ticks[0]),unsigned(p.ticks[1]));
+    }
     if (retained.count == limit) stop();
 }
 
