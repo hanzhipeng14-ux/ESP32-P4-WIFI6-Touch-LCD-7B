@@ -24,6 +24,11 @@ struct View {
 esp_err_t start(Resources &);
 esp_err_t stop();
 View view();
+#ifndef P4_SIM
+bool claim_fonts(uint32_t epoch);
+void release_fonts();
+uint32_t font_epoch();
+#endif
 bool claim_files();
 void release_files();
 esp_err_t request(Action action, uint32_t parent=0);

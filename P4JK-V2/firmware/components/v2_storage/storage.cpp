@@ -41,7 +41,8 @@ void stage(FormatStep step)
     status.step=step;
     ++status.revision;
 }
-bool enabled, files_held;
+bool enabled, files_held, fonts_held;
+uint32_t epoch=1;
 trace::Operation pending{};
 
 void finish(View result, esp_err_t err)
@@ -57,6 +58,9 @@ void finish(View result, esp_err_t err)
         result.step=status.step;
     }
     result.revision=status.revision+1;
+    if (status.state==State::Mounting || status.state==State::Formatting ||
+        status.state==State::Ejecting || status.state==State::Cleaning ||
+        (status.state==State::Reading && result.state==State::ReadFailed)) ++epoch;
     status=result;
 }
 
@@ -197,7 +201,7 @@ esp_err_t schedule(Action action,uint32_t parent,bool shutdown,uint32_t revision
         const bool destructive=action==Action::Format || action==Action::Clean;
         const bool allowed=destructive ? parent && before.state==State::Ready && before.revision==revision :
                            action==Action::Mount ? can_mount : before.attached();
-        if (!files_held && (enabled || shutdown) && allowed) {
+        if (!fonts_held && !files_held && (enabled || shutdown) && allowed) {
             if (action==Action::Format) {
                 started_ms=now_ms();
                 status.step=FormatStep::FormatAndMount;
@@ -235,10 +239,22 @@ View view()
     if (snapshot.state==State::Formatting) snapshot.elapsed_s=(now_ms()-started_ms)/1000;
     return snapshot;
 }
+#ifndef P4_SIM
+uint32_t font_epoch() { Guard guard; return epoch; }
+bool claim_fonts(uint32_t expected)
+{
+    Guard guard;
+    if (!enabled || files_held || fonts_held || epoch!=expected || status.state!=State::Ready)
+        return false;
+    fonts_held=true;
+    return true;
+}
+void release_fonts() { Guard guard; fonts_held=false; }
+#endif
 bool claim_files()
 {
     Guard guard;
-    if (!enabled || files_held || status.state!=State::Ready) return false;
+    if (!enabled || fonts_held || files_held || status.state!=State::Ready) return false;
     files_held=true;
     ++status.revision;
     return true;
@@ -247,6 +263,7 @@ void release_files()
 {
     Guard guard;
     files_held=false;
+    ++epoch;
     ++status.revision;
 }
 esp_err_t request(Action action,uint32_t parent)
@@ -278,7 +295,7 @@ esp_err_t stop()
 {
     {
         Guard guard;
-        if (files_held) return ESP_ERR_INVALID_STATE;
+        if (files_held || fonts_held) return ESP_ERR_INVALID_STATE;
         enabled=false;
     }
 #ifndef P4_SIM

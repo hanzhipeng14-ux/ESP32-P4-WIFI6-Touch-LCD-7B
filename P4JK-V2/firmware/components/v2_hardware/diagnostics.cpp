@@ -1,3 +1,6 @@
+#ifndef P4_SIM
+#include "v2_fonts.hpp"
+#endif
 #include "v2_diagnostics.hpp"
 #include "gesture.hpp"
 #include <atomic>
@@ -178,6 +181,9 @@ void refresh_bar()
 
 void draw(lv_timer_t *)
 {
+#ifndef P4_SIM
+    fonts::poll();
+#endif
     const auto s=channel.read();
     const auto radio=wifi::view(0);
     const auto local=local_clock();

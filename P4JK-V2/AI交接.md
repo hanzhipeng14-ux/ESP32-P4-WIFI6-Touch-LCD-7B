@@ -1,5 +1,7 @@
 # P4JK-V2 开发交接
 
+2026-12-29 14:02 · 07.01 固件字体。v2_fonts 的 face/poll 与后台 font_load 按需加载 TF /fonts/chinese.ttf、chinese_bold.ttf、number.ttf、english.ttf（TrueType 轮廓，需另放字体）。storage.cpp 互斥读卡，关闭文件服务后重载。launcher.cpp、diagnostics.cpp、wifi_page.cpp、tf_page.cpp 接入，桌面标题覆盖原图文字；密集行 16px，保留内置回退。字形缓存上限 256 KiB PSRAM，最多 768 项，满后新字回退；临时任务栈 12 KiB，解码临时开销另计。六个 C++ 文件 P4 -fsyntax-only 与 check_source 通过。按要求跳过模拟，未完整构建、刷写、实测，需核对分区余量、缺卡、坏字体、热换、显示和资源释放。
+
 12-29 11:12 · 用户确认 128 GB 旧版格式化完成，启动 91ff78621967f507 的 tf_dirs、tf_capacity、tf_scan 及随后 list 均成功。无完整 tf_mkfs 耗时。新版仅在明确格式化 ≥32 GiB 卡时指定 32 KiB 簇，增加分阶段计时，120 秒提醒不终止。PC 模拟验证 output/sim-20261229-111145-991 已通过，格式化中及完成页截图已生成，未编译刷写 P4、未验新版实卡速度。
 
 12-29 10:42 · f63692f 后正在验证 TF 文件服务、UTF-8 和 TF 40 MHz 上限改动。PC 验证见 output/sim-20261229-104200-419，成功后运行 output/files-时间戳 回环测试。12-29 10:44 · output/sim-20261229-104200-419 和 output/files-20261229-104221-193848 均通过。已验证模拟器、回环中文文件传输、断传回退、Edge 动态目录和关闭。Edge 管道警告未阻断测试。P4 未编译刷写，旧 bin 不含新功能。未编译刷写 P4，待验证卡速、WiFi 并发、中文读写和资源回收。
