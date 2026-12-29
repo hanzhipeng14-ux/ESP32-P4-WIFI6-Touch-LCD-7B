@@ -255,9 +255,25 @@ class Store:
         now = time.monotonic()
         header = re.search(rb"Guru Meditation Error:\s*Core\s+([01])\s+panic'ed\s*\(([^)\r\n]{1,160})\)", raw)
         abort = re.search(rb"abort\(\) was called at PC (0x[0-9a-fA-F]{1,8}) on core ([01])\b", raw)
-        if header or abort:
-            core = int(header[1] if header else abort[2])
-            reason = "程序异常" if header else "abort " + abort[1].decode()
+        dump = re.search(rb"Core\s+([01]) register dump:", raw)
+        special = None
+        if b"assert failed:" in raw:
+            special = "断言失败"
+            site = re.search(rb"([A-Za-z0-9_.-]{1,64}\.(?:c|cpp|h|hpp)):(\d{1,6})\b", raw.split(b"assert failed:",1)[1])
+            if site:
+                special += " " + site[0].decode("ascii")
+        elif b"A stack overflow in task " in raw:
+            special = "任务栈溢出"
+            task = raw.split(b"A stack overflow in task ",1)[1].split(b" ",1)[0]
+            if task in (b"map_load",b"map_decode",b"tdt_http",b"lvgl",b"main"):
+                special += " " + task.decode("ascii")
+        elif b"CORRUPT HEAP:" in raw:
+            special = "堆损坏"
+        elif dump and not (self.panic_id and now-self.panic_time < PANIC_WINDOW):
+            special = "仅收到寄存器转储"
+        if header or abort or special:
+            core = int(header[1] if header else abort[2]) if header or abort else None
+            reason = "程序异常" if header else "abort " + abort[1].decode() if abort else special
             category = header[2].lower() if header else b""
             for token, label in ((b"interrupt wdt", "中断看门狗"), (b"task wdt", "任务看门狗"),
                                  (b"stack overflow", "栈溢出"), (b"stack protection", "栈溢出"),
@@ -283,7 +299,8 @@ class Store:
             self.latest = None
             self.dump_core = core
             self.wdt_id = None
-            return
+            if not dump:
+                return
         wdt_header = re.search(rb"Task watchdog got triggered\.", raw)
         wdt_task = re.search(rb" - ([\w.-]{1,32}) \(CPU ([01](?:/1)?)\)", raw)
         if wdt_header:
@@ -312,16 +329,26 @@ class Store:
                                     (", ".join(x for x in (old, item) if x), self.wdt_id))
             return
         if self.panic_id is not None and now-self.panic_time < PANIC_WINDOW:
-            dump = re.search(rb"Core\s+([01]) register dump:", raw)
             if dump:
                 self.dump_core = int(dump[1])
+                if self.panic_key[0] is None:
+                    with self.db:
+                        self.db.execute("UPDATE faults SET core=? WHERE event_id=? AND core IS NULL",
+                                        (self.dump_core,self.panic_id))
             regs = re.search(rb"MEPC\s*:\s*(0x[\da-fA-F]{8})\s+RA\s*:\s*(0x[\da-fA-F]{8})"
                              rb"\s+SP\s*:\s*(0x[\da-fA-F]{8})\b", raw)
             if regs:
                 values = "  ".join(f"{k}={v.decode()}" for k,v in zip(("MEPC","RA","SP"),regs.groups()))
                 with self.db:
-                    self.db.execute("UPDATE faults SET registers=? WHERE event_id=? AND core=? AND registers IS NULL",
+                    self.db.execute("UPDATE faults SET registers=? WHERE event_id=? AND core IS ? AND registers IS NULL",
                                     (values,self.panic_id,self.dump_core))
+
+            cause = re.search(rb"MCAUSE\s*:\s*(0x[\da-fA-F]{8})\s+MTVAL\s*:\s*(0x[\da-fA-F]{8})\b", raw)
+            if cause:
+                text = "MCAUSE={} MTVAL={}".format(*(x.decode() for x in cause.groups()))
+                with self.db:
+                    self.db.execute("UPDATE faults SET detail=? WHERE event_id=? AND core IS ? AND detail IS NULL",
+                                    (text,self.panic_id,self.dump_core))
 
     def collect(self, s, received):
         profile,label = condition(s)
@@ -485,7 +512,15 @@ class Store:
         if marker not in raw:
             self.capture(raw)
             return None
-        obj = json.loads(raw.split(marker,1)[1])
+        prefix, payload = raw.split(marker,1)
+        if prefix:
+            self.capture(prefix)
+        try:
+            obj = json.loads(payload)
+        except (ValueError, RecursionError):
+            # A panic can interrupt a UART frame before its terminating newline.
+            self.capture(payload)
+            raise
         if not isinstance(obj,dict):
             raise ValueError("invalid record")
         if obj.get("type") == "boot_cpu":

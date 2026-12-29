@@ -236,6 +236,31 @@ class Live(unittest.TestCase):
         abort = h.db.execute("SELECT core,reason FROM faults ORDER BY rowid DESC LIMIT 1").fetchone()
         self.assertEqual(tuple(abort),(0,"abort 0x40012345"))
 
+    def test_map_panic_interrupted_frame(self):
+        h = History(":memory:")
+        self.addCleanup(h.db.close)
+        store = live.Store(h)
+        with self.assertRaises(ValueError):
+            store.accept(b'@P4JK {"v":1,Guru Meditation Error: Core 0 panic\'ed (Load access fault)')
+        store.accept(b"MEPC : 0x40001234 RA : 0x40012000 SP : 0x40010000")
+        store.accept(b"MCAUSE : 0x00000005 MTVAL : 0x00000004")
+        row, = h.db.execute("SELECT * FROM faults")
+        self.assertIn("MEPC=0x40001234",row["registers"])
+        self.assertIn("MTVAL=0x00000004",row["detail"])
+        for line,reason in [(b"assert failed: fn /private/heap.c:42 (secret)", "断言失败 heap.c:42"),
+                            (b"***ERROR*** A stack overflow in task map_decode has been detected.", "任务栈溢出 map_decode"),
+                            (b"CORRUPT HEAP: secret","堆损坏"),
+                            (b"Core 1 register dump:", "仅收到寄存器转储")]:
+            store.reset_capture()
+            store.accept(line)
+            store.accept(b"Core 1 register dump:")
+            store.accept(b"MEPC : 0x40001234 RA : 0x40012000 SP : 0x40010000")
+            row = h.db.execute("SELECT * FROM faults ORDER BY rowid DESC LIMIT 1").fetchone()
+            self.assertEqual(row["reason"],reason)
+            self.assertIsNone(row["boot"])
+            self.assertIn("MEPC=0x40001234",row["registers"])
+        self.assertEqual(h.db.execute("SELECT count(*) FROM faults").fetchone()[0],5)
+
     def test_panic_boundaries(self):
         h = History(":memory:")
         self.addCleanup(h.db.close)
