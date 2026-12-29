@@ -1,4 +1,5 @@
 #include "v2_statusbar.hpp"
+#include "v2_storage.hpp"
 #include <cstdio>
 #include <cstring>
 
@@ -7,7 +8,11 @@ namespace {
 constexpr uint32_t colors[] = {0x4fe8ff,0xffcc45,0x54edb2,0xffa659,0xc59aff};
 struct Bar {
     lv_obj_t *root, *small, *value[5], *bar[5], *hz, *pulse[6];
-    lv_obj_t *com, *signal[4];
+    lv_obj_t *com, *com_text, *signal[4], *tf, *slash;
+    lv_timer_t *lamp;
+    uint32_t last_read{},last_write{},last_error{},phase{},tint{};
+    unsigned light{};
+    bool reading{},writing{},error{};
     const lv_font_t *font;
     Navigate navigate;
     Refresh update;
@@ -64,16 +69,67 @@ bool target(int x,int width,bool wifi)
     return lv_obj_add_event_cb(hit,click,LV_EVENT_CLICKED,wifi ? ui.root : nullptr)!=nullptr;
 }
 
+enum Light : unsigned { Offline, Idle, Read, Write, Mixed, Format, Error };
+constexpr Light indicator(storage::State state,bool read,bool write,bool error)
+{
+    using S=storage::State;
+    if (state==S::Offline || state==S::MountFailed || state==S::Ejecting) return Offline;
+    if (state==S::ReadFailed || state==S::CleanupFailed || error) return Error;
+    if (state==S::Formatting) return Format;
+    if (read || write) return read?(write?Mixed:Read):Write;
+    return state==S::Mounting?Offline:Idle;
+}
+using CardState=storage::State;
+static_assert(indicator(CardState::Ready,false,false,false)==Idle);
+static_assert(indicator(CardState::Ready,true,false,false)==Read);
+static_assert(indicator(CardState::Ready,false,true,false)==Write);
+static_assert(indicator(CardState::Ready,true,true,false)==Mixed);
+static_assert(indicator(CardState::Formatting,true,true,false)==Format);
+static_assert(indicator(CardState::Ready,true,false,true)==Error);
+static_assert(indicator(CardState::Offline,true,true,false)==Offline);
+
+void update_lamp(lv_timer_t *)
+{
+    const auto a=storage::take_activity();
+    const auto now=lv_tick_get();
+    const auto hold=[now](bool event,bool &lit,uint32_t &last,uint32_t duration) {
+        if (event) { last=now; lit=true; }
+        else if (lit && now-last>=duration) lit=false;
+    };
+    hold(a.read,ui.reading,ui.last_read,150);
+    hold(a.write,ui.writing,ui.last_write,150);
+    hold(a.error,ui.error,ui.last_error,1500);
+    if (a.state==CardState::Offline || a.state==CardState::MountFailed)
+        ui.reading=ui.writing=ui.error=false;
+    if (!visible()) return;
+    const auto light=indicator(a.state,ui.reading,ui.writing,ui.error);
+    if (light!=ui.light) {
+        ui.light=light;
+        ui.phase=now;
+        if (light==Offline) lv_obj_remove_flag(ui.slash,LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(ui.slash,LV_OBJ_FLAG_HIDDEN);
+    }
+    constexpr uint32_t bright[]={0x8693aa,0x26976a,0x32dcff,0xff942e,0xd08aff,0xffdc45,0xff4054};
+    constexpr uint32_t dim[]={0x8693aa,0x26976a,0x176485,0x914013,0x673d96,0x936f13,0x8a1829};
+    const auto tint=((now-ui.phase)/150)%2?dim[light]:bright[light];
+    if (tint!=ui.tint) {
+        ui.tint=tint;
+        lv_obj_set_style_text_color(ui.tf,lv_color_hex(tint),0);
+    }
+}
+
 bool build()
 {
     auto *strip=ui.root;
     ui.small=label(strip,961,11,"--:--",ui.font);
     ui.com=box(strip,899,17,8,8,0x64748b,4);
-    if (!ui.small || !ui.com ||
-        !label(strip,913,13,"COM",&lv_font_montserrat_14) ||
-        !label(strip,868,13,LV_SYMBOL_SD_CARD,&lv_font_montserrat_14,0x8693aa) ||
+    ui.com_text=label(strip,913,13,"COM",&lv_font_montserrat_14);
+    ui.tf=label(strip,868,13,LV_SYMBOL_SD_CARD,&lv_font_montserrat_14,0x8693aa);
+    if (!ui.small || !ui.com || !ui.com_text || !ui.tf ||
         !box(strip,0,height-1,1024,1,0x172034,0)) return false;
-    auto *slash=lv_line_create(strip);
+    lv_obj_add_flag(ui.com,LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(ui.com_text,LV_OBJ_FLAG_HIDDEN);
+    auto *slash=ui.slash=lv_line_create(strip);
     if (!slash) return false;
     static const lv_point_precise_t points[]={{867,29},{882,13}};
     lv_line_set_points(slash,points,2);
@@ -133,6 +189,8 @@ bool mount(lv_display_t *display,const lv_font_t *font,Navigate go,Refresh updat
     lv_mem_monitor(&before);
     ui.root=box(lv_display_get_layer_top(display),0,0,1024,height,0x050a19,0);
     if (ui.root && build()) {
+        ui.lamp=lv_timer_create(update_lamp,50,nullptr);
+        update_lamp(nullptr);
         refresh();
         lv_mem_monitor_t after{};
         lv_mem_monitor(&after);
@@ -148,6 +206,7 @@ bool mount(lv_display_t *display,const lv_font_t *font,Navigate go,Refresh updat
 
 void detach()
 {
+    if (ui.lamp) lv_timer_delete(ui.lamp);
     if (ui.root) lv_obj_delete(ui.root);
     ui={};
 }
@@ -164,6 +223,7 @@ void show()
 void draw(const Sample &sample,const wifi::View &radio,int hz_tenths,const std::tm *local)
 {
     if (!visible()) return;
+    if (!ui.lamp) update_lamp(nullptr);
     char buf[32];
     if (local) {
         std::snprintf(buf,sizeof(buf),"%02d:%02d",local->tm_hour,local->tm_min);
@@ -204,8 +264,14 @@ void draw(const Sample &sample,const wifi::View &radio,int hz_tenths,const std::
     }
     if (ui.mode!=sample.com_mode) {
         ui.mode=sample.com_mode;
-        lv_obj_set_style_bg_color(ui.com,lv_color_hex(sample.com_mode==2 ? 0x22d3ee :
-            sample.com_mode ? 0x22c55e : 0x64748b),0);
+        if (sample.com_mode) {
+            lv_obj_set_style_bg_color(ui.com,lv_color_hex(sample.com_mode==2?0x22d3ee:0x22c55e),0);
+            lv_obj_remove_flag(ui.com,LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(ui.com_text,LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(ui.com,LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(ui.com_text,LV_OBJ_FLAG_HIDDEN);
+        }
     }
     if (hz_tenths<0) set(ui.hz,"--Hz");
     else {

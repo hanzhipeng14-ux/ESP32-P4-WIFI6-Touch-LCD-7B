@@ -5,6 +5,8 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+enum { TF_READ=1, TF_WRITE=2, TF_ERROR=4 };
+unsigned tf_take_activity(void);
 // Single worker owns the card, VFS registration and power handle.
 esp_err_t tf_mount(unsigned *width, unsigned *khz);
 esp_err_t tf_capacity(uint64_t *total, uint64_t *available);

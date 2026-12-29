@@ -232,6 +232,17 @@ esp_err_t schedule(Action action,uint32_t parent,bool shutdown,uint32_t revision
 }
 }
 
+Activity take_activity()
+{
+    State state;
+    { Guard guard; state=status.state; }
+#ifdef P4_SIM
+    return {state,false,false,false};
+#else
+    const unsigned bits=tf_take_activity();
+    return {state,bool(bits&TF_READ),bool(bits&TF_WRITE),bool(bits&TF_ERROR)};
+#endif
+}
 View view()
 {
     Guard guard;

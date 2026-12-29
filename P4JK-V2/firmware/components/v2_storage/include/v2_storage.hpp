@@ -24,6 +24,9 @@ struct View {
 esp_err_t start(Resources &);
 esp_err_t stop();
 View view();
+// Single consumer. Reading clears latched events, not in-flight transfers.
+struct Activity { State state; bool read,write,error; };
+Activity take_activity();
 #ifndef P4_SIM
 bool claim_fonts(uint32_t epoch);
 void release_fonts();

@@ -2,6 +2,8 @@
 #include "sdkconfig.h"
 #include "driver/sdmmc_host.h"
 #include "sdmmc_cmd.h"
+#include "sd_protocol_defs.h"
+#include <stdatomic.h>
 #include "sd_pwr_ctrl_by_on_chip_ldo.h"
 #include "esp_vfs_fat.h"
 #include "ff.h"
@@ -16,6 +18,37 @@
 #include <strings.h>
 
 _Static_assert(CONFIG_ESP_HOSTED_SDIO_SLOT == 1, "TF requires exclusive use of SDMMC slot 0");
+// Observe only the TF host. Never call LVGL, allocate or take the storage
+// lock here. Keep short transfers latched until the next status bar sample.
+static atomic_uint events, readers, writers;
+unsigned tf_take_activity(void)
+{
+    unsigned bits=atomic_exchange_explicit(&events,0,memory_order_relaxed);
+    if (atomic_load_explicit(&readers,memory_order_relaxed)) bits|=TF_READ;
+    if (atomic_load_explicit(&writers,memory_order_relaxed)) bits|=TF_WRITE;
+    return bits;
+}
+
+static esp_err_t tf_transaction(int slot,sdmmc_command_t *cmd)
+{
+    unsigned bit;
+    switch (cmd->opcode) {
+    case MMC_READ_BLOCK_SINGLE:
+    case MMC_READ_BLOCK_MULTIPLE: bit=TF_READ; break;
+    case MMC_WRITE_BLOCK_SINGLE:
+    case MMC_WRITE_BLOCK_MULTIPLE:
+    case MMC_ERASE: bit=TF_WRITE; break;
+    default: return sdmmc_host_do_transaction(slot,cmd);
+    }
+    atomic_uint *active=bit==TF_READ?&readers:&writers;
+    atomic_fetch_add_explicit(active,1,memory_order_relaxed);
+    esp_err_t result=sdmmc_host_do_transaction(slot,cmd);
+    if (result!=ESP_OK || cmd->error!=ESP_OK) bit|=TF_ERROR;
+    atomic_fetch_or_explicit(&events,bit,memory_order_relaxed);
+    atomic_fetch_sub_explicit(active,1,memory_order_relaxed);
+    return result;
+}
+
 static sdmmc_card_t *card;
 static const esp_vfs_fat_mount_config_t mount_options = {
     .format_if_mount_failed = false, .max_files = 3, .disk_status_check_enable = true
@@ -64,6 +97,7 @@ static esp_err_t mount_at(unsigned *width, unsigned *khz, int limit)
     if (err != ESP_OK) return err;
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
     host.slot = SDMMC_HOST_SLOT_0;
+    host.do_transaction = tf_transaction;
     host.flags = SDMMC_HOST_FLAG_1BIT | SDMMC_HOST_FLAG_4BIT | SDMMC_HOST_FLAG_DEINIT_ARG;
     host.max_freq_khz = limit;
     host.pwr_ctrl_handle = power;
