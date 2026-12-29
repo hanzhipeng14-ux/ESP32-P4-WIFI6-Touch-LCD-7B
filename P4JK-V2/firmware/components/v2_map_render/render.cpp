@@ -1,4 +1,5 @@
 #include "map_render.hpp"
+#include "driver/ppa.h"
 #include "src/draw/lv_draw_triangle.h"
 #include "src/misc/cache/instance/lv_image_cache.h"
 #include "v2_statusbar.hpp"
@@ -178,6 +179,26 @@ void View::update(const Cache &c)
 namespace {
 constexpr int stride=5*side*3;
 constexpr size_t canvas_bytes=stride*4*side;
+constexpr size_t preview_bytes=1024*556*3;
+
+esp_err_t transfer(void *client,const uint8_t *src,int sw,int sh,int sx,int sy,int w,int h,
+                   uint8_t *dst,int dw,int dh,int x,int y,float factor)
+{
+    ppa_srm_oper_config_t op{};
+    op.in.buffer=src;
+    op.in.pic_w=sw; op.in.pic_h=sh;
+    op.in.block_offset_x=sx; op.in.block_offset_y=sy;
+    op.in.block_w=w; op.in.block_h=h;
+    op.in.srm_cm=PPA_SRM_COLOR_MODE_RGB888;
+    op.out.buffer=dst;
+    op.out.buffer_size=dw*dh*3;
+    op.out.pic_w=dw; op.out.pic_h=dh;
+    op.out.block_offset_x=x; op.out.block_offset_y=y;
+    op.out.srm_cm=PPA_SRM_COLOR_MODE_RGB888;
+    op.scale_x=op.scale_y=factor;
+    op.mode=PPA_TRANS_MODE_BLOCKING;
+    return ppa_do_scale_rotate_mirror(static_cast<ppa_client_handle_t>(client),&op);
+}
 }
 
 // Only prepare a complete view, one tile per idle tick. The image is not
@@ -191,6 +212,16 @@ void View::pack(Cache &c)
             trace::Scope alloc({"map","render","map_canvas"},c.parent);
             buffer=c.memory.take(canvas_bytes);
             if (!buffer) { fallback=true; alloc.result=ESP_ERR_NO_MEM; return; }
+        }
+        if (!accelerator && !software) {
+            trace::Scope t({"map","render","map_ppa"},c.parent);
+            ppa_client_config_t cfg{};
+            cfg.oper_type=PPA_OPERATION_SRM;
+            cfg.data_burst_length=PPA_DATA_BURST_LENGTH_64;
+            ppa_client_handle_t client{};
+            t.result=ppa_register_client(&cfg,&client);
+            accelerator=client;
+            software=t.result!=ESP_OK;
         }
         left=top=0;
         for (int i=0;i<shown;++i) {
@@ -210,7 +241,16 @@ void View::pack(Cache &c)
     }
     {
         trace::Scope copy({"map","render","map_pack"},s.parent);
-        for (int row=0;row<side;++row)
+        if (!software) {
+            auto err=transfer(accelerator,s.pixels,side,side,0,0,side,side,
+                              buffer,stride/3,4*side,x,y,1.0f);
+            if (err) {
+                trace::Scope failure({"map","render","map_ppa_fail"},copy.id());
+                failure.result=err;
+                software=true;
+            }
+        }
+        if (software) for (int row=0;row<side;++row)
             memcpy(buffer+(row+y)*stride+x*3,s.pixels+row*side*3,side*3);
     }
     if (++packed!=shown) return;
@@ -245,18 +285,69 @@ bool View::covers(const Cache &c,Camera target) const
 }
 void View::prepare(Cache &c)
 {
+    restore_sheet(c);
     reset();
     if (buffer && !c.memory.room(canvas_bytes+640*1024)) c.memory.drop(buffer,canvas_bytes);
 }
-void View::preview(const Cache &c,Camera target)
+void View::restore_sheet(Cache &c)
+{
+    if (using_zoom && sheet) lv_image_set_src(sheet,&raster);
+    using_zoom=false;
+    if (!scaled) return;
+#if LV_CACHE_DEF_SIZE || LV_IMAGE_HEADER_CACHE_DEF_CNT
+    lv_image_cache_drop(&zoomed);
+#endif
+    zoomed={};
+    c.memory.drop(scaled,preview_bytes);
+}
+bool View::scale_sheet(Cache &c,int scale,int x,int y)
+{
+    if (!accelerator || software || (scale!=128 && scale!=512)) return false;
+    int sx=0,sy=0,w=raster.header.w,h=raster.header.h;
+    if (scale==512) {
+        // Crop before 2x scaling. Never allocate a 2x copy of the full sheet.
+        sx=x<0?-x/2:0;
+        sy=y<0?-y/2:0;
+        w=512; h=278;
+        if (x>0 || y>0 || sx+w>int(raster.header.w) || sy+h>int(raster.header.h)) return false;
+        x=y=0;
+    }
+    trace::Scope t({"map","render","map_scale"},c.parent);
+    if (!scaled) scaled=c.memory.take(preview_bytes);
+    if (!scaled) { software=true; t.result=ESP_ERR_NO_MEM; return false; }
+    int dw=w*scale/256,dh=h*scale/256;
+    t.result=transfer(accelerator,buffer,stride/3,4*side,sx,sy,w,h,scaled,dw,dh,0,0,scale/256.f);
+    if (t.result) { software=true; return false; }
+    if (!using_zoom || zoomed.header.w!=unsigned(dw) || zoomed.header.h!=unsigned(dh)) {
+#if LV_CACHE_DEF_SIZE || LV_IMAGE_HEADER_CACHE_DEF_CNT
+        if (using_zoom) lv_image_cache_drop(&zoomed);
+#endif
+        zoomed=raster;
+        zoomed.header.w=dw;
+        zoomed.header.h=dh;
+        zoomed.header.stride=dw*3;
+        zoomed.data_size=dw*dh*3;
+        zoomed.data=scaled;
+        lv_image_set_src(sheet,&zoomed);
+        lv_image_set_scale(sheet,256);
+        using_zoom=true;
+    }
+    lv_obj_set_pos(sheet,x,y);
+    lv_obj_invalidate(sheet);
+    return true;
+}
+void View::preview(Cache &c,Camera target)
 {
     place(target);
     const double scale=double(world(target.z))/world(c.camera.z);
     const int dx=int(std::round(std::remainder(c.camera.x-target.x,1.0)*world(target.z)));
     const int dy=int(std::round((c.camera.y-target.y)*world(target.z)));
     if (sheet) {
+        int x=512+dx+int((left-512)*scale),y=278+dy+int((top-278)*scale);
+        if (scale_sheet(c,int(scale*256),x,y)) return;
+        restore_sheet(c);
         lv_image_set_scale(sheet,int(scale*256));
-        lv_obj_set_pos(sheet,512+dx+int((left-512)*scale),278+dy+int((top-278)*scale));
+        lv_obj_set_pos(sheet,x,y);
         return;
     }
     for (int i=0;i<shown;++i) {
@@ -292,7 +383,12 @@ void View::reset()
 }
 void View::destroy(Cache &c)
 {
+    restore_sheet(c);
     reset();
+    if (accelerator) {
+        trace::Scope stop({"map","render","map_ppa_free"},c.parent);
+        stop.result=ppa_unregister_client(static_cast<ppa_client_handle_t>(accelerator));
+    }
     if (page) lv_obj_delete(page);
     c.memory.drop(buffer,canvas_bytes);
     *this={};

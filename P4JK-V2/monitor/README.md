@@ -168,3 +168,9 @@ net_ram、net_dma 低于 64、48 KiB 或 net_ram_block、net_dma_block 低于 32
 使用 python -X utf8 -B monitor/map_compare.py 810bca324a7b4895 新启动编号，分别汇总开机前 180 秒。旧镜像 85b7ae5ba6083bb9。尽量复现相同联网、预热、视野和手势，前 140 秒内结束地图再等待 30 秒。手势取与操作时间相交的整段采样窗，显示帧率含静止时间，数据可能有缺口，不等同输入延时。对照前检查设备、启动、采样模式、操作缺失和场景。最大连续块最低值是各次采样中最大可分配块的最小值，DMA 和内部 RAM 重叠。
 
 map_canvas 申请画布，map_pack 分片拼接，map_sheet 启用，map_sheet_hit 复用。map_peak、map_left 的 remaining 单位为 B，分别为本轮受管 PSRAM 缓冲申请峰值与清理后余额，在 map_free 期间发布，仅含瓦片、画布和下载解码工作区，不含 LVGL、TLS、任务栈、会话或堆管理开销。未收到不能推断为零。退出核对 close_audit 和系统堆，挂起释放不等于实例结束。
+
+### 地图内部 RAM、PPA 和 CPU1
+
+map_fast、map_fast_free 对应每批 96 KiB 内部 RAM 解压工作区，按申请时可用 RAM 和 DMA 设门槛，失败沿用 PSRAM。map_cpu1、map_cpu1_end 对应临时 CPU1 任务启动和停止交接。实际解码与合成看 vec_png、cva_png、vec_bgr、cva_blend。任务栈 8 KiB 不计入 PSRAM 缓冲峰值。任务停止交接后检查明细中 map_decode 是否退出。
+
+map_ppa、map_ppa_free 是独立 SRM 客户端注册和注销。map_pack 记录每张拼接，map_ppa_fail 为拼接回退，map_scale 为硬件缩放尝试。无事件可能是画布未就绪、裁剪越界、未触发或记录缺失。回放仍用 map_compare.py，采样窗 CPU 峰值不能替代每任务占用。

@@ -30,18 +30,12 @@ uint8_t *allocate(Cache &c,size_t size)
     }
     return p;
 }
-esp_err_t layer(Cache &c,Slot &slot,Download &net,const Key &key,uint8_t *tmp,bool label)
+esp_err_t decode(Cache &c,Slot &slot,uint8_t *tmp,size_t size,bool label)
 {
-    size_t size=0;
-    {
-        trace::Scope t({"map","download",label?"cva_get":"vec_get"},slot.parent);
-        t.result=net.get(slot.tile,label,key,tmp,input_limit,size,c.cancel,t.id());
-        if (t.result) return t.result;
-    }
     Raster raster{};
     {
         trace::Scope t({"map","decode",label?"cva_png":"vec_png"},slot.parent);
-        if (!unpack(tmp,size,tmp+input_limit,raster)) return t.result=ESP_ERR_INVALID_RESPONSE;
+        if (!unpack(tmp,size,tmp+input_limit,raster,c.memory.fast)) return t.result=ESP_ERR_INVALID_RESPONSE;
     }
     auto blend=trace::begin({"map","render",label?"cva_blend":"vec_bgr"},slot.parent);
     unsigned changed{};
@@ -50,6 +44,87 @@ esp_err_t layer(Cache &c,Slot &slot,Download &net,const Key &key,uint8_t *tmp,bo
     if (!ok) return ESP_ERR_INVALID_RESPONSE;
     if (label) slot.changed=changed;
     return ESP_OK;
+}
+
+// One outstanding job. The loader owns both buffers until acknowledgement,
+// even if the viewport is cancelled during decompression.
+struct Decoder {
+    Cache &cache;
+    TaskHandle_t task{},owner{};
+    Slot *slot{};
+    uint8_t *tmp{};
+    size_t size{};
+    bool label{};
+    esp_err_t result{};
+    std::atomic<bool> pending{};
+    explicit Decoder(Cache &c):cache(c) {}
+    static void loop(void *arg)
+    {
+        auto &d=*static_cast<Decoder *>(arg);
+        for (;;) {
+            ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
+            if (!d.pending.load()) continue;
+            auto target=d.owner;
+            bool stop=!d.slot;
+            if (!stop) {
+                d.result=d.cache.cancel?ESP_ERR_INVALID_STATE:
+                    decode(d.cache,*d.slot,d.tmp,d.size,d.label);
+            }
+            // Only local variables may be used after acknowledging shutdown.
+            d.pending.store(false);
+            if (stop) break;
+            xTaskNotifyGive(target);
+        }
+        vTaskDeleteWithCaps(nullptr);
+    }
+    void open(uint32_t parent)
+    {
+        trace::Scope t({"map","decode","map_cpu1"},parent);
+        owner=xTaskGetCurrentTaskHandle();
+        if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<128*1024 ||
+            xTaskCreatePinnedToCoreWithCaps(loop,"map_decode",8192,this,2,&task,1,
+                    MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)!=pdPASS) {
+            task=nullptr;
+            t.result=ESP_ERR_NO_MEM;
+        }
+    }
+    void dispatch()
+    {
+        pending.store(true);
+        xTaskNotifyGive(task);
+        do { ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(100)); } while (pending.load());
+    }
+    esp_err_t run(Slot &s,uint8_t *data,size_t n,bool overlay)
+    {
+        if (!task) return decode(cache,s,data,n,overlay);
+        slot=&s;
+        tmp=data;
+        size=n;
+        label=overlay;
+        dispatch();
+        return result;
+    }
+    void close(uint32_t parent)
+    {
+        if (!task) return;
+        trace::Scope t({"map","decode","map_cpu1_end"},parent);
+        slot=nullptr;
+        pending.store(true);
+        xTaskNotifyGive(task);
+        while (pending.load()) vTaskDelay(1);
+        task=nullptr;
+    }
+};
+esp_err_t layer(Cache &c,Slot &slot,Download &net,const Key &key,uint8_t *tmp,bool label,Decoder &decoder)
+{
+    size_t size=0;
+    {
+        trace::Scope t({"map","download",label?"cva_get":"vec_get"},slot.parent);
+        t.result=net.get(slot.tile,label,key,tmp,input_limit,size,c.cancel,t.id());
+        if (t.result) return t.result;
+    }
+    if (c.cancel) return ESP_ERR_INVALID_STATE;
+    return decoder.run(slot,tmp,size,label);
 }
 esp_err_t fetch(Cache &c,const Key &key,uint32_t parent)
 {
@@ -81,6 +156,9 @@ esp_err_t fetch(Cache &c,const Key &key,uint32_t parent)
         tmp=allocate(c,work);
         if (!tmp) { c.step=Step::Memory; return t.result=ESP_ERR_NO_MEM; }
     }
+    c.memory.acquire_fast(parent);
+    Decoder decoder(c);
+    decoder.open(parent);
     Download net{};
     esp_err_t error=ESP_OK;
     bool labels=true;
@@ -93,7 +171,7 @@ esp_err_t fetch(Cache &c,const Key &key,uint32_t parent)
             slot.pixels=allocate(c,bytes);
             if (!slot.pixels) { c.step=Step::Memory; error=t.result=alloc.result=ESP_ERR_NO_MEM; break; }
         }
-        auto e=layer(c,slot,net,key,tmp,false);
+        auto e=layer(c,slot,net,key,tmp,false,decoder);
         if (e) {
             c.memory.drop(slot.pixels,bytes);
             c.step=Step::Base;
@@ -101,11 +179,11 @@ esp_err_t fetch(Cache &c,const Key &key,uint32_t parent)
             break;
         }
         if (!c.cancel) {
-            e=layer(c,slot,net,key,tmp,true);
+            e=layer(c,slot,net,key,tmp,true,decoder);
             if (!c.cancel && (e==ESP_ERR_TIMEOUT ||
                               (e>=0x50000+500 && e<0x50000+600))) {
                 trace::Scope retry({"map","download","cva_retry"},slot.parent);
-                e=retry.result=layer(c,slot,net,key,tmp,true);
+                e=retry.result=layer(c,slot,net,key,tmp,true,decoder);
             }
             if (e) {
                 error=t.result=e;
@@ -116,9 +194,11 @@ esp_err_t fetch(Cache &c,const Key &key,uint32_t parent)
         c.ready=i+1;
         vTaskDelay(1);
     }
+    decoder.close(parent);
     {
         trace::Scope t({"map","cache","map_tmp_free"},parent);
         c.memory.drop(tmp,work);
+        c.memory.release_fast(parent);
     }
     if (c.cancel) return ESP_ERR_INVALID_STATE;
     if (c.ready==count) c.step=labels?Step::Complete:Step::Labels;

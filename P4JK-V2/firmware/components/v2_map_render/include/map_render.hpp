@@ -13,6 +13,12 @@ struct View {
     lv_obj_t *objects[limit]{};
     const char *mode="北京示例区";
     lv_obj_t *sheet{};
+    void *accelerator{};
+    uint8_t *scaled{};
+    lv_image_dsc_t zoomed{};
+    bool using_zoom{},software{};
+    bool scale_sheet(Cache &,int,int,int);
+    void restore_sheet(Cache &);
     lv_image_dsc_t raster{};
     uint8_t *buffer{};
     int packed{},left{},top{};
@@ -22,7 +28,7 @@ struct View {
     void prepare(Cache &);
     void remove_tiles();
     void reset();
-    void preview(const Cache &,Camera);
+    void preview(Cache &,Camera);
     int shown{};
     bool failed{};
     char line[152]{};

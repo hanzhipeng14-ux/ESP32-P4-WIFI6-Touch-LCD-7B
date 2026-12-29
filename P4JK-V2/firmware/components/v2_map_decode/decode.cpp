@@ -15,7 +15,7 @@ int paeth(int a,int b,int c)
     return x<=y && x<=z?a:y<=z?b:c;
 }
 }
-bool unpack(uint8_t *data,size_t size,void *scratch,Raster &r)
+bool unpack(uint8_t *data,size_t size,void *scratch,Raster &r,uint8_t *fast)
 {
     static_assert(sizeof(tinfl_decompressor)<=16*1024);
     constexpr uint8_t sig[]={137,80,78,71,13,10,26,10};
@@ -64,6 +64,8 @@ bool unpack(uint8_t *data,size_t size,void *scratch,Raster &r)
         pos+=12+n;
     }
     if (!total || !end) return false;
+    // 16 KiB inflater plus up to 256 rows of 257 bytes for indexed PNG.
+    if (fast && channels==1) scratch=fast;
     auto *state=static_cast<tinfl_decompressor *>(scratch);
     tinfl_init(state);
     r.row=static_cast<uint8_t *>(scratch)+16*1024;

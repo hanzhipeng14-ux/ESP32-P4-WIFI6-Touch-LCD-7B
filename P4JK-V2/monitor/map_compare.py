@@ -28,7 +28,8 @@ def summarize(db, boot):
         us,_,_,draw,flush,_,slow,_,_ = map(sum,zip(*(r["display"] for r in data)))
         out.append(f"{name} {len(spans)}次 {len(data)}窗 {count}帧 {count*1e6/us:.1f} FPS "
                    f"绘制 {draw/count/1000:.1f} ms 刷屏 {flush/count/1000:.1f} ms 慢帧 {slow} "
-                   f"CPU0峰值 {max(r['cpu'][0] for r in data)/10:.1f}%")
+                   f"CPU0峰值 {max(r['cpu'][0] for r in data)/10:.1f}% "
+                   f"CPU1峰值 {max(r['cpu'][1] for r in data)/10:.1f}%")
     loads=actions("map_load")
     if loads:
         out.append(f"成功加载 {len(loads)}批 中位 {median(b-a for a,b,_ in loads)/1e6:.2f} s")
@@ -36,6 +37,13 @@ def summarize(db, boot):
         data=[r[key] for r in frames if r.get("scene",[0])[0]==3]
         if data:
             out.append(f"{key} 地图场景峰值 {max(v[0] for v in data)} B 最大连续块最低值 {min(v[2] for v in data)} B")
+    for name in ("map_fast","map_fast_free","map_cpu1","map_cpu1_end","vec_png","cva_png",
+                 "vec_bgr","cva_blend","map_ppa","map_ppa_fail","map_pack","map_scale","map_ppa_free"):
+        durations=[b-a for a,b,_ in actions(name)]
+        failures=sum(1 for k,a,b,e,n in ops if k==name and e)
+        if durations or failures:
+            cost=f"{median(durations)/1000:.2f} ms" if durations else "无成功样本"
+            out.append(f"{name} 成功 {len(durations)} 失败 {failures} 中位 {cost}")
     for name in ("map_peak","map_left"):
         values=[n for _,_,n in actions(name)]
         out.append(name+" "+(str(max(values))+" B" if values else "未记录"))
