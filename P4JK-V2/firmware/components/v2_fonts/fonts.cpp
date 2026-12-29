@@ -3,6 +3,7 @@
 #include "v2_storage.hpp"
 #include "v2_trace.hpp"
 #include "esp_heap_caps.h"
+#include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "sdkconfig.h"
@@ -40,6 +41,8 @@ struct Glyph {
 };
 constexpr unsigned limit=768;
 constexpr unsigned budget=256*1024;
+// gray_raster_render alone needs 16,512 bytes on P4, plus its callers.
+constexpr unsigned worker_stack_bytes=32*1024;
 struct Cache {
     Glyph glyphs[limit];
     uint8_t pixels[budget-sizeof(Glyph)*limit];
@@ -221,6 +224,12 @@ void worker(void *)
         if (op.result!=ESP_OK && !job.count) job.absent=true;
     }
     storage::release_fonts();
+    static unsigned lowest=worker_stack_bytes;
+    const unsigned remaining=uxTaskGetStackHighWaterMark(nullptr);
+    if (remaining<lowest) {
+        lowest=remaining;
+        ESP_LOGI("v2_fonts","minimum free stack: %u bytes",lowest);
+    }
     work.store(Work::Done);
     vTaskDelete(nullptr);
 }
@@ -293,7 +302,7 @@ void poll()
     std::memcpy(job.keys,requests,queued*sizeof(Key));
     queued=0;
     work.store(Work::Loading);
-    if (xTaskCreatePinnedToCore(worker,"v2_fonts",12288,nullptr,1,nullptr,0)!=pdPASS) {
+    if (xTaskCreatePinnedToCore(worker,"v2_fonts",worker_stack_bytes,nullptr,1,nullptr,0)!=pdPASS) {
         work.store(Work::Idle);
         storage::release_fonts();
         if (!count) { clear(); dormant=true; }
