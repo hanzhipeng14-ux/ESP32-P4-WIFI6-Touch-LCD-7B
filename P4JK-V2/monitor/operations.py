@@ -15,6 +15,8 @@ NAMES = dict(net_connect="地图建立连接", net_retry1="地图重新连接 1"
              home_map="桌面打开地图", map_settings="地图设置", map_submit="提交地图配置",
              map_key_save="保存地图密钥", map_key_read="读取地图密钥", map_leave="退出地图设置",
              map_discard="放弃未保存的输入", map_open="创建地图视图", map_alloc="登记地图资源",
+             map_sheet_hit="复用拖动画布", map_canvas="申请地图画布", map_pack="拼接地图瓦片", map_sheet="启用拖动画布",
+             map_peak="地图缓冲峰值", map_left="地图缓冲未归还",
              map_marker="更新定位标记", map_hit="复用地图瓦片", map_pan="拖动地图", map_pinch="双指缩放", map_follow="回到定位",
              gps_restore="恢复上次位置", gps_save="保存定位", gps_status="定位状态变化",
              map_receiver="启动地图定位", map_position="选取定位中心", map_plan="计算可见瓦片",
@@ -123,7 +125,7 @@ class History:
                 sql += f" AND {key}=?"
                 params.append(value)
         if failed:
-            sql += " AND (result<>0 OR (remaining>0 AND action!='cva_blend'))"
+            sql += " AND (result<>0 OR (remaining>0 AND action NOT IN ('cva_blend','map_peak')))"
         if recent:
             sql = "SELECT * FROM (" + sql + " ORDER BY seq DESC LIMIT 200)"
         order = " ORDER BY start DESC,seq DESC" if newest else " ORDER BY start,seq"
@@ -131,6 +133,8 @@ class History:
 
 
 def result_label(row):
+    if row["action"] in ("map_peak","map_left"):
+        return f"{row['remaining']:,} B"
     if row["action"]=="cva_blend" and not row["result"]:
         count=row["remaining"]
         return "旧版未统计" if count<0 else f"改变 {count:,} 像素" if count else "无可见变化"
@@ -307,7 +311,7 @@ def launch():
                     break
                 r = current
                 count += 1
-                residual = -1 if r["action"]=="cva_blend" else r["remaining"]
+                residual = -1 if r["action"] in ("cva_blend","map_peak") else r["remaining"]
                 tag = "fail" if r["result"] or residual>0 else "audit" if residual==0 else ""
                 last = table.insert("", "end", tags=(tag,), values=(
                     "%.3f"%(r["start"]/1e6), r["id"], r["parent"] or "—", r["app"], r["module"],

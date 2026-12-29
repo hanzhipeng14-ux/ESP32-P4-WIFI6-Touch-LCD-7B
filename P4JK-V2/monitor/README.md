@@ -162,3 +162,9 @@ net_ram、net_dma 低于 64、48 KiB 或 net_ram_block、net_dma_block 低于 32
 
 - cva_get、cva_png、cva_blend 分别记录下载、解码和合成。仅 cva_blend 的 remaining 表示此次改变 RGB 值的像素数，-1 未统计，0 无可见变化，正值不作资源残留。该值含瓦片屏幕外部分，不能证明文字在屏幕可见。cva_retry 表示一次注记重试，按瓦片父编号关联。
 - map_marker 记录定位标记数据更新。拖动及缩放期间的位置重排并入 map_pan、map_pinch，不记录坐标和航向值。验收对照 GPS 实时状态及画面，核对失锁、重新定位和退出回收。
+
+## 地图缓冲及前后对比
+
+使用 python -X utf8 -B monitor/map_compare.py 810bca324a7b4895 新启动编号，分别汇总开机前 180 秒。旧镜像 85b7ae5ba6083bb9。尽量复现相同联网、预热、视野和手势，前 140 秒内结束地图再等待 30 秒。手势取与操作时间相交的整段采样窗，显示帧率含静止时间，数据可能有缺口，不等同输入延时。对照前检查设备、启动、采样模式、操作缺失和场景。最大连续块最低值是各次采样中最大可分配块的最小值，DMA 和内部 RAM 重叠。
+
+map_canvas 申请画布，map_pack 分片拼接，map_sheet 启用，map_sheet_hit 复用。map_peak、map_left 的 remaining 单位为 B，分别为本轮受管 PSRAM 缓冲申请峰值与清理后余额，在 map_free 期间发布，仅含瓦片、画布和下载解码工作区，不含 LVGL、TLS、任务栈、会话或堆管理开销。未收到不能推断为零。退出核对 close_audit 和系统堆，挂起释放不等于实例结束。

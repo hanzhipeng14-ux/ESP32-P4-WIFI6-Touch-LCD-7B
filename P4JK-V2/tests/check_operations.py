@@ -54,6 +54,15 @@ class Operations(unittest.TestCase):
             self.assertEqual(row["parent"],50)
             self.assertIn(expected,result_label(row))
 
+    def test_map_memory(self):
+        self.h.ingest([line(i,app="map",module="resources",action=action,remaining=n,result=e)
+                       for i,(action,n,e) in enumerate([("map_peak",3932160,0),
+                           ("map_left",0,0),("map_left",196608,259)],1)])
+        session=self.h.sessions()[0]
+        self.assertEqual([result_label(r) for r in self.h.events(session)],
+                         ["3,932,160 B","0 B","196,608 B"])
+        self.assertEqual([r["seq"] for r in self.h.events(session,failed=True)],[3])
+
     def test_label_pixels(self):
         self.h.ingest([line(i,app="map",module="render",action="cva_blend",remaining=n)
                        for i,n in enumerate((-1,0,10368),1)])

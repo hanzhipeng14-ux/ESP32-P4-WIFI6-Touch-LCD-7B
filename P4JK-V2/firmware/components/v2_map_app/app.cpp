@@ -57,7 +57,7 @@ void discard(Session &s)
 {
     if (!s.view.page && !s.timer && !s.receiver && !s.cache.slots[0].pixels) return;
     trace::Scope free({"map","cache","map_free"},s.cache.parent);
-    s.view.destroy();
+    s.view.destroy(s.cache);
     clear(s.cache);
     stop_gps(s);
     if (s.timer) { lv_timer_delete(s.timer); s.timer=nullptr; }
@@ -152,12 +152,18 @@ void tick(lv_timer_t *timer)
     }
     if (lv_tick_elaps(s.poll)>=250) { s.poll=lv_tick_get(); follow(s); }
     if (!s.nav.active && s.dirty && s.cache.done && lv_tick_elaps(s.changed)>=120) {
-        s.view.reset();
-        start(s.cache,s.target,s.force);
+        if (!s.force && s.view.covers(s.cache,s.target)) {
+            trace::Scope hit({"map","render","map_sheet_hit"},s.cache.parent);
+            s.cache.cancel=false;
+        } else {
+            s.view.prepare(s.cache);
+            start(s.cache,s.target,s.force);
+        }
         s.force=s.dirty=false;
     }
     const int before=s.view.shown;
     s.view.update(s.cache);
+    if (!s.nav.active && !s.dirty) s.view.pack(s.cache);
     if (s.nav.redraw || before!=s.view.shown) {
         s.view.preview(s.cache,s.nav.active?s.nav.preview:s.target);
         s.nav.redraw=false;

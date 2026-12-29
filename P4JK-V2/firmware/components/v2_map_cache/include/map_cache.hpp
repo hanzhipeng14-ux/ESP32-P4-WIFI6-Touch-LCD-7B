@@ -1,5 +1,6 @@
 #pragma once
 #include "map_core.hpp"
+#include "map_memory.hpp"
 #include "esp_err.h"
 #include <atomic>
 #include <cstdint>
@@ -8,7 +9,10 @@ enum class Step { Key,Network,Clock,Loading,Base,Labels,Memory,Complete,Cancelle
 struct Slot { Tile tile; uint8_t *pixels; uint32_t parent; bool complete; unsigned changed; };
 struct Cache {
     Camera camera{};
-    Slot slots[limit]{};
+    Memory memory;
+    static constexpr int capacity=48;
+    Slot slots[capacity]{};
+    int retained{};
     std::atomic<int> ready{},count{};
     std::atomic<bool> cancel{},done{true};
     std::atomic<Step> step{Step::Key};

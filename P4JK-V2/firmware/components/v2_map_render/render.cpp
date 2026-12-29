@@ -175,36 +175,126 @@ void View::update(const Cache &c)
         lv_label_set_text(info,line);
     }
 }
+namespace {
+constexpr int stride=5*side*3;
+constexpr size_t canvas_bytes=stride*4*side;
+}
+
+// Only prepare a complete view, one tile per idle tick. The image is not
+// attached until all source rows have been copied. Never write a visible sheet.
+void View::pack(Cache &c)
+{
+    if (sheet || fallback || failed || !shown || !c.done || c.cancel ||
+        shown!=c.count || c.ready!=shown) return;
+    if (!packed) {
+        if (!buffer) {
+            trace::Scope alloc({"map","render","map_canvas"},c.parent);
+            buffer=c.memory.take(canvas_bytes);
+            if (!buffer) { fallback=true; alloc.result=ESP_ERR_NO_MEM; return; }
+        }
+        left=top=0;
+        for (int i=0;i<shown;++i) {
+            auto &t=c.slots[i].tile;
+            if (t.left<left) left=t.left;
+            if (t.top<top) top=t.top;
+        }
+    }
+    auto &s=c.slots[packed];
+    int x=s.tile.left-left,y=s.tile.top-top;
+    if (x<0 || y<0 || x>4*side || y>3*side) {
+        trace::Scope invalid({"map","render","map_pack"},c.parent);
+        invalid.result=ESP_ERR_INVALID_SIZE;
+        fallback=true;
+        c.memory.drop(buffer,canvas_bytes);
+        return;
+    }
+    {
+        trace::Scope copy({"map","render","map_pack"},s.parent);
+        for (int row=0;row<side;++row)
+            memcpy(buffer+(row+y)*stride+x*3,s.pixels+row*side*3,side*3);
+    }
+    if (++packed!=shown) return;
+    trace::Scope t({"map","render","map_sheet"},c.parent);
+    sheet=lv_image_create(page);
+    if (!sheet) {
+        fallback=true;
+        t.result=ESP_ERR_NO_MEM;
+        c.memory.drop(buffer,canvas_bytes);
+        return;
+    }
+    raster.header.magic=LV_IMAGE_HEADER_MAGIC;
+    raster.header.cf=LV_COLOR_FORMAT_RGB888;
+    raster.header.w=left<0?5*side:4*side;
+    raster.header.h=top+3*side<556?4*side:3*side;
+    raster.header.stride=stride;
+    raster.data_size=canvas_bytes;
+    raster.data=buffer;
+    lv_image_set_src(sheet,&raster);
+    lv_image_set_pivot(sheet,0,0);
+    lv_obj_set_pos(sheet,left,top);
+    lv_obj_move_to_index(sheet,0);
+    remove_tiles();
+}
+
+bool View::covers(const Cache &c,Camera target) const
+{
+    if (!sheet || c.camera.z!=target.z || c.step!=Step::Complete) return false;
+    const int x=left+int(std::round(std::remainder(c.camera.x-target.x,1.0)*world(target.z)));
+    const int y=top+int(std::round((c.camera.y-target.y)*world(target.z)));
+    return x<=0 && y<=0 && x+int(raster.header.w)>=1024 && y+int(raster.header.h)>=556;
+}
+void View::prepare(Cache &c)
+{
+    reset();
+    if (buffer && !c.memory.room(canvas_bytes+640*1024)) c.memory.drop(buffer,canvas_bytes);
+}
 void View::preview(const Cache &c,Camera target)
 {
     place(target);
     const double scale=double(world(target.z))/world(c.camera.z);
     const int dx=int(std::round(std::remainder(c.camera.x-target.x,1.0)*world(target.z)));
     const int dy=int(std::round((c.camera.y-target.y)*world(target.z)));
+    if (sheet) {
+        lv_image_set_scale(sheet,int(scale*256));
+        lv_obj_set_pos(sheet,512+dx+int((left-512)*scale),278+dy+int((top-278)*scale));
+        return;
+    }
     for (int i=0;i<shown;++i) {
         auto t=c.slots[i].tile;
         lv_image_set_scale(objects[i],int(scale*256));
         lv_obj_set_pos(objects[i],512+dx+int((t.left-512)*scale),278+dy+int((t.top-278)*scale));
     }
 }
+void View::remove_tiles()
+{
+    for (int i=0;i<shown;++i) if (objects[i]) {
+        lv_obj_delete(objects[i]);
+        objects[i]=nullptr;
+#if LV_CACHE_DEF_SIZE || LV_IMAGE_HEADER_CACHE_DEF_CNT
+        lv_image_cache_drop(&images[i]);
+#endif
+        images[i]={};
+    }
+}
 void View::reset()
 {
-    while (shown) {
-        --shown;
-        lv_obj_delete(objects[shown]);
+    remove_tiles();
+    if (sheet) {
+        lv_obj_delete(sheet);
+        sheet=nullptr;
 #if LV_CACHE_DEF_SIZE || LV_IMAGE_HEADER_CACHE_DEF_CNT
-        lv_image_cache_drop(&images[shown]);
+        lv_image_cache_drop(&raster);
 #endif
-        images[shown]={};
+        raster={};
     }
-    failed=false;
+    packed=shown=0;
+    fallback=failed=false;
 }
-void View::destroy()
+void View::destroy(Cache &c)
 {
+    reset();
     if (page) lv_obj_delete(page);
-#if LV_CACHE_DEF_SIZE || LV_IMAGE_HEADER_CACHE_DEF_CNT
-    for (auto &d:images) if (d.data) lv_image_cache_drop(&d);
-#endif
+    c.memory.drop(buffer,canvas_bytes);
     *this={};
 }
 }

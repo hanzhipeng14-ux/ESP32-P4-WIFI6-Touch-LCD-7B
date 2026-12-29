@@ -14,9 +14,21 @@
 namespace v2::maps {
 namespace {
 constexpr size_t bytes=side*side*3;
-uint8_t *allocate(size_t n)
+constexpr size_t work=input_limit+scratch_size;
+void evict(Cache &c)
 {
-    return static_cast<uint8_t *>(heap_caps_malloc(n,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+    auto &last=c.slots[c.count.load()+--c.retained];
+    c.memory.drop(last.pixels,bytes);
+    last={};
+}
+uint8_t *allocate(Cache &c,size_t size)
+{
+    auto *p=c.memory.take(size);
+    while (!p && c.retained) {
+        evict(c);
+        p=c.memory.take(size);
+    }
+    return p;
 }
 esp_err_t layer(Cache &c,Slot &slot,Download &net,const Key &key,uint8_t *tmp,bool label)
 {
@@ -66,7 +78,7 @@ esp_err_t fetch(Cache &c,const Key &key,uint32_t parent)
     uint8_t *tmp;
     {
         trace::Scope t({"map","cache","map_scratch"},parent);
-        tmp=allocate(input_limit+scratch_size);
+        tmp=allocate(c,work);
         if (!tmp) { c.step=Step::Memory; return t.result=ESP_ERR_NO_MEM; }
     }
     Download net{};
@@ -78,13 +90,12 @@ esp_err_t fetch(Cache &c,const Key &key,uint32_t parent)
         slot.parent=t.id();
         {
             trace::Scope alloc({"map","cache","map_pixels"},slot.parent);
-            slot.pixels=allocate(bytes);
+            slot.pixels=allocate(c,bytes);
             if (!slot.pixels) { c.step=Step::Memory; error=t.result=alloc.result=ESP_ERR_NO_MEM; break; }
         }
         auto e=layer(c,slot,net,key,tmp,false);
         if (e) {
-            heap_caps_free(slot.pixels);
-            slot.pixels=nullptr;
+            c.memory.drop(slot.pixels,bytes);
             c.step=Step::Base;
             error=t.result=e;
             break;
@@ -107,7 +118,7 @@ esp_err_t fetch(Cache &c,const Key &key,uint32_t parent)
     }
     {
         trace::Scope t({"map","cache","map_tmp_free"},parent);
-        heap_caps_free(tmp);
+        c.memory.drop(tmp,work);
     }
     if (c.cancel) return ESP_ERR_INVALID_STATE;
     if (c.ready==count) c.step=labels?Step::Complete:Step::Labels;
@@ -155,7 +166,7 @@ esp_err_t start(Cache &c,Camera camera,bool force)
     // Partition hits ahead of misses without copying pixel buffers.
     for (int i=0;i<n;++i) {
         int found=-1;
-        if (!force) for (int j=hits;j<c.ready;++j) {
+        if (!force) for (int j=hits;j<c.count.load()+c.retained;++j) {
             auto &s=c.slots[j];
             if (s.complete && s.tile.z==camera.z && s.tile.x==tiles[i].x && s.tile.y==tiles[i].y) {
                 found=j;
@@ -170,14 +181,26 @@ esp_err_t start(Cache &c,Camera camera,bool force)
         tiles[i]=tiles[hits++];
     }
     if (hits) { trace::Scope hit({"map","cache","map_hit"},t.id()); }
-    for (int i=hits;i<limit;++i) {
-        heap_caps_free(c.slots[i].pixels);
+    // Compact unused tiles, preferring those from the most recent viewport.
+    int keep=0;
+    for (int i=hits;i<Cache::capacity;++i) {
+        auto &old=c.slots[i];
+        if (!old.pixels) continue;
+        if (force || !old.complete || n+keep>=Cache::capacity)
+            c.memory.drop(old.pixels,bytes);
+        else c.slots[hits+keep++]=old;
+    }
+    for (int i=keep-1;i>=0;--i) c.slots[n+i]=c.slots[hits+i];
+    for (int i=hits;i<Cache::capacity;++i) {
+        if (i>=n && i<n+keep) continue;
         c.slots[i]={};
         if (i<n) c.slots[i].tile=tiles[i];
     }
+    c.retained=keep;
     c.camera=camera;
     c.count=n;
     c.ready=hits;
+    while (c.retained && !c.memory.room((n-hits)*bytes+work)) evict(c);
     c.result=ESP_OK;
     c.cancel=false;
     if (hits==n) { c.step=Step::Complete; return ESP_OK; }
@@ -191,6 +214,8 @@ esp_err_t start(Cache &c,Camera camera,bool force)
 }
 void clear(Cache &c)
 {
-    for (auto &s:c.slots) { heap_caps_free(s.pixels); s={}; }
+    for (auto &s:c.slots) { c.memory.drop(s.pixels,bytes); s={}; }
+    c.retained=0;
+    c.memory.report(c.parent);
 }
 }
