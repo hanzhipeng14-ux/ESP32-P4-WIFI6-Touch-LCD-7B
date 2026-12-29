@@ -133,14 +133,19 @@ void update()
                   (unsigned long long)(data.total-data.available),(unsigned long long)data.available);
 }
 constexpr int top=44;
+// Keep content coordinates local to the existing 758 px layout.
+constexpr int content_dx=-234, nav_dx=780;
+constexpr int footer_x[]={584,744,832,920};
+constexpr int footer_w[]={150,82,82,88};
 
 // Coordinates relative to the usable area between status and gesture bars.
 // All draw strings have static storage. No extra canvas or screenshot buffer.
 struct Painter {
     lv_layer_t *layer;
+    int dx=0;
     void rect(int x,int y,int w,int h,int radius,uint32_t color,uint32_t border=0,uint32_t end=0)
     {
-        lv_area_t area{x,top+y,x+w-1,top+y+h-1};
+        lv_area_t area{x+dx,top+y,x+dx+w-1,top+y+h-1};
         lv_draw_rect_dsc_t r;
         lv_draw_rect_dsc_init(&r);
         r.radius=radius;
@@ -176,7 +181,7 @@ struct Painter {
         l.font=font;
         l.color=lv_color_hex(color);
         if (right) l.align=LV_TEXT_ALIGN_RIGHT;
-        lv_area_t area{x,top+y,right ? right : 1023,top+y+font->line_height-1};
+        lv_area_t area{x+dx,top+y,right ? right+dx : dx==content_dx ? 778 : 1023,top+y+font->line_height-1};
         lv_draw_label(layer,&l,&area);
     }
     void action(int x,int y,const char *s,uint32_t color,bool selected=false)
@@ -247,6 +252,7 @@ void paint(lv_event_t *e)
         return;
     }
     p.rect(0,0,1024,520,0,0x050c22,0,0x102750);
+    p.dx=nav_dx;
     p.rect(14,10,216,502,18,0x19263f,0x395278,0x183761);
     p.icon(35,31,LV_SYMBOL_SETTINGS);
     p.text(70,29,"设置中心",white,&settings_title);
@@ -267,6 +273,7 @@ void paint(lv_event_t *e)
     p.rect(28,462,188,1,0,0x365077);
     p.icon(38,475,LV_SYMBOL_LIST);
     p.button(74,476,"系统信息");
+    p.dx=content_dx;
     p.rect(869,17,139,47,12,0x203553,0x445f81);
     p.icon(885,29,LV_SYMBOL_LEFT,white);
     p.button(907,30,"返回桌面");
@@ -276,8 +283,6 @@ void paint(lv_event_t *e)
     p.rect(400,37,8,8,4,card ? 0x44dd91 : muted);
     p.text(414,31,card ? bus : headline(),
            card ? 0x5be5a1 : muted);
-    p.rect(632,17,98,47,12,0x10354a,0x286384);
-    p.button(653,30,"传感器",aqua);
     if (demo) p.text(645,90,"模拟数据",0xffc666);
     p.rect(735,17,124,47,12,0x172b49,0x365071);
     p.icon(750,29,LV_SYMBOL_WIFI,aqua);
@@ -356,16 +361,15 @@ void paint(lv_event_t *e)
     if (sensor_failed) p.text(744,408,"采集未启动，请重试",0xff988c);
     else if (card && feedback[0]) p.text(744,408,feedback,data.error ? 0xff988c : aqua);
     else if (refreshed && card) p.text(850,408,"已刷新统计",aqua);
-    const char *const buttons[]={"刷新统计","清理缓存",data.attached() ? "安全卸载" : "重新挂载","格式化 TF 卡"};
-    const char *const symbols[]={LV_SYMBOL_REFRESH,LV_SYMBOL_TRASH,LV_SYMBOL_EJECT,LV_SYMBOL_WARNING};
+    const char *const buttons[]={"刷新统计","清理缓存",data.attached() ? "安全卸载" : "重新挂载","格式化"};
     for (int i=0;i<4;++i) {
-        const int x=250+192*i;
+        const int x=footer_x[i];
         const bool enabled=idle && ((i==0 && data.attached()) || i==2 || (card && !service));
-        p.rect(x,463,182,47,11,i==3 ? (enabled ? 0x942c3b : 0x612638) : enabled ? 0x24476d : 0x20324c,
+        p.rect(x,463,footer_w[i],47,11,i==3 ? (enabled ? 0x942c3b : 0x612638) : enabled ? 0x24476d : 0x20324c,
                i==3 ? 0x974759 : enabled ? 0x4f739e : 0x364866);
         const auto color=i==3 && !enabled ? 0xe4959e : enabled ? white : dim;
-        p.icon(x+22,475,symbols[i],color);
-        p.action(x+54,472,buttons[i],color);
+        if (!i) p.icon(x+20,475,LV_SYMBOL_REFRESH,color);
+        p.button(x+(!i?50:i==3?17:5),476,buttons[i],color);
     }
 }
 
@@ -413,35 +417,30 @@ void click(lv_event_t *e)
     if (!in || !route) return;
     lv_point_t point{};
     lv_indev_get_point(in,&point);
-    const int x=point.x,y=point.y-top;
+    const int y=point.y-top;
     if (dialog) {
         if (y>=331 && y<396) {
-            if (x>=496 && x<660) { dismiss(); lv_obj_invalidate(page); }
-            else if (choice==Action::Clean && x>=678 && x<926) approve();
+            if (point.x>=496 && point.x<660) { dismiss(); lv_obj_invalidate(page); }
+            else if (choice==Action::Clean && point.x>=678 && point.x<926) approve();
         }
+        return;
+    }
+    const int x=point.x-content_dx;
+    if (point.x>=nav_dx) {
+        const int nx=point.x-nav_dx;
+        if (nx<25 || nx>=219) return;
+        if (y>=195 && y<240) sensor_enter();
+        else if (y>=248 && y<293 && sensor_view) {
+            sensor_leave(); update(); lv_obj_invalidate(page);
+        } else if (y>=301 && y<346) {
+            if (sensor_view) { sensor_leave(); update(); lv_obj_invalidate(page); }
+            route(Route::Wifi);
+        } else if (y>=463 && y<510) route(Route::Monitor);
         return;
     }
     if (y>=17 && y<64 && x>=869 && x<1008) { route(Route::Home); return; }
-    if (sensor_view) {
-        if (x>=25 && x<219 && y>=301 && y<346) {
-            sensor_leave();
-            update();
-            lv_obj_invalidate(page);
-            route(Route::Wifi);
-            return;
-        }
-        if (x>=25 && x<219 && y>=463 && y<510) { route(Route::Monitor); return; }
-        sensor_click(x,y);
-        return;
-    }
-    if ((x>=25 && x<219 && y>=195 && y<240) ||
-        (x>=632 && x<730 && y>=17 && y<64)) {
-        sensor_enter();
-        return;
-    }
-    if ((y>=17 && y<64 && x>=735 && x<859) ||
-        (x>=25 && x<219 && y>=301 && y<346)) { route(Route::Wifi); return; }
-    if (x>=25 && x<219 && y>=463 && y<510) { route(Route::Monitor); return; }
+    if (sensor_view) { sensor_click(x,y); return; }
+    if (y>=17 && y<64 && x>=735 && x<859) { route(Route::Wifi); return; }
     if (data.busy() || data.state==State::CleanupFailed) return;
     if (data.state==State::Ready && x>=815 && x<997 && y>=312 && y<364) {
         if (server.phase==files::Phase::Closing) return;
@@ -452,17 +451,19 @@ void click(lv_event_t *e)
         return;
     }
     if (service) return;
-    if (data.state==State::Ready && y>=463 && y<510 &&
-        ((x>=442 && x<624) || (x>=826 && x<1008))) {
-        choice=x>=826 ? Action::Format : Action::Clean;
+    int button=-1;
+    if (y>=463 && y<510) for (int i=0;i<4;++i)
+        if (x>=footer_x[i] && x<footer_x[i]+footer_w[i]) button=i;
+    if (data.state==State::Ready && (button==1 || button==3)) {
+        choice=button==3 ? Action::Format : Action::Clean;
         prompt=trace::begin({"system","settings",choice==Action::Format ? "tf_format_prompt" : "tf_clean_prompt"});
         revision=data.revision;
         dialog=true;
-    } else if (x>=634 && x<816 && y>=463 && y<510) {
+    } else if (button==2) {
         refreshed=false;
         storage::request(data.attached() ? Action::Eject : Action::Mount);
         update();
-    } else if (data.attached() && ((x>=250 && x<432 && y>=463 && y<510) ||
+    } else if (data.attached() && (button==0 ||
                                   (x>=853 && x<989 && y>=77 && y<120))) {
         refreshed=storage::request(Action::Refresh)==ESP_OK;
         update();
@@ -507,7 +508,7 @@ void poll()
             data.elapsed_s=current.elapsed_s;
             lv_area_t area;
             lv_obj_get_coords(page,&area);
-            area.x1+=490;
+            area.x1+=490+content_dx;
             area.x2=area.x1+450;
             area.y1+=210;
             area.y2=area.y1+66;

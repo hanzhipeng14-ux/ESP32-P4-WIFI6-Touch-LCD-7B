@@ -72,6 +72,8 @@ void worker(void *context)
     active=d.gps_error==ESP_OK;
     int64_t since=now(), last_frame=since, last_update=-1000;
     int previous=-1;
+    uint8_t previous_lines=0;
+    InaStage previous_stage=InaStage::None;
     int last_status=-1;
     unsigned seen=0;
     while (wanted.load()) {
@@ -81,9 +83,25 @@ void worker(void *context)
             d.power_error=meter.sample(d,v);
             if (d.power_error==ESP_OK) publish(bat,ms,Volts|Amps|Watts,v);
             else fail(bat,ms,State::Fault);
-            if (previous!=d.power_error) {
+            if (previous!=d.power_error || previous_lines!=d.lines || previous_stage!=d.stage) {
                 trace::Scope state({"system","sensors","ina_status"},session.id);
                 state.result=previous=d.power_error;
+                previous_lines=d.lines;
+                previous_stage=d.stage;
+                if (d.power_error!=ESP_OK) {
+                    constexpr const char *level_names[]={"ina_both_low","ina_scl_low","ina_sda_low","ina_both_high"};
+                    const char *reason=d.stage==InaStage::Identity ? "ina_id" :
+                        d.stage==InaStage::Mode ? "ina_mode" :
+                        d.power_error==ESP_ERR_NOT_FOUND ?
+                            (d.stage==InaStage::Register ? "ina_reg_nack" : "ina_addr_nack") :
+                        d.stage==InaStage::Pins ? "ina_pins" : "ina_timeout";
+                    trace::Scope fault({"system","sensors",reason},state.id());
+                    fault.result=d.power_error;
+                    if (d.lines&4) {
+                        trace::Scope pins_read({"system","sensors",level_names[d.lines&3]},state.id());
+                        pins_read.result=d.power_error;
+                    }
+                }
             }
         }
         ms=now();

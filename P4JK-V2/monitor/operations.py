@@ -7,6 +7,9 @@ import sqlite3
 FIELDS = "v device boot firmware seq lost id parent app module action start end result ram dma psram remaining".split()
 TEXT = {"device", "boot", "firmware", "app", "module", "action"}
 NAMES = dict(home_settings="桌面设置", home_monitor="打开系统监控", home_wifi="桌面无线网络",
+             ina_both_low="释放后两线均低", ina_scl_low="释放后 SCL 低", ina_sda_low="释放后 SDA 低",
+             ina_both_high="释放后两线均高", ina_id="INA226 标识不匹配", ina_mode="INA226 采集模式不符",
+             ina_reg_nack="寄存器无应答", ina_addr_nack="地址无应答", ina_pins="引脚配置失败", ina_timeout="总线超时",
              sensor_open="打开传感器检测", sensor_session="传感器采集及回收", sensor_close="退出传感器检测",
              ina_status="电池通信状态", gps_link="定位通信状态", sensor_tab="切换传感器", sensor_info="切换通信详情",
              home_test="桌面测试应用", home_back="返回桌面", files_toggle="文件服务开关", files_on="启动文件服务", files_off="关闭文件服务",

@@ -10,6 +10,7 @@ constexpr auto sda=gpio_num_t(pins::battery_soft.sda);
 constexpr auto scl=gpio_num_t(pins::battery_soft.scl);
 static_assert(sda!=scl && GPIO_IS_VALID_OUTPUT_GPIO(sda) && GPIO_IS_VALID_OUTPUT_GPIO(scl));
 void pause_bit() { esp_rom_delay_us(5); }
+uint8_t levels() { return 4 | (gpio_get_level(scl)<<1) | gpio_get_level(sda); }
 bool high()
 {
     gpio_set_level(scl,1);
@@ -57,30 +58,41 @@ esp_err_t receive(uint16_t &word,bool last)
     return pulse(last);
 }
 }
-esp_err_t Battery::reg(uint8_t index,uint16_t &out)
+esp_err_t Battery::reg(PowerDetail &d,uint8_t index,uint16_t &out)
 {
     uint16_t word=0;
+    d.reg_index=index;
+    d.stage=InaStage::Start;
     auto e=start();
-    if (e!=ESP_OK) return e;
+    if (e!=ESP_OK) { d.lines=levels(); return e; }
+    d.stage=InaStage::Address;
     e=send(pins::ina226<<1);
-    if (e==ESP_OK) e=send(index);
-    if (e==ESP_OK) e=start();
-    if (e==ESP_OK) e=send((pins::ina226<<1)|1);
+    if (e==ESP_OK) { d.stage=InaStage::Register; e=send(index); }
+    if (e==ESP_OK) { d.stage=InaStage::Restart; e=start(); }
+    if (e==ESP_OK) { d.stage=InaStage::ReadAddress; e=send((pins::ina226<<1)|1); }
+    if (e==ESP_OK) d.stage=InaStage::ReadData;
     if (e==ESP_OK) e=receive(word,false);
     if (e==ESP_OK) e=receive(word,true);
     // STOP even after NACK. Release both lines on a stuck clock.
     gpio_set_level(scl,0);
     gpio_set_level(sda,0);
     pause_bit();
-    if (!high()) e=ESP_ERR_TIMEOUT;
+    const bool released=high();
     gpio_set_level(sda,1);
     pause_bit();
-    if (!gpio_get_level(sda)) e=ESP_ERR_TIMEOUT;
+    d.lines=levels();
+    if (e==ESP_OK && (!released || d.lines!=7)) {
+        d.stage=InaStage::Stop;
+        e=ESP_ERR_TIMEOUT;
+    }
     if (e==ESP_OK) out=word;
     return e;
 }
 esp_err_t Battery::sample(PowerDetail &d, Values &values)
 {
+    d.stage=InaStage::Pins;
+    d.lines=0;
+    d.manufacturer=d.die=d.config=0;
     if (!opened) {
         gpio_config_t cfg{};
         cfg.pin_bit_mask=(1ULL<<sda)|(1ULL<<scl);
@@ -93,17 +105,18 @@ esp_err_t Battery::sample(PowerDetail &d, Values &values)
         opened=true;
     }
     // Read only. Use the shunt drop directly, independent of the CAL register.
-    d.manufacturer=d.die=d.config=0;
-    auto e=reg(0xfe,d.manufacturer);
-    if (e==ESP_OK) e=reg(0xff,d.die);
+    auto e=reg(d,0xfe,d.manufacturer);
+    if (e==ESP_OK) e=reg(d,0xff,d.die);
     if (e!=ESP_OK) return e;
+    d.stage=InaStage::Identity;
     if (d.manufacturer!=0x5449 || (d.die & 0xfff0)!=0x2260) return ESP_ERR_INVALID_RESPONSE;
-    e=reg(0,d.config);
+    e=reg(d,0,d.config);
     if (e!=ESP_OK) return e;
+    d.stage=InaStage::Mode;
     if ((d.config&7)!=7) return ESP_ERR_INVALID_STATE;
     uint16_t voltage=0,drop=0;
-    e=reg(2,voltage);
-    if (e==ESP_OK) e=reg(1,drop);
+    e=reg(d,2,voltage);
+    if (e==ESP_OK) e=reg(d,1,drop);
     if (e!=ESP_OK) return e;
     d.shunt_mv=int16_t(drop)*0.0025f;
     values.volts=voltage*0.00125f;
@@ -112,6 +125,7 @@ esp_err_t Battery::sample(PowerDetail &d, Values &values)
     if (!d.samples || values.volts<d.min_v) d.min_v=values.volts;
     if (!d.samples || values.volts>d.max_v) d.max_v=values.volts;
     ++d.samples;
+    d.stage=InaStage::Ready;
     return ESP_OK;
 }
 esp_err_t Battery::close()

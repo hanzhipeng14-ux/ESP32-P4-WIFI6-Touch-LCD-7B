@@ -1,5 +1,7 @@
 # APP 操作监控
 
+INA226 异常时，ina_status 下记录失败类型及释放后的 SDA/SCL 电平。ina_addr_nack、ina_reg_nack、ina_timeout、ina_id、ina_mode、ina_pins 分别对应地址、寄存器、超时、标识、模式及引脚故障。ina_both_low、ina_scl_low、ina_sda_low、ina_both_high 仅描述采样瞬间，不能单独认定接线原因。状态不变时不重复发送。
+
 设置中心传感器检测使用 system/sensors。sensor_open 记录页面申请，sensor_session 跟踪临时采集任务至驱动清理，ina_status、gps_link 合并同状态采样，仅记录首次结果和通信状态变化。sensor_info 进出详情，sensor_tab 切换详情，sensor_close 表示界面退出。退出后另核对 sensor_session 的结果及稳定后资源差额。GPS 通信成功不代表已定位。操作记录不存经纬度或原始报文。
 
 TF 文件服务由 files_toggle 触发 files_on / files_off。核对启动、停止及 list、exists、get、upload、replace、mkdir、rename、delete 的结果和资源差额。操作记录不含用户路径、文件内容和凭据。服务持卡时禁止卸载和格式化，关闭后检查资源回收。

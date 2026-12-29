@@ -69,30 +69,26 @@ void sensor_poll()
         v.mv[v.used++]=uint16_t(v.d.power.values.volts*1000+0.5f);
     }
 #endif
-    lv_area_t area{247,top+16,1010,top+444};
+    lv_area_t area{247+content_dx,top+16,1010+content_dx,top+444};
     lv_obj_invalidate_area(page,&area);
 }
 void sensor_click(int x,int y)
 {
     auto &v=*sensor_view;
-    if ((x>=25 && x<219 && y>=248 && y<293) ||
-        (x>=736 && x<859 && y>=17 && y<64)) {
-        sensor_leave();
-        update();
-    } else if (x>=250 && x<1008 && y>=76 && y<438 && v.panel==Panel::Both) {
+    if (x>=250 && x<1008 && y>=76 && y<438 && v.panel==Panel::Both) {
         trace::Scope op({"system","sensors","sensor_info"});
         v.panel=x<629 ? Panel::Power : Panel::GPS;
     } else if (v.panel==Panel::Signals && x>=870 && x<1008 && y>=138 && y<185 && v.d.fix.points>7) {
         trace::Scope op({"system","sensors","sensor_tab"});
         v.group=(v.group+1)%((v.d.fix.points+6)/7);
-    } else if (x>=845 && x<1008 && y>=450 && y<510) {
+    } else if (x>=875 && x<1008 && y>=450 && y<510) {
         trace::Scope op({"system","sensors","sensor_info"});
-        v.panel=v.panel==Panel::Both ? Panel::Power : Panel::Both;
-    } else if (x>=470 && x<626 && y>=450 && y<510 &&
+        v.panel=v.panel==Panel::Both ? Panel::GPS : Panel::Both;
+    } else if (x>=745 && x<859 && y>=17 && y<64 &&
                (v.panel==Panel::GPS || v.panel==Panel::Signals)) {
         trace::Scope op({"system","sensors","sensor_tab"});
         v.panel=v.panel==Panel::GPS ? Panel::Signals : Panel::GPS;
-    } else if (x>=638 && x<837 && y>=450 && y<510 && v.panel!=Panel::Both) {
+    } else if (x>=745 && x<865 && y>=450 && y<510) {
         trace::Scope op({"system","sensors","sensor_tab"});
         v.panel=v.panel==Panel::Power ? Panel::GPS : Panel::Power;
     } else return;
@@ -102,8 +98,8 @@ void stroke(Painter &p,int x,int y,int u,int v,uint32_t color,int width=1)
 {
     lv_draw_line_dsc_t line;
     lv_draw_line_dsc_init(&line);
-    line.p1.x=x; line.p1.y=top+y;
-    line.p2.x=u; line.p2.y=top+v;
+    line.p1.x=x+p.dx; line.p1.y=top+y;
+    line.p2.x=u+p.dx; line.p2.y=top+v;
     line.width=width;
     line.color=lv_color_hex(color);
     lv_draw_line(p.layer,&line);
@@ -132,7 +128,7 @@ void satellites(Painter &p,const sense::Fix &f)
     for (int r:{56,36,16}) {
         lv_draw_arc_dsc_t a;
         lv_draw_arc_dsc_init(&a);
-        a.center.x=cx; a.center.y=cy+top;
+        a.center.x=cx+p.dx; a.center.y=cy+top;
         a.radius=r; a.width=1; a.start_angle=0; a.end_angle=360;
         a.color=lv_color_hex(0x397cb0);
         lv_draw_arc(p.layer,&a);
@@ -152,6 +148,21 @@ void row(Painter &p,int x,int y,const char *label,const char *value)
     p.text(x,y,label,0xb6c9e3);
     p.text(x+108,y,value,white,&settings_body,x+324);
 }
+const char *power_status(const sense::Detection &d)
+{
+    using S=sense::InaStage;
+    if (d.power.state==sense::State::Valid) return "在线";
+    if (!d.power_error) return "等待采集";
+    if (d.stage==S::Identity) return "芯片标识不符";
+    if (d.stage==S::Mode) return "采集模式不符";
+    if (d.stage==S::Pins) return "引脚配置失败";
+    if (d.power_error==ESP_ERR_NOT_FOUND)
+        return d.stage==S::Register ? "寄存器无应答" : "地址无应答";
+    if (d.lines==4) return "两线均低";
+    if (d.lines==5) return "SCL 低电平";
+    if (d.lines==6) return "SDA 低电平";
+    return d.power_error==ESP_ERR_TIMEOUT ? "通信超时" : "采集不可用";
+}
 void paint_sensor(Painter &p)
 {
     auto &v=*sensor_view;
@@ -167,8 +178,10 @@ void paint_sensor(Painter &p)
     p.text(252,28,"传感器检测",white,&settings_title);
     p.rect(412,36,9,9,5,online ? mint : muted);
     p.text(432,30,demo ? "模拟数据" : v.fmt("%d 台在线",online),online ? mint : muted);
-    p.rect(736,17,123,47,12,0x172b49,0x365071);
-    p.button(755,30,"TF 卡管理");
+    if (v.panel==Panel::GPS || v.panel==Panel::Signals) {
+        p.rect(745,17,114,47,12,0x172b49,0x365071);
+        p.button(766,30,v.panel==Panel::Signals?"定位详情":"卫星信号",sky);
+    }
     const char *volt=v.value(ok,b.volts,"%.3f V");
     const char *amp=v.value(ok,b.amps*1000.0,"%+.2f mA");
     const char *watts=v.value(ok,b.watts,"%+.3f W");
@@ -189,7 +202,7 @@ void paint_sensor(Painter &p)
         p.text(918,97,"LC76G",sky);
         p.text(271,151,v.value(ok,b.volts,"%.2f"),white,&settings_sensor);
         if (ok) p.section(402,176,"V");
-        else p.text(272,215,d.power_error ? "通信异常" : "等待采集",muted);
+        else p.text(272,215,power_status(d),d.power_error?0xffb178:muted);
         plot(p,v);
         p.text(660,140,located && f.gsa_ms && f.dimension==3 ? "3D" :
                located && f.gsa_ms && f.dimension==2 ? "2D" : "--",white,&settings_sensor);
@@ -212,8 +225,8 @@ void paint_sensor(Painter &p)
         p.text(655,403,d.locked?v.fmt("UART   %d   ·   RX 4   TX 30",d.baud):"UART   --   ·   RX 4   TX 30",muted);
         p.text(255,468,"待接入",white);
         p.text(350,468,"温湿度      环境光      气压      姿态",muted);
-        p.button(884,467,"查看详情",aqua);
-        p.icon(974,468,LV_SYMBOL_RIGHT,aqua);
+        p.button(766,467,"电池详情",mint);
+        p.button(901,467,"定位详情",sky);
         return;
     }
     const bool power=v.panel==Panel::Power;
@@ -221,7 +234,7 @@ void paint_sensor(Painter &p)
     p.rect(250,76,758,362,16,power ? 0x0d403b : 0x193265,0x385676,0x0c1c34);
     p.section(274,96,power ? "供电电池" : "卫星定位");
     p.text(423,100,power?"INA226":"LC76G",accent);
-    p.text(872,100,power ? (ok?"在线":"等待采集") : status,accent);
+    p.text(848,100,power ? power_status(d) : status,power && d.power_error?0xffb178:accent);
     p.rect(270,136,716,1,0,0x395571);
     p.rect(631,156,1,258,0,0x395571);
     if (v.panel==Panel::Signals) {
@@ -263,10 +276,14 @@ void paint_sensor(Painter &p)
         row(p,272,388,"采样电阻","R010  /  10 mOhm");
         row(p,655,154,"通信地址","I2C   0x40");
         row(p,655,193,"引脚","SDA 51   SCL 52");
-        row(p,655,232,"厂商 / 芯片",d.die?v.fmt("%04X / %04X",unsigned(d.manufacturer),unsigned(d.die)):"--");
-        row(p,655,271,"配置寄存器",ok?v.fmt("0x%04X",unsigned(d.config)):"--");
+        row(p,655,232,"释放后电平",d.lines&4?v.fmt("SDA %d   SCL %d",d.lines&1,(d.lines>>1)&1):"--");
+        row(p,655,271,"厂商 / 芯片",d.die || d.stage==sense::InaStage::Identity?v.fmt("%04X / %04X",unsigned(d.manufacturer),unsigned(d.die)):"--");
         row(p,655,310,"采样 / 错误",v.fmt("%u / %u",d.samples,unsigned(d.power.errors)));
-        row(p,655,349,"数据年龄",ok?v.fmt("%lld ms",(long long)(d.now_ms-d.power.sample_ms)):"--");
+        if (ok) row(p,655,349,"数据年龄",v.fmt("%lld ms",(long long)(d.now_ms-d.power.sample_ms)));
+        else {
+            constexpr const char *stages[]={"--","引脚","起始","写地址","寄存器","重复起始","读地址","读取数据","停止","芯片校验","模式","完成"};
+            row(p,655,349,"检测阶段",d.lines?v.fmt("%s  0x%02X",stages[unsigned(d.stage)],unsigned(d.reg_index)):stages[unsigned(d.stage)]);
+        }
         row(p,655,388,"错误码",v.fmt("0x%X",unsigned(d.power_error)));
     } else {
         row(p,272,154,"纬度",v.value(mask&sense::Latitude,g.latitude_e7/1e7,"%.7f"));
@@ -286,7 +303,8 @@ void paint_sensor(Painter &p)
         row(p,655,388,"错误码",v.fmt("0x%X",unsigned(d.gps_error)));
     }
     p.hint(265,469,power ? "电流正负方向待校准" : "仅接收，TX 30 未启用");
-    if (!power) p.button(486,467,v.panel==Panel::Signals?"定位详情":"卫星信号",sky);
-    p.button(670,467,power?"卫星定位":"供电电池",accent);
+    if (power && (ok || d.stage==sense::InaStage::Mode))
+        p.text(504,467,v.fmt("配置寄存器 0x%04X",unsigned(d.config)),muted);
+    p.button(766,467,power?"卫星定位":"供电电池",accent);
     p.button(886,467,"返回概览",aqua);
 }
