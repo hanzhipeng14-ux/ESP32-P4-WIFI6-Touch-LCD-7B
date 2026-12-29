@@ -109,20 +109,12 @@ esp_err_t attach(lv_display_t *display, const Desktop &hooks)
     lv_obj_set_size(zone,width,strip);
     lv_obj_add_flag(zone,lv_obj_flag_t(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_PRESS_LOCK));
     lv_obj_remove_flag(zone,lv_obj_flag_t(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_GESTURE_BUBBLE));
-    auto *bar = lv_obj_create(zone);
     dispatch = lv_timer_create(deliver,1,nullptr);
-    if (!bar || !dispatch || !lv_obj_add_event_cb(zone,pointer,LV_EVENT_ALL,nullptr)) {
+    if (!dispatch || !lv_obj_add_event_cb(zone,pointer,LV_EVENT_ALL,nullptr)) {
         detach();
         return ESP_ERR_NO_MEM;
     }
     lv_timer_pause(dispatch);
-    lv_obj_remove_style_all(bar);
-    lv_obj_remove_flag(bar,lv_obj_flag_t(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
-    lv_obj_set_size(bar,144,5);
-    lv_obj_set_pos(bar,696,22);
-    lv_obj_set_style_radius(bar,3,0);
-    lv_obj_set_style_bg_color(bar,lv_color_hex(0x9fb6c7),0);
-    lv_obj_set_style_bg_opa(bar,LV_OPA_COVER,0);
     return ESP_OK;
 }
 }

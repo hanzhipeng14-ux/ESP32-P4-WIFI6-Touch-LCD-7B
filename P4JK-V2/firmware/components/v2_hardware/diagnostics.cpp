@@ -3,6 +3,7 @@
 #endif
 #include "v2_diagnostics.hpp"
 #include "gesture.hpp"
+#include "v2_gesture.hpp"
 #include <atomic>
 #include "v2_wifi.hpp"
 #include "wifi_page.hpp"
@@ -149,6 +150,14 @@ esp_err_t read_touch(esp_lcd_touch_handle_t tp, esp_lcd_touch_point_data_t *poin
     if (start) record_touch(uint32_t(esp_timer_get_time() - start));
     if (err != ESP_OK) *count = 0;
     gesture::contact(*count, err != ESP_OK);
+    if (gesture::observer) {
+        lv_point_t p[2]{};
+        for (int i=0;i<*count && i<2;++i) {
+            p[i]={points[i].x,points[i].y};
+            lv_display_rotate_point(display,&p[i]);
+        }
+        gesture::observer(err==ESP_OK?int(*count):-1,p[0].x,p[0].y,p[1].x,p[1].y);
+    }
     return err;
 }
 

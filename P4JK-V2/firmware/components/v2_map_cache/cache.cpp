@@ -18,16 +18,6 @@ uint8_t *allocate(size_t n)
 {
     return static_cast<uint8_t *>(heap_caps_malloc(n,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
 }
-bool position(double &lon,double &lat)
-{
-    sensors::Snapshot s{};
-    constexpr auto mask=sensors::Latitude|sensors::Longitude;
-    if (!sensors::read(sensors::gps,esp_timer_get_time()/1000,s) ||
-        s.state!=sensors::State::Valid || (s.valid&mask)!=mask) return false;
-    lon=s.values.longitude_e7/1e7;
-    lat=s.values.latitude_e7/1e7;
-    return lon>=-180 && lon<=180 && lat>=-90 && lat<=90;
-}
 esp_err_t layer(Cache &c,Slot &slot,Download &net,const Key &key,uint8_t *tmp,bool label)
 {
     size_t size=0;
@@ -66,21 +56,7 @@ esp_err_t fetch(Cache &c,const Key &key,uint32_t parent)
         }
         if (c.cancel) return t.result=ESP_ERR_INVALID_STATE;
     }
-    double lon=0,lat=0;
-    Tile tiles[limit]{};
-    int count=0;
-    {
-        trace::Scope t({"map","gps","map_position"},parent);
-        for (int i=0;i<20 && !c.cancel && !position(lon,lat);++i) vTaskDelay(pdMS_TO_TICKS(100));
-        c.gps=position(lon,lat);
-        if (!c.gps) { lon=116.3974; lat=39.9093; t.result=ESP_ERR_NOT_FOUND; }
-    }
-    {
-        trace::Scope t({"map","core","map_plan"},parent);
-        count=plan(lon,lat,tiles);
-        if (!count) return t.result=ESP_ERR_INVALID_ARG;
-        c.count=count;
-    }
+    const int count=c.count;
     if (c.cancel) return ESP_ERR_INVALID_STATE;
     c.step=Step::Loading;
     uint8_t *tmp;
@@ -92,10 +68,9 @@ esp_err_t fetch(Cache &c,const Key &key,uint32_t parent)
     Download net{};
     esp_err_t error=ESP_OK;
     bool labels=true;
-    for (int i=0;i<count && !c.cancel;++i) {
+    for (int i=c.ready;i<count && !c.cancel;++i) {
         trace::Scope t({"map","cache","map_tile"},parent);
         auto &slot=c.slots[i];
-        slot.tile=tiles[i];
         slot.parent=t.id();
         {
             trace::Scope alloc({"map","cache","map_pixels"},slot.parent);
@@ -117,6 +92,7 @@ esp_err_t fetch(Cache &c,const Key &key,uint32_t parent)
                 labels=false; // Preserve readable base tiles when annotation service fails.
             }
         }
+        slot.complete=labels && !c.cancel;
         c.ready=i+1;
         vTaskDelay(1);
     }
@@ -162,12 +138,47 @@ void worker(void *arg)
     vTaskDeleteWithCaps(nullptr);
 }
 }
-esp_err_t start(Cache &c)
+esp_err_t start(Cache &c,Camera camera,bool force)
 {
+    trace::Scope t({"map","core","map_plan"},c.parent);
+    Tile tiles[limit];
+    int n=plan(camera,tiles),hits=0;
+    // Partition hits ahead of misses without copying pixel buffers.
+    for (int i=0;i<n;++i) {
+        int found=-1;
+        if (!force) for (int j=hits;j<c.ready;++j) {
+            auto &s=c.slots[j];
+            if (s.complete && s.tile.z==camera.z && s.tile.x==tiles[i].x && s.tile.y==tiles[i].y) {
+                found=j;
+                break;
+            }
+        }
+        if (found<0) continue;
+        auto old=c.slots[hits];
+        c.slots[hits]=c.slots[found];
+        c.slots[found]=old;
+        c.slots[hits].tile=tiles[i];
+        tiles[i]=tiles[hits++];
+    }
+    if (hits) { trace::Scope hit({"map","cache","map_hit"},t.id()); }
+    for (int i=hits;i<limit;++i) {
+        heap_caps_free(c.slots[i].pixels);
+        c.slots[i]={};
+        if (i<n) c.slots[i].tile=tiles[i];
+    }
+    c.camera=camera;
+    c.count=n;
+    c.ready=hits;
+    c.result=ESP_OK;
+    c.cancel=false;
+    if (hits==n) { c.step=Step::Complete; return ESP_OK; }
+    c.step=Step::Key;
+    c.done=false;
     if (xTaskCreatePinnedToCoreWithCaps(worker,"map_load",12288,&c,2,nullptr,0,
             MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)==pdPASS) return ESP_OK;
+    c.step=Step::Memory;
     c.done=true;
-    return ESP_ERR_NO_MEM;
+    return t.result=c.result=ESP_ERR_NO_MEM;
 }
 void clear(Cache &c)
 {

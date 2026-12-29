@@ -33,10 +33,15 @@ def reset_info(code):
 
 
 def check_sample(s):
-    if not isinstance(s, dict) or set(s) - {"display","timing","monitor","reset","scene"} != set(
+    if not isinstance(s, dict) or set(s) - {"display","timing","monitor","reset","scene","gps"} != set(
         "v type device boot firmware image seq uptime rssi cpu ram dma psram flash cursor".split()
     ) or s["type"] != "sample" or s["v"] != 1:
         raise ValueError("sample")
+    if "gps" in s:
+        g = s["gps"]
+        if (type(g) is not list or len(g)!=5 or any(type(i) is not int for i in g)
+                or not 0<=g[0]<=7 or min(g[1:3]) < -1 or g[3]<0 or not -1<=g[4]<=g[3]):
+            raise ValueError("gps")
     if "scene" in s:
         scene = s["scene"]
         if (not isinstance(scene,list) or len(scene)!=2 or any(type(n)!=int for n in scene)
@@ -74,6 +79,18 @@ def check_sample(s):
         used, total, extra = s[key]
         if not all(type(i) is int and 0 <= i <= 2**32 for i in (used,total,extra)) or used > total:
             raise ValueError(key)
+
+
+def gps_summary(s):
+    if "gps" not in s:
+        return "GPS  未采集"
+    state, used, visible, elapsed, first = s["gps"]
+    if not state:
+        return "GPS  未启用"
+    label = ("", "等待串口数据", "搜星中", "已定位", "2D 定位", "3D 定位", "定位丢失", "串口异常")[state]
+    duration = f"首次定位 {first/1000:.1f} 秒" if first>=0 else f"已等待 {elapsed/1000:.1f} 秒"
+    return (f"GPS  {label}    使用 {used if used>=0 else '—'} 颗    "
+            f"可见 {visible if visible>=0 else '—'} 颗    {duration}")
 
 
 def display_summary(samples):

@@ -59,7 +59,7 @@ esp_err_t Download::get(const Tile &t,bool labels,const char *key,uint8_t *out,
     const char *layer=labels?"cva":"vec";
     int length=snprintf(url,sizeof url,"https://t0.tianditu.gov.cn/%s_w/wmts?SERVICE=WMTS&REQUEST=GetTile"
         "&VERSION=1.0.0&LAYER=%s&STYLE=default&TILEMATRIXSET=w&FORMAT=tiles"
-        "&TILEMATRIX=%d&TILEROW=%d&TILECOL=%d&tk=%s",layer,layer,zoom,t.y,t.x,key);
+        "&TILEMATRIX=%d&TILEROW=%d&TILECOL=%d&tk=%s",layer,layer,t.z,t.y,t.x,key);
     if (length<0 || size_t(length)>=sizeof url) return ESP_ERR_INVALID_SIZE;
     auto h=static_cast<esp_http_client_handle_t>(handle);
     auto reset=[&]() {

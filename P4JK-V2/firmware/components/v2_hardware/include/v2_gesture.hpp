@@ -7,6 +7,9 @@ constexpr int distance = 60, jitter = 16;
 constexpr uint32_t hold_ms = 350, timeout_ms = 2000;
 enum class Action : uint8_t { None, Home, Manager, Cancel };
 
+using Observer=void (*)(int,int,int,int,int);
+inline Observer observer{};
+
 class Swipe {
     int x0{}, y0{}, anchor_x{}, anchor_y{}, peak{};
     uint32_t started{}, anchored{};

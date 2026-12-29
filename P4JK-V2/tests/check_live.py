@@ -25,6 +25,18 @@ def measured(seq,boot="a",image="1",radio=1,mode=1,**fields):
     return obj
 
 
+class GPS(unittest.TestCase):
+    def test_status(self):
+        self.assertIn("未采集", live.gps_summary(sample()))
+        for g, text in (([2,0,-1,4200,-1],"已等待 4.2"),([5,8,13,9900,3200],"首次定位 3.2"),
+                        ([6,-1,-1,17000,3200],"定位丢失"),([0,-1,-1,0,-1],"未启用")):
+            s=measured(1,gps=g)
+            live.check_sample(s)
+            self.assertIn(text,live.gps_summary(s))
+        with self.assertRaises(ValueError):
+            live.check_sample(measured(1,gps=[5,3,8,200,300]))
+
+
 class Baselines(unittest.TestCase):
     def setUp(self):
         self.history = History(":memory:")
@@ -139,7 +151,7 @@ class Baselines(unittest.TestCase):
         template,args = body.split("device, boot, app->version",1)
         fmt = "".join(json.loads(x.strip().rstrip(",")) for x in template.strip().splitlines())
         values = (["a"*12,"b"*16,"test","c"*16,1,1,31000000,-45,10,20] +
-                  [10,20,5]*4 + [0,1,1,1000000,1,60,10,20,40,0,153600,1] + [0]*6 + [1,0,0])
+                  [10,20,5]*4 + [0,1,1,5,8,13,9900,3200,1000000,1,60,10,20,40,0,153600,1] + [0]*6 + [1,0,0])
         raw = (fmt.replace("%zu","%d").replace("%lld","%d") % tuple(values)).encode()
         self.assertLess(len(raw),int(re.search(r"char line\[(\d+)\]",src.split("void tick()",1)[1])[1]))
         self.assertIn("unsigned(radio.baseline)",args)

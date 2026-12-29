@@ -1,5 +1,7 @@
 #include "Detection.hpp"
 #include "Battery.hpp"
+#include "nvs_flash.h"
+#include "nvs.h"
 #include "GPS.hpp"
 #include "v2_clock.hpp"
 #include "PinConfig.h"
@@ -55,9 +57,40 @@ esp_err_t cleanup()
     return result;
 }
 
+Position location;
+bool valid(Coordinates p)
+{
+    return p.lon>=-1800000000 && p.lon<=1800000000 && p.lat>=-900000000 && p.lat<=900000000;
+}
+bool persist(Coordinates &point,bool write,uint32_t parent)
+{
+    trace::Scope t({"system","gps",write?"gps_save":"gps_restore"},parent);
+    nvs_handle_t h{};
+    t.result=nvs_flash_init();
+    if (!t.result) t.result=nvs_open("v2_map",write?NVS_READWRITE:NVS_READONLY,&h);
+    if (!t.result) {
+        size_t size=sizeof point;
+        if (write) {
+            t.result=nvs_set_blob(h,"last_fix",&point,size);
+            if (!t.result) t.result=nvs_commit(h);
+        } else {
+            t.result=nvs_get_blob(h,"last_fix",&point,&size);
+            if (!t.result && (size!=sizeof point || !valid(point))) t.result=ESP_ERR_INVALID_RESPONSE;
+        }
+        nvs_close(h);
+    }
+    if (!write && t.result==ESP_ERR_NVS_NOT_FOUND) { t.result=ESP_OK; return false; }
+    return !t.result;
+}
+
 void worker(void *context)
 {
     auto session=trace::begin({"system","sensors","sensor_session"},uint32_t(reinterpret_cast<uintptr_t>(context)));
+    Position pos=position();
+    if (!pos.known) pos.known=persist(pos.last,false,session.id);
+    Coordinates saved=pos.last;
+    bool stored=pos.known;
+    int64_t attempt=-60000;
     Detection d{};
     Binding bat{},nav{};
     GPS parser{};
@@ -73,6 +106,12 @@ void worker(void *context)
     d.gps_error=nav.generation?start_uart(d.baud):ESP_ERR_INVALID_STATE;
     active=d.gps_error==ESP_OK;
     int64_t since=now(), last_frame=since, last_update=-1000;
+    const auto started=since;
+    auto save=[&]() {
+        if (!pos.known || (stored && saved.lon==pos.last.lon && saved.lat==pos.last.lat)) return;
+        attempt=now();
+        if (persist(pos.last,true,session.id)) { saved=pos.last; stored=true; }
+    };
     int previous=-1;
     uint8_t previous_lines=0;
     InaStage previous_stage=InaStage::None;
@@ -185,7 +224,25 @@ void worker(void *context)
             d.now_ms=ms;
             read(battery,ms,d.power);
             read(gps,ms,d.position);
+            pos.elapsed=ms-started;
+            pos.used=(parser.valid&Satellites)?int(parser.values.satellites):-1;
+            pos.visible=d.fix.gsv_ms?d.fix.visible:-1;
+            Coordinates point{parser.values.longitude_e7,parser.values.latitude_e7};
+            constexpr auto mask=Latitude|Longitude;
+            const int old=pos.state;
+            if (active && d.locked && d.fix.fixed && (parser.valid&mask)==mask && valid(point)) {
+                pos.state=d.fix.gsa_ms && d.fix.dimension==3?5:d.fix.gsa_ms && d.fix.dimension==2?4:3;
+                pos.known=true;
+                pos.last=point;
+                if (pos.first<0) pos.first=pos.elapsed;
+                if (ms-attempt>=60000) save();
+            } else pos.state=!active?7:pos.first>=0?6:d.locked?2:1;
+            if (pos.state!=old) {
+                trace::Scope state({"system","gps","gps_status"},session.id);
+                state.result=active?ESP_OK:d.gps_error;
+            }
             portENTER_CRITICAL(&mux);
+            location=pos;
             *latest=d;
             portEXIT_CRITICAL(&mux);
         }
@@ -194,9 +251,13 @@ void worker(void *context)
     if (bat.generation) stop(bat);
     if (nav.generation) stop(nav);
     auto end=cleanup();
+    if (pos.first>=0) save();
     portENTER_CRITICAL(&mux);
     auto *finished=latest;
     latest=nullptr;
+    location={};
+    location.known=pos.known;
+    location.last=pos.last;
     portEXIT_CRITICAL(&mux);
     finished->~Detection();
     heap_caps_free(finished);
@@ -204,6 +265,14 @@ void worker(void *context)
     running.store(false);
     vTaskDelete(nullptr);
 }
+}
+
+Position position()
+{
+    portENTER_CRITICAL(&mux);
+    auto result=location;
+    portEXIT_CRITICAL(&mux);
+    return result;
 }
 
 bool detect_open(uint32_t parent,bool only_position)

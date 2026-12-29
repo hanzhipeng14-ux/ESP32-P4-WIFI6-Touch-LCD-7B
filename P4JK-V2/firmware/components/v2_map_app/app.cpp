@@ -5,12 +5,20 @@
 #include "Detection.hpp"
 #include "esp_heap_caps.h"
 #include <new>
+#include <cmath>
+#include "v2_gesture.hpp"
+#include "navigation.hpp"
 namespace v2::maps {
 namespace {
 struct Session {
     Cache cache;
     View view;
     lv_timer_t *timer{};
+    Navigation nav;
+    Camera target=project(116.3974,39.9093,zoom);
+    bool dirty{},force{},follow=true;
+    uint32_t changed{},poll{},receiver_try{};
+    int fix_state{-1};
     bool receiver{},paused{},restart{};
 };
 Lease registered;
@@ -18,6 +26,23 @@ app::Id current{};
 uint32_t source{};
 Session *session() { return static_cast<Session *>(registered.handle); }
 void retry(lv_event_t *);
+void locate(lv_event_t *);
+void refresh(Session &s)
+{
+    s.cache.cancel=true;
+    s.dirty=true;
+    s.changed=lv_tick_get();
+}
+void touch(int n,int x,int y,int u,int v)
+{
+    auto *s=session();
+    if (!s || s->paused || s->restart) return;
+    if (s->nav.input(n,x,y,u,v,s->target,s->cache.parent)) {
+        s->follow=false;
+        s->view.mode="手动浏览";
+        refresh(*s);
+    }
+}
 void tick(lv_timer_t *);
 void stop_gps(Session &s)
 {
@@ -52,7 +77,7 @@ esp_err_t show(Session &s,uint32_t parent)
     new(&s.cache) Cache{};
     s.cache.parent=t.id();
     s.paused=s.restart=false;
-    if (!s.view.create(retry) || !(s.timer=lv_timer_create(tick,40,&s))) {
+    if (!s.view.create(retry,locate) || !(s.timer=lv_timer_create(tick,30,&s))) {
         s.cache.done=true;
         discard(s);
         return t.result=ESP_ERR_NO_MEM;
@@ -62,9 +87,40 @@ esp_err_t show(Session &s,uint32_t parent)
         s.receiver=sensors::detect_open(gps.id(),true);
         if (!s.receiver) gps.result=ESP_ERR_INVALID_STATE;
     }
-    t.result=start(s.cache);
-    if (t.result) discard(s);
+    gesture::observer=touch;
+    s.nav={};
+    s.receiver_try=lv_tick_get();
+    s.poll=s.receiver_try-300;
+    s.fix_state=-1;
+    s.view.mode=s.follow?"等待定位":"手动浏览";
+    s.dirty=true;
+    s.changed=lv_tick_get();
     return t.result;
+}
+void follow(Session &s)
+{
+    if (!s.receiver && lv_tick_elaps(s.receiver_try)>=2000) {
+        s.receiver_try=lv_tick_get();
+        trace::Scope gps({"map","gps","map_receiver"},s.cache.parent);
+        s.receiver=sensors::detect_open(gps.id(),true);
+        if (!s.receiver) gps.result=ESP_ERR_INVALID_STATE;
+    }
+    if (!s.follow || s.nav.active) return;
+    auto p=sensors::position();
+    bool live=s.receiver && p.state>=3 && p.state<=5;
+    int mode=live?2:p.known?1:0;
+    if (mode==s.fix_state && !live) return;
+    Camera next=p.known?project(p.last.lon/1e7,p.last.lat/1e7,s.target.z):project(116.3974,39.9093,s.target.z);
+    if (mode==s.fix_state && (!s.cache.done || s.dirty ||
+        (std::abs(next.x-s.target.x)*world(next.z)<32 && std::abs(next.y-s.target.y)*world(next.z)<32))) return;
+    trace::Scope t({"map","gps","map_position"},s.cache.parent);
+    if (!p.known) t.result=ESP_ERR_NOT_FOUND;
+    s.view.mode=live?"GPS 跟随":p.known?"上次位置":"北京示例区";
+    s.fix_state=mode;
+    if (next.x!=s.target.x || next.y!=s.target.y) {
+        s.target=next;
+        refresh(s);
+    }
 }
 void tick(lv_timer_t *timer)
 {
@@ -85,20 +141,35 @@ void tick(lv_timer_t *timer)
         }
         return;
     }
+    if (lv_tick_elaps(s.poll)>=250) { s.poll=lv_tick_get(); follow(s); }
+    if (!s.nav.active && s.dirty && s.cache.done && lv_tick_elaps(s.changed)>=120) {
+        s.view.reset();
+        start(s.cache,s.target,s.force);
+        s.force=s.dirty=false;
+    }
+    const int before=s.view.shown;
     s.view.update(s.cache);
-    if (s.cache.count || s.cache.done) stop_gps(s);
-    if (s.cache.done && (s.view.failed || s.view.shown==s.cache.ready))
-        lv_timer_pause(timer);
+    if (s.nav.redraw || before!=s.view.shown) {
+        s.view.preview(s.cache,s.nav.active?s.nav.preview:s.target);
+        s.nav.redraw=false;
+    }
 }
 void retry(lv_event_t *)
 {
     auto &s=*session();
+    if (s.restart || s.paused || s.nav.active) return;
     trace::Scope t({"map","ui","map_retry"},s.cache.parent);
-    if (s.restart || s.paused) { t.result=ESP_ERR_INVALID_STATE; return; }
-    s.cache.cancel=true;
-    source=t.id();
-    s.restart=true;
-    lv_timer_resume(s.timer);
+    s.force=true;
+    refresh(s);
+}
+void locate(lv_event_t *)
+{
+    auto &s=*session();
+    if (s.restart || s.paused || s.nav.active) return;
+    trace::Scope t({"map","gps","map_follow"},s.cache.parent);
+    s.follow=true;
+    s.fix_state=-1;
+    follow(s);
 }
 esp_err_t open(app::Id id,void *)
 {
@@ -116,6 +187,10 @@ esp_err_t pause(app::Id,void *)
 {
     auto *s=session();
     if (!s) return ESP_OK;
+    if (!s->paused && !s->restart) {
+        gesture::observer=nullptr;
+        s->nav.cancel();
+    }
     s->paused=true;
     s->restart=false;
     s->cache.cancel=true;

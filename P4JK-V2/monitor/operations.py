@@ -15,6 +15,8 @@ NAMES = dict(net_connect="地图建立连接", net_retry1="地图重新连接 1"
              home_map="桌面打开地图", map_settings="地图设置", map_submit="提交地图配置",
              map_key_save="保存地图密钥", map_key_read="读取地图密钥", map_leave="退出地图设置",
              map_discard="放弃未保存的输入", map_open="创建地图视图", map_alloc="登记地图资源",
+             map_hit="复用地图瓦片", map_pan="拖动地图", map_pinch="双指缩放", map_follow="回到定位",
+             gps_restore="恢复上次位置", gps_save="保存定位", gps_status="定位状态变化",
              map_receiver="启动地图定位", map_position="选取定位中心", map_plan="计算可见瓦片",
              map_online="等待地图联网", map_time="等待地图校时", map_acquire="申请地图网络",
              map_release="归还地图网络", map_scratch="申请解码工作区", map_load="加载地图视野",

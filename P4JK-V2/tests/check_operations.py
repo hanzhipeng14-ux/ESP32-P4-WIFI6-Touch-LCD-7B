@@ -65,7 +65,7 @@ class Operations(unittest.TestCase):
         self.assertEqual([result_label(r) for r in self.h.events(session,app="map",failed=True)],
                          ["无定位，使用示例中心","HTTP 403","响应或图片无效","尚未设置 Key"])
         self.assertEqual([r["action"] for r in self.h.events(session,module="download",failed=True)],["cva_get"])
-        sources = list(components.glob("v2_map_*/*.cpp"))+[components/"v2_settings/map_page.inc"]
+        sources = list(components.glob("v2_map_*/*.cpp"))+[components/"v2_settings/map_page.inc", components/"v2_map_app/navigation.hpp"]
         for source in sources:
             for tag in re.findall(r'"((?:map_|vec_|cva_|net_)[a-z0-9_]+)"',source.read_text(encoding="utf8")):
                 if tag not in {"map_key"}:

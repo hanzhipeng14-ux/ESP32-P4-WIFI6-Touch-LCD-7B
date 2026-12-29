@@ -1,4 +1,5 @@
 #include "v2_monitor.hpp"
+#include "Detection.hpp"
 #include "v2_diagnostics.hpp"
 #include "v2_display_stats.hpp"
 #include "v2_trace.hpp"
@@ -216,6 +217,7 @@ void tick()
     auto radio = wifi::view(0);
     const auto &m = s.memory;
     const auto perf = display_stats();
+    const auto gps=sensors::position();
     const auto *app = esp_app_get_description();
     char image[17];
     for (int i = 0; i < 8; ++i) snprintf(image + 2*i, 3, "%02x", unsigned(app->app_elf_sha256[i]));
@@ -224,6 +226,7 @@ void tick()
         "\"image\":\"%s\",\"reset\":%u,\"seq\":%u,\"uptime\":%lld,\"rssi\":%d,\"cpu\":[%d,%d],"
         "\"ram\":[%zu,%zu,%zu],\"dma\":[%zu,%zu,%zu],\"psram\":[%zu,%zu,%zu],"
         "\"flash\":[%zu,%zu,%u],\"cursor\":%u,\"scene\":[%u,%u],"
+        "\"gps\":[%d,%d,%d,%lld,%lld],"
         "\"display\":[%u,%u,%d,%u,%u,%u,%u,%u,%d],\"timing\":[%u,%u,%u,%u,%u,%u],\"monitor\":[%u,%u,%u]}",
         device, boot, app->version, image, unsigned(esp_reset_reason()), unsigned(s.sequence), (long long)s.uptime_us,
         radio.signal, int(s.cpu[0]), int(s.cpu[1]),
@@ -232,6 +235,7 @@ void tick()
         m.psram.usage.used, m.psram.usage.total, m.psram.largest,
         m.flash.app.used, m.flash.app.total, unsigned(m.flash.chip_bytes), unsigned(cursor),
         desktop_scene(), unsigned(radio.baseline),
+        gps.state,gps.used,gps.visible,(long long)gps.elapsed,(long long)gps.first,
         unsigned(perf.elapsed_us), unsigned(perf.frames), int(perf.syncs), unsigned(perf.draw_us),
         unsigned(perf.flush_us), unsigned(perf.pixels), unsigned(perf.slow), unsigned(perf.bytes),
         int(perf.external), unsigned(perf.handlers), unsigned(perf.handler_us),

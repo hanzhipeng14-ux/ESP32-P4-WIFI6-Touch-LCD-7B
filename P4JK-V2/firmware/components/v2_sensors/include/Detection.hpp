@@ -21,6 +21,14 @@ struct Detection : PowerDetail {
     bool locked;
     int64_t now_ms;
 };
+struct Coordinates { int32_t lon,lat; };
+struct Position {
+    Coordinates last{};
+    bool known{};
+    int state{},used{-1},visible{-1}; // idle, searching UART, searching fix, fixed, 2D, 3D, lost, fault
+    int64_t elapsed{},first{-1};
+};
+Position position();
 // Used exclusively by settings or the map. Drivers live on the temporary worker.
 bool detect_open(uint32_t parent,bool gps_only=false);
 void detect_close();

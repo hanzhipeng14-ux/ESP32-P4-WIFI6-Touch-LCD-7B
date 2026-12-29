@@ -8,7 +8,7 @@ import time
 import tkinter as tk
 from tkinter import ttk, messagebox
 
-from live import Client, Store, STAGES, ports, display_summary, differences
+from live import Client, Store, STAGES, ports, display_summary, gps_summary, differences
 
 
 COLORS = ("#5ee6a7","#6fbaff","#ffcd60","#ff857c","#cb9aff","#5fe3ee","#fb93d2","#dce9fa")
@@ -551,6 +551,7 @@ def install(root, parent, history, path, on_events):
             used,total,extra = s[k]
             tail = f"{extra/1024:9.1f}" if k!="flash" else f"{extra/1048576:.0f} MiB chip"
             lines.append(f"{k.upper():6} {used/1024:9.1f} / {total/1024:8.1f}   {used/total:7.1%}   {tail}" if total else k.upper()+"   N/A")
+        lines.extend(["", *gps_summary(s).split("    ", 1)])
         numbers.set("\n".join(lines))
         details.set(f"{s['device']}   ·   {s['firmware']}   ·   开机 {s['uptime']//1000000} 秒   ·   采样 #{s['seq']}   ·   DMA 属于 RAM，Flash 按应用分区计算")
 
