@@ -18,6 +18,7 @@ int main()
     GPS receiver{};
     feed(receiver,"GNRMC,123456.00,A,3000.000,S,12000.000,W,10,90,010125,,,A",1000);
     assert(receiver.fix.fixed && receiver.values.latitude_e7==-300000000);
+    assert(receiver.rmc_utc_us==1735734896000000LL);
     assert(receiver.values.longitude_e7==-1200000000);
     assert(std::abs(receiver.values.speed_mps-5.14444f)<0.001f);
     feed(receiver,"GNGGA,123456,3000.000,S,12000.000,W,1,09,0.8,52.4,M,4.2,M,,",1100);
@@ -28,6 +29,7 @@ int main()
     assert(receiver.rejected==1 && receiver.fix.fixed);
     feed(receiver,"GNRMC,123457,V,,,,,,,010125,,,N",2100);
     assert(!receiver.fix.fixed && !(receiver.valid&Latitude));
+    assert(!receiver.rmc_utc_us);
     receiver.expire(6500);
     assert(!receiver.valid && !receiver.fix.points);
 }

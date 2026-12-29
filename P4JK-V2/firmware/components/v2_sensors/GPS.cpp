@@ -36,6 +36,35 @@ bool coord(const char *s,const char *dir,bool lat,int32_t &out)
     return true;
 }
 bool digits(const char *s) { return std::strspn(s,"0123456789")==6; }
+// UTC ddmmyy + hhmmss[.fraction]. Do not let libc normalize invalid dates.
+constexpr int pair(const char *s) { return (s[0]-'0')*10+s[1]-'0'; }
+constexpr int64_t epoch(const char *date,const char *time)
+{
+    const int day=pair(date), month=pair(date+2), year=2000+pair(date+4);
+    const int h=pair(time), m=pair(time+2), s=pair(time+4);
+    if (year<2024 || month<1 || month>12 || day<1 || h>23 || m>59 || s>59) return 0;
+    constexpr int days[]={31,28,31,30,31,30,31,31,30,31,30,31};
+    const bool leap=year%4==0; // 2024..2099
+    if (day>days[month-1]+(leap && month==2)) return 0;
+    int total=10957+365*(year-2000)+(year-1997)/4+day-1;
+    for (int i=1;i<month;++i) total+=days[i-1]+(leap && i==2);
+    int sub=0;
+    if (time[6]) {
+        if (time[6]!='.' || !time[7]) return 0;
+        int weight=100000;
+        for (auto p=time+7;*p;++p) {
+            if (*p<'0' || *p>'9') return 0;
+            sub+=(*p-'0')*weight;
+            weight/=10;
+        }
+    }
+    return (total*86400LL+h*3600+m*60+s)*1000000+sub;
+}
+static_assert(epoch("010124","000000")==1704067200000000LL);
+static_assert(epoch("290224","000000.123")==1709164800123000LL);
+static_assert(epoch("311224","160000")+8LL*3600000000==epoch("010125","000000"));
+static_assert(epoch("290225","120000")==0 && epoch("310426","000000")==0);
+static_assert(epoch("010126","240000")==0 && epoch("010126","235960")==0);
 }
 
 bool GPS::feed(char c,int64_t ms)
@@ -129,6 +158,7 @@ bool GPS::parse(int64_t ms)
         if (std::isfinite(values.altitude_m) && !std::strcmp(f[10],"M")) valid|=Altitude;
     } else {
         fix.rmc_ms=ms;
+        rmc_utc_us=0;
         fix.date[0]=0;
         if (digits(f[9]) && !f[9][6]) {
             const char *d=f[9];
@@ -144,6 +174,9 @@ bool GPS::parse(int64_t ms)
     const int i=gga?2:3;
     fix.fixed=(gga ? fix.quality>0 && fix.quality<=5 : !std::strcmp(f[2],"A")) &&
         coord(f[i],f[i+1],true,values.latitude_e7) && coord(f[i+2],f[i+3],false,values.longitude_e7);
+    if (!gga && fix.fixed && fix.utc[0] && fix.date[0] &&
+        (count<=12 || (f[12][0]!='N' && f[12][0]!='S' && f[12][0]!='M')))
+        rmc_utc_us=epoch(f[9],f[1]);
     if (fix.fixed) valid|=Latitude|Longitude;
     else valid&=Satellites;
     return true;

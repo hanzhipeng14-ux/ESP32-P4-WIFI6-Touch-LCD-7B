@@ -1,5 +1,7 @@
 # APP 操作监控
 
+系统校时使用 system/clock。以 gps_sync、ntp_sync 的成功结果确认实际写入系统时间。ntp_request 表示一次网络请求周期，GPS 优先完成时记为 ntp_superseded。clock_zone 表示时区设置失败。监控排序与超时继续使用单调开机时间。验收时对比校时前后日期、北京时间跨日、断网和退出传感器后的走时，分别记录软件复位与完全断电结果。
+
 INA226 异常时，ina_status 下记录失败类型及释放后的 SDA/SCL 电平。ina_addr_nack、ina_reg_nack、ina_timeout、ina_id、ina_mode、ina_pins 分别对应地址、寄存器、超时、标识、模式及引脚故障。ina_both_low、ina_scl_low、ina_sda_low、ina_both_high 仅描述采样瞬间，不能单独认定接线原因。状态不变时不重复发送。
 
 设置中心传感器检测使用 system/sensors。sensor_open 记录页面申请，sensor_session 跟踪临时采集任务至驱动清理，ina_status、gps_link 合并同状态采样，仅记录首次结果和通信状态变化。sensor_info 进出详情，sensor_tab 切换详情，sensor_close 表示界面退出。退出后另核对 sensor_session 的结果及稳定后资源差额。GPS 通信成功不代表已定位。操作记录不存经纬度或原始报文。

@@ -1,6 +1,7 @@
 #include "Detection.hpp"
 #include "Battery.hpp"
 #include "GPS.hpp"
+#include "v2_clock.hpp"
 #include "PinConfig.h"
 #include "v2_trace.hpp"
 #include "driver/uart.h"
@@ -121,6 +122,10 @@ void worker(void *context)
                 d.gps_error=ESP_OK;
             }
             parser.expire(ms);
+            if (parser.rmc_utc_us) {
+                clock::gps(parser.rmc_utc_us);
+                parser.rmc_utc_us=0;
+            }
             if (change) {
                 if (parser.valid) publish(nav,ms,parser.valid,parser.values);
                 else fail(nav,ms,State::Waiting);

@@ -5,6 +5,7 @@ struct GPS {
     Values values{};
     uint16_t valid{};
     Fix fix{};
+    int64_t rmc_utc_us{};
     unsigned frames{}, rejected{}, n{};
     char line[152]{};
     bool feed(char c, int64_t ms);

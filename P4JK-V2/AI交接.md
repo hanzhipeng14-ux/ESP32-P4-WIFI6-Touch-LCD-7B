@@ -1,5 +1,7 @@
 # P4JK-V2 开发交接
 
+2026-12-29 17:28 · 统一校时已写。v2_clock::init 设置北京时间，tick 按单调时间补偿后写 UTC。传感器页开启时 GPS::parse 只提交同一有效 RMC 日期时间，最多每分钟校时一次。WiFi worker 拿到 IP 后按需启用 SNTP（ntp.aliyun.com、pool.ntp.org 交替），20 秒超时、60 秒重试，成功后 1 小时内不再请求，GPS 优先。无新增任务、无周期性 Flash 写入，SNTP 退出释放，峰值待测。P4 语法、日期断言、check_source 及 check_operations 8 项通过。未运行 GPS 用例或完整构建刷写，32/128 不变。待核对 output/monitor/operations.sqlite3 中 gps_sync、ntp_sync、断网走时、软复位及完全断电后重校。无外置 RTC 电池，不保证断电保时。
+
 2026-12-29 17:20 · 设置导航移至右侧，电池与定位详情、卫星信号、TF 操作均有右半屏入口。模拟器仅同步测试点击坐标。Battery::reg 保留首次故障阶段，电池详情显示释放后 SDA51/SCL52、电平、寄存器及错误码。monitor/operations.py 增加 ina_status 子项。未新增任务，字形资源增加 1564 B。语法、源码、坐标静态核对及 8 项 PC 操作测试通过。未构建、模拟或刷机，32/128 不变。旧版 263 原因待新版上板后查 output/monitor/operations.sqlite3 及电池详情，未确认通信恢复。
 
 2026-12-29 17:09 · 第 3 项代码已写，未实机验收，32/128 不变。tf_page.cpp 与 sensor_page.inc 在设置中心提供左右入口、双卡、详情及 GPS 信号分组。Battery::sample 仅用 SDA51/SCL52 软件 I²C 读 INA226，OUT1/2 解除预留。GPS::feed 解析 LC76G NMEA，UART1 RX4 轮试波特率，TX30 未启用。Detection::worker 使用临时 6 KiB 栈、4 KiB 接收缓冲及驱动开销，视图和共享副本按需用 PSRAM，退出请求清理。字形文件增加 19509 B。monitor/operations.py 与 README 记录会话及状态。P4 语法检查、check_source 和 check_operations 8 项通过，tests/gps_cases.cpp 仅语法通过。未完整编译、模拟、刷机或测量回收。下一步核对 0x40、R010 极性、GPS 锁定及丢失、右侧操作和关闭后稳定内存，查 output/monitor/operations.sqlite3 的 sensor_session。未做电量和续航估算。

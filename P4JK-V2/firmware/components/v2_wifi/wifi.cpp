@@ -1,4 +1,5 @@
 #include "v2_wifi.hpp"
+#include "v2_clock.hpp"
 #include "v2_trace.hpp"
 #include "esp_event.h"
 #include "esp_log.h"
@@ -436,6 +437,7 @@ void worker(void *)
                 if (stopping) break;
             }
             poll_link();
+            clock::network(online);
             vTaskDelay(pdMS_TO_TICKS(150));
         }
     } else {
@@ -449,6 +451,7 @@ void worker(void *)
     }
     flush_power();
     auto off = trace::begin({"wifi", "radio", "power_down"});
+    clock::network(false);
     close_list();
     trace::finish(attempt, ESP_ERR_INVALID_STATE);
     // No new commands or scan results can be published during teardown.

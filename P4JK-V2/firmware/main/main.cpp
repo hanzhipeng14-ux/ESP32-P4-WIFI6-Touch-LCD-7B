@@ -6,6 +6,7 @@
 #include "v2_wifi.hpp"
 #include "v2_monitor.hpp"
 #include "v2_cpu_guard.hpp"
+#include "v2_clock.hpp"
 #include "v2_storage.hpp"
 #include "v2_file_server.hpp"
 
@@ -14,6 +15,7 @@ using namespace v2;
 uint32_t sequence = 0;
 void sample()
 {
+    v2::clock::tick();
     const auto start = esp_timer_get_time();
     if (++sequence == 0) ++sequence;
     Sample value{};
@@ -44,6 +46,7 @@ Module diagnostics{"diagnostics", start_page, pause_page};
 
 esp_err_t boot()
 {
+    v2::clock::init();
     metrics.tick = sample;
     metrics.period_us = 1000000;
     monitor::bind(events());
