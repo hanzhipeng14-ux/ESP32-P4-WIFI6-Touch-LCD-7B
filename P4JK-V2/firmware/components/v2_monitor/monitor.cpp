@@ -1,6 +1,4 @@
 #include "v2_monitor.hpp"
-#include "boot_probe.hpp"
-#include "font_probe.hpp"
 #include "v2_diagnostics.hpp"
 #include "v2_display_stats.hpp"
 #include "v2_trace.hpp"
@@ -50,7 +48,6 @@ void change_mode(unsigned requested)
     if (mode == requested && !degraded) return;
     degraded = 0;
     if (requested == 0) {
-        probe::disconnect();
         details(false);
         trace::enable(false);
         monitor_display(false);
@@ -188,8 +185,6 @@ void sample_status(Sample &value)
             }
             idle[core] = current;
         }
-        probe::sample(now,idle);
-        if (probe::ticks_ready()) fonts::probe_sample(now,cpu);
         last = now;
     }
     value.cpu[0] = cpu[0];
@@ -244,8 +239,7 @@ void tick()
         mode, degraded, unsigned(trace::unavailable_through()));
     if (n > 0 && size_t(n) < sizeof(line)) emit(line);
     else ESP_LOGE("monitor", "Sample too long");
-    probe::transmit(device,boot,image,line,sizeof(line),emit);
 }
 
-esp_err_t stop() { probe::stop(); change_mode(0); return ESP_OK; }
+esp_err_t stop() { change_mode(0); return ESP_OK; }
 }

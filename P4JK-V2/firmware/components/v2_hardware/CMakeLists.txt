@@ -1,6 +1,6 @@
 idf_component_register(SRCS "diagnostics.cpp" "display_stats.cpp" "wifi_page.cpp" "gesture.cpp" "launcher.cpp" "home_fonts.c"
     EMBED_FILES "gemini.bgr" "faces.a4" INCLUDE_DIRS "include"
-    REQUIRES v2_events v2_statusbar PRIV_REQUIRES v2_fonts v2_settings esp_lcd esp_timer esp_hw_support v2_trace v2_wifi)
+    REQUIRES v2_events v2_statusbar PRIV_REQUIRES v2_settings esp_lcd esp_timer esp_hw_support v2_trace v2_wifi)
 
 target_link_options(${COMPONENT_LIB} INTERFACE
     "-Wl,--wrap=esp_lcd_dpi_panel_register_event_callbacks"

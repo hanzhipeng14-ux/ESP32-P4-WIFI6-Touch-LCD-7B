@@ -5,6 +5,7 @@
 #include "v2_runtime.hpp"
 #include "v2_wifi.hpp"
 #include "v2_monitor.hpp"
+#include "v2_cpu_guard.hpp"
 #include "v2_storage.hpp"
 #include "v2_file_server.hpp"
 
@@ -18,6 +19,7 @@ void sample()
     Sample value{};
     value.sequence = sequence;
     value.uptime_us = start;
+    cpu_guard::check(start);
     monitor::sample_status(value);
     value.memory = measure_memory();
     value.sample_us = esp_timer_get_time() - start;
@@ -79,6 +81,7 @@ extern "C" void app_main()
     } else {
         ESP_LOGE("boot", "Startup failed: %s", esp_err_to_name(err));
     }
+    v2::cpu_guard::stop();
     const auto cleanup = runtime.stop();
     if (cleanup != ESP_OK) ESP_LOGE("boot", "Cleanup incomplete: %s", esp_err_to_name(cleanup));
     // app_main may return; the event group and callback targets have static lifetime.

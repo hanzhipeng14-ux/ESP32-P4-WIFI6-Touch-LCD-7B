@@ -19,12 +19,6 @@ WiFi 的 auto_on 表示开机申请保持，是否联网成功看 connect。manu
 - 操作清单包括 fault_mode 及 fault_normal / fault_stop / fault_view / fault_buffer，end_all / retry_all 下的 end_instance 或 retry_cleanup → close → close_audit 和失败时的 cleanup_failed，最后 batch_complete。单卡从 card_end 进入同一流程。按 id、parent 关联，批次总耗时看父操作，remaining 看回收审计。系统拆页中断批次时父操作记录失败，系统清理禁用模拟。
 - 实机待验。四实例混合模式应关闭正常项、保留三张失败卡。先单项重试，再创建普通实例，Retry All 后普通实例应保留。最后全部结束，检查各实例末次审计归零、操作序号连续、监控及共享网络仍可用。退出后在场景 1 稳定至少 30 秒，同设备同镜像同条件对照冷启动或预热基准，DMA 单列。缺样不判通过。
 
-## 启动双核诊断
-
-先重启新版 PC 监控，再连接支持 boot_cpu 的固件。打开「故障记录」，刷新并选择启动行。显示从首次系统采样开始最多 6 个测量点的相邻增量。Tick 为 FreeRTOS 的节拍回调次数，空闲循环为 Idle 钩子调用次数，空闲计时是任务切换累计时间的差值。三者不能相互替代。Idle 回调返回 true，不禁止 CPU 等待中断。回调注册失败显示缺测，首点与断档不计算差值。
-
-上电不采信残留内存。看门狗或 panic 后仅在内部 noinit 数据保留、校验和镜像匹配时补传上一启动的开机窗口，不代表崩溃前最后几秒。断电、复位期间 RAM 被覆盖、监控未连接或故障过早都可能缺测。按设备、镜像、上报启动、原始启动、序号去重，补传不会改写崩溃归属。每次重新启用 COM 监控可重发，不写 Flash。旧 PC 不认识新增诊断行，请先更新 PC 端。
-
 ## 01.37 系统导航
 
 底部 36 px 由系统独占。有效上滑松手记录 `swipe_home`，停留记录 `swipe_hold`，取消记录 `gesture_cancel`。不记录坐标、轨迹或键值。父操作覆盖按下到路由完成。管理器打开、关闭和右侧 Home 分别记录 `manager_open`、`manager_close`、`manager_home`。挂起记录 `app_suspend`，路由失败记录 `switch_failed`。设置页沿用 WiFi 的 close 和 close_audit。id、parent 仅表示操作关系。

@@ -170,9 +170,6 @@ class Store:
                 reason TEXT, abnormal INTEGER, core INTEGER, registers TEXT, snapshot TEXT,
                 UNIQUE(device,boot,kind));
             CREATE INDEX IF NOT EXISTS faults_time ON faults(received);
-            CREATE TABLE IF NOT EXISTS boot_cpu(
-                device TEXT, image TEXT, reporter TEXT, origin TEXT, idx INTEGER, payload TEXT,
-                PRIMARY KEY(device,image,reporter,origin,idx));
             CREATE INDEX IF NOT EXISTS op_filters ON operations(device,boot,app,module,action);
             CREATE TABLE IF NOT EXISTS monitor_settings(name TEXT PRIMARY KEY,value TEXT);
             CREATE TABLE IF NOT EXISTS block_parts(
@@ -466,33 +463,6 @@ class Store:
             raise ValueError("invalid control")
         return f"@M1{mode}{boot}{ack:08x}{missing:03x}\n".encode("ascii")
 
-    def boot_cpu(self,obj):
-        fields = "v type device boot image origin idx mask us ticks visits idle".split()
-        if "irq" in obj:
-            fields.append("irq")
-            irq = obj["irq"]
-            if (not isinstance(irq,list) or len(irq)!=20 or
-                    any(type(v) is not int or not 0<=v<=0xffffffff for v in irq)
-                    or irq[8]>4 or irq[9]>2):
-                raise ValueError("invalid boot IRQ snapshot")
-        if (set(obj) != set(fields) or type(obj["v"]) is not int or obj["v"] != 1
-                or any(not isinstance(obj[k],str) or not re.fullmatch("[0-9a-f]{%d}" % n,obj[k])
-                       for k,n in (("device",12),("boot",16),("image",16),("origin",16)))
-                or any(type(obj[k]) is not int or not 0 <= obj[k] <= limit
-                       for k,limit in (("idx",5),("mask",15),("us",0xffffffff)))
-                or any(not isinstance(obj[k],list) or len(obj[k]) != 2 or
-                       any(type(v) is not int or not 0 <= v <= 0xffffffff for v in obj[k])
-                       for k in ("ticks","visits","idle"))):
-            raise ValueError("invalid boot CPU record")
-        key = tuple(obj[k] for k in ("device","image","boot","origin","idx"))
-        with self.db:
-            old = self.db.execute("""SELECT payload FROM boot_cpu WHERE
-                device=? AND image=? AND reporter=? AND origin=? AND idx=?""",key).fetchone()
-            if old and json.loads(old[0]) != obj:
-                raise ValueError("conflicting boot CPU record")
-            if not old:
-                self.db.execute("INSERT INTO boot_cpu VALUES(?,?,?,?,?,?)",(*key,json.dumps(obj)))
-
     def accept(self, raw):
         marker = b"@P4JK "
         if marker not in raw:
@@ -502,7 +472,7 @@ class Store:
         if not isinstance(obj,dict):
             raise ValueError("invalid record")
         if obj.get("type") == "boot_cpu":
-            return self.boot_cpu(obj)
+            return None  # Ignore legacy diagnostic frames without changing crash association.
         if (self.panic_id and "device" in obj and "boot" in obj) or (
                 self.latest and (obj.get("device"),obj.get("boot")) != (self.latest["device"],self.latest["boot"])):
             self.reset_capture()

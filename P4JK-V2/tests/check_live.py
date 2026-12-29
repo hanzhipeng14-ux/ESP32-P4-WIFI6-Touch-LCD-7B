@@ -168,60 +168,12 @@ class Baselines(unittest.TestCase):
 
 
 class Live(unittest.TestCase):
-    def test_boot_cpu_replay(self):
-        import dashboard
+    def test_legacy_probe_ignored(self):
         h = History(":memory:")
         self.addCleanup(h.db.close)
         store = live.Store(h)
-        s = dict(sample(),reset=5)
-        store.save(s,[],None)
-        key = s["device"],s["image"],s["boot"]
-        point = dict(v=1,type="boot_cpu",device=s["device"],image=s["image"],boot=s["boot"],
-                     origin="a"*16,idx=0,mask=15,us=72000,ticks=[0,0],visits=[0,0],idle=[0,0])
-        def send(obj):
-            return store.accept(b"@P4JK "+json.dumps(obj).encode())
-        def lines():
-            return "\n".join(dashboard.boot_cpu_lines(h.db,*key))
-        self.assertIn("无启动双核",lines())
-        stuck = dict(point,idx=1,us=1072000,ticks=[100,0],visits=[105,1],idle=[964000,0])
-        for obj in (stuck,point,stuck,dict(point,origin=s["boot"]),
-                    dict(stuck,origin=s["boot"],ticks=[100,100],visits=[105,102],idle=[964000,999000])):
-            self.assertIsNone(send(obj))
-        self.assertIn("上次启动补传",lines())
-        self.assertIn("Tick 100 / 0    空闲循环 105 / 1",lines())
-        self.assertIn("Tick 100 / 100",lines())
-        self.assertEqual(h.db.execute("SELECT count(*) FROM boot_cpu").fetchone()[0],4)
-        self.assertEqual(h.db.execute("SELECT count(*) FROM faults").fetchone()[0],1)
-        self.assertIs(store.latest,s)
-        send(dict(stuck,idx=3,us=3072000))
-        self.assertIn("前一条缺失",lines())
-        send(dict(stuck,idx=4,us=4072000,mask=5,ticks=[200,0]))
-        self.assertIn("Tick 100 / 缺测",lines())
-        send(dict(stuck,idx=5,us=5072000,irq=[0]*8+[4,1,42,8,257,0,8]+[0]*5))
-        self.assertIn("CLIC 00000101",lines())
-        self.assertIn("CPU1 下次空闲 未采到",lines())
-        for bad in (dict(point,idx=6),dict(point,mask=True),dict(point,us=-1),
-                    dict(point,ticks=[0]),dict(point,origin="bad"),dict(stuck,idle=[1,2])):
-            with self.assertRaises(ValueError):
-                send(bad)
-
-    def test_boot_cpu_wire(self):
-        import re
-        src = (Path(__file__).resolve().parents[1]/"firmware/components/v2_monitor/boot_probe.cpp").read_text(encoding="utf8")
-        fields = src.split("snprintf(line,size,",1)[1].split("device,boot,image,r.id",1)[0]
-        fmt = "".join(json.loads(x.strip().rstrip(",")) for x in
-                      fields.replace('" PRIx64 "',"x").strip().splitlines())
-        raw = (fmt % tuple(["a"*12,"b"*16,"c"*16,1,5,15]+[0xffffffff]*15+[4,2]+[0xffffffff]*10)).encode()
-        self.assertLess(len(raw),896)
-        h = History(":memory:")
-        self.addCleanup(h.db.close)
-        live.Store(h).accept(b"@P4JK "+raw)
-        self.assertEqual(h.db.execute("SELECT origin FROM boot_cpu").fetchone()[0],"0"*15+"1")
-        obj = json.loads(raw)
-        self.assertEqual(len(obj["irq"]),20)
-        for bad in ([],[0]*19,[0]*9+[3]+[0]*10,[True]*20):
-            with self.assertRaises(ValueError):
-                live.Store(h).accept(b"@P4JK "+json.dumps(dict(obj,irq=bad)).encode())
+        self.assertIsNone(store.accept(b'@P4JK {"type":"boot_cpu"}'))
+        self.assertIsNone(h.db.execute("SELECT name FROM sqlite_master WHERE name='boot_cpu'").fetchone())
 
     def test_reset_history(self):
         h = History(":memory:")
