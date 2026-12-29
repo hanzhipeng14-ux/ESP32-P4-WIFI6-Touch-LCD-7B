@@ -153,7 +153,7 @@ void draw(lv_timer_t *)
     if (wifi_visible() || desktop_scene() == 2) return;
     const auto s = channel.read();
     if (launcher::layout()!=1) {
-        if (desktop_scene()!=3) launcher::draw(s,wifi::view(0).ip[0]!=0);
+        if (desktop_scene()!=3) launcher::draw(s,wifi::view(0));
         return;
     }
     if (!s.sequence || s.sequence == rendered) return;

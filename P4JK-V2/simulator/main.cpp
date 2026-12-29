@@ -132,6 +132,16 @@ void verify()
     advance(450);
     check(desktop_scene()==4,"Home");
     snapshot("home.bmp");
+    auto sample=events().read();
+    sample.cpu[0]=1000;
+    sample.cpu[1]=810;
+    sample.memory.internal.usage.total=0;
+    auto radio=wifi::view(0);
+    radio.ip[0]='1';
+    radio.signal=-52;
+    launcher::draw(sample,radio);
+    lv_refr_now(lv_display_get_default());
+    snapshot("limits.bmp");
     tap(620,190); check(desktop_scene()==5,"Settings");
     snapshot("settings.bmp");
     tap(730,174); check(wifi_visible(),"Settings WiFi");
@@ -147,8 +157,12 @@ void verify()
     swipe(false); check(!app::foreground(),"Suspend");
     swipe(true); tap(870,360);
     check(!app::list(nullptr,0) && desktop_scene()==4,"End all");
-    tap(495,22); check(desktop_scene()==1,"Status");
-    swipe(false); check(desktop_scene()==4,"Return");
+    for (int x : {65,190,315,450,600,750}) {
+        tap(x,22); check(desktop_scene()==1,"Status");
+        swipe(false); check(desktop_scene()==4,"Return");
+    }
+    tap(841,22); check(wifi_visible(),"Status WiFi");
+    swipe(false); check(!wifi_visible() && desktop_scene()==4,"WiFi return");
 }
 }
 
