@@ -1,12 +1,13 @@
 #include "lvgl.h"
 #include "gesture.hpp"
 #include "launcher.hpp"
+#include "v2_statusbar.hpp"
 #include "v2_app.hpp"
 #include "wifi_page.hpp"
 #include <windows.h>
 #include <cstdio>
 #include <ctime>
-namespace v2::launcher { extern const std::tm *test_time; }
+namespace v2 { extern const std::tm *test_time; }
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -134,8 +135,13 @@ void verify()
     advance(450);
     check(desktop_scene()==4,"Home");
     snapshot("home.bmp");
+    check(statusbar::visible(),"Status missing");
+    statusbar::hide();
+    check(!statusbar::visible(),"Fullscreen");
+    statusbar::show();
+    check(statusbar::visible(),"Restore status");
     std::tm clock{};
-    launcher::test_time=&clock;
+    test_time=&clock;
     advance(300);
     snapshot("unsynced.bmp");
     clock.tm_year=126;
@@ -151,7 +157,7 @@ void verify()
     clock.tm_min=clock.tm_sec=0;
     advance(300);
     snapshot("noon.bmp");
-    launcher::test_time=nullptr;
+    test_time=nullptr;
     advance(300);
     auto sample=events().read();
     sample.cpu[0]=1000;
@@ -160,23 +166,33 @@ void verify()
     auto radio=wifi::view(0);
     radio.ip[0]='1';
     radio.signal=-52;
-    launcher::draw(sample,radio);
+    statusbar::draw(sample,radio,60,&clock);
     lv_refr_now(lv_display_get_default());
     snapshot("limits.bmp");
     tap(620,190); check(desktop_scene()==5,"Settings");
     snapshot("settings.bmp");
     tap(730,174); check(wifi_visible(),"Settings WiFi");
+    snapshot("wireless.bmp");
     swipe(false); check(!wifi_visible() && desktop_scene()==4,"Leave WiFi");
     tap(860,190); check(desktop_scene()==1,"Monitor");
+    advance(300);
+    snapshot("diagnostics.bmp");
     swipe(false); check(desktop_scene()==4,"Leave monitor");
     tap(615,416); check(wifi_visible(),"WiFi");
     swipe(false);
     tap(870,405); const auto id=app::foreground();
     check(id!=0,"Launch test");
+    snapshot("app.bmp");
+    tap(841,22);
+    check(wifi_visible() && !app::foreground(),"App to status WiFi");
+    swipe(false);
+    swipe(true);
+    tap(875,228); check(app::foreground()==id,"Resume after status WiFi");
     swipe(true); check(desktop_scene()==2 && !app::foreground(),"Manager");
-    tap(875,200); check(app::foreground()==id,"Restore");
+    snapshot("manager.bmp");
+    tap(875,228); check(app::foreground()==id,"Restore");
     swipe(false); check(!app::foreground(),"Suspend");
-    swipe(true); tap(870,360);
+    swipe(true); tap(870,375);
     check(!app::list(nullptr,0) && desktop_scene()==4,"End all");
     for (int x : {65,190,315,450,600,750}) {
         tap(x,22); check(desktop_scene()==1,"Status");
@@ -212,7 +228,7 @@ try {
     check(start_panel(owner)==ESP_OK && start_page(owner)==ESP_OK,"Start");
     const bool test=argc==2 && !std::strcmp(argv[1],"--verify");
     if (test) verify(); else run_window();
-    check(owner.drain()==ESP_OK && !owner.count(),"Shutdown");
+    check(owner.drain()==ESP_OK && !owner.count() && !statusbar::visible(),"Shutdown");
     if (test) std::puts("PASS P4 simulator");
     return 0;
 } catch (const std::exception &err) {

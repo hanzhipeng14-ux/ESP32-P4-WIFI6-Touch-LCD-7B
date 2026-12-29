@@ -8,6 +8,7 @@ struct Desktop {
     esp_err_t (*manager)(uint32_t parent);
     esp_err_t (*shutdown)();
     esp_err_t (*launch)(uint32_t parent);
+    bool (*foreground)();
 };
 esp_err_t start_diagnostics(Resources &, const Desktop &);
 esp_err_t leave_settings(uint32_t parent);

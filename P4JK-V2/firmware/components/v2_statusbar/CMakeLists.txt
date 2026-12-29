@@ -1,0 +1,2 @@
+idf_component_register(SRCS "statusbar.cpp" INCLUDE_DIRS "include"
+    REQUIRES v2_events v2_wifi lvgl__lvgl)

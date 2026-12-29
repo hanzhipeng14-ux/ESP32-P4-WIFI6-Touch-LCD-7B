@@ -4,6 +4,6 @@
 namespace v2 {
 esp_err_t start_page(Resources &owner)
 {
-    return start_diagnostics(owner, {taskmgr::home, taskmgr::open, taskmgr::shutdown, taskmgr::launch});
+    return start_diagnostics(owner, {taskmgr::home, taskmgr::open, taskmgr::shutdown, taskmgr::launch, taskmgr::foreground});
 }
 }

@@ -1,4 +1,5 @@
 #include "test_app.hpp"
+#include "v2_statusbar.hpp"
 #include "v2_gesture.hpp"
 #include "v2_trace.hpp"
 #include "esp_heap_caps.h"
@@ -103,8 +104,8 @@ esp_err_t start_client(app::Id id, void *context)
         return allocate.result;
     }
     lv_obj_remove_style_all(page);
-    lv_obj_set_pos(page,0,0);
-    lv_obj_set_size(page,gesture::width,gesture::edge);
+    lv_obj_set_pos(page,0,statusbar::height);
+    lv_obj_set_size(page,gesture::width,statusbar::content_height);
     lv_obj_remove_flag(page,LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(page,LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_style_bg_color(page,lv_color_hex(0x102333),0);

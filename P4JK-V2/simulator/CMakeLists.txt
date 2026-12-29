@@ -32,8 +32,9 @@ string(SUBSTRING "${memory}" ${offset} -1 leases)
 file(CONFIGURE OUTPUT leases.cpp CONTENT "#include \"v2_memory.hpp\"\nnamespace v2 {\n@leases@" @ONLY)
 add_executable(P4Simulator main.cpp devices.cpp "${CMAKE_CURRENT_BINARY_DIR}/leases.cpp"
     "${F}/main/desktop.cpp" "${C}/v2_system/app.cpp"
-    "${H}/diagnostics.cpp" "${H}/launcher.cpp" "${H}/home_fonts.c"
+    "${C}/v2_statusbar/statusbar.cpp" "${H}/diagnostics.cpp" "${H}/launcher.cpp" "${H}/home_fonts.c"
     "${H}/wifi_page.cpp" "${H}/gesture.cpp" "${T}/task_manager.cpp" "${T}/test_app.cpp")
+target_include_directories(P4Simulator PRIVATE "${C}/v2_statusbar/include")
 target_link_libraries(P4Simulator PRIVATE lv user32 gdi32)
 foreach(asset faces.a4 gemini.bgr)
     configure_file("${H}/${asset}" "${CMAKE_CURRENT_BINARY_DIR}/${asset}" COPYONLY)

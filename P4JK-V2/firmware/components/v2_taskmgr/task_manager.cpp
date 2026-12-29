@@ -1,4 +1,5 @@
 #include "v2_taskmgr.hpp"
+#include "v2_statusbar.hpp"
 #include "v2_diagnostics.hpp"
 #include "v2_gesture.hpp"
 #include "v2_app.hpp"
@@ -297,8 +298,8 @@ lv_obj_t *control(lv_obj_t *root, int x, int y, int width, const char *text,
 bool build(lv_obj_t *root)
 {
     lv_obj_remove_style_all(root);
-    lv_obj_set_size(root,gesture::width,gesture::edge);
-    lv_obj_set_pos(root,0,0);
+    lv_obj_set_size(root,gesture::width,statusbar::content_height);
+    lv_obj_set_pos(root,0,statusbar::height);
     lv_obj_add_flag(root,LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(root,LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(root,lv_color_hex(0x102333),0);
@@ -307,7 +308,7 @@ bool build(lv_obj_t *root)
     lv_obj_set_style_text_color(root,lv_color_hex(0xe5f2f4),0);
     auto *title = label(root,44,38,"Running apps");
     ui.empty = label(root,290,250,"No running apps");
-    ui.notice = label(root,44,506,"");
+    ui.notice = label(root,44,478,"");
     ui.position = label(root,670,38,"");
     ui.card = lv_obj_create(root);
     if (!title || !ui.empty || !ui.notice || !ui.position || !ui.card) return false;
@@ -333,18 +334,20 @@ bool build(lv_obj_t *root)
     lv_obj_set_style_text_color(ui.state,lv_color_hex(0x5cd8bb),0);
     lv_obj_set_style_text_color(hint,lv_color_hex(0xb0c7d9),0);
     if (!lv_obj_add_event_cb(ui.card,card_event,LV_EVENT_ALL,nullptr)) return false;
-    ui.create = control(root,768,14,220,"New Test",0x146b62);
-    ui.prev = control(root,768,92,104,"Prev",0x28506a);
-    ui.next = control(root,884,92,104,"Next",0x28506a);
-    ui.restore = control(root,768,170,220,"Restore",0x166797);
-    ui.end = control(root,768,248,220,"End",0xa63b42);
-    ui.all = control(root,768,326,220,"End All",0xa63b42);
-    ui.retry = control(root,768,404,220,"Retry All",0x89551c);
-    ui.home = control(root,768,482,220,"Home",0x28506a,return_home);
+    ui.create = control(root,768,8,220,"New Test",0x146b62);
+    ui.prev = control(root,768,81,104,"Prev",0x28506a);
+    ui.next = control(root,884,81,104,"Next",0x28506a);
+    ui.restore = control(root,768,154,220,"Restore",0x166797);
+    ui.end = control(root,768,227,220,"End",0xa63b42);
+    ui.all = control(root,768,300,220,"End All",0xa63b42);
+    ui.retry = control(root,768,373,220,"Retry All",0x89551c);
+    ui.home = control(root,768,446,220,"Home",0x28506a,return_home);
     return ui.create && ui.prev && ui.next && ui.restore && ui.end &&
            ui.all && ui.retry && ui.home;
 }
 }
+
+bool foreground() { return app::foreground()!=0; }
 
 esp_err_t launch(uint32_t parent)
 {
@@ -357,6 +360,7 @@ esp_err_t launch(uint32_t parent)
 esp_err_t home(uint32_t parent)
 {
     if (batch.timer) return ESP_ERR_INVALID_STATE;
+    statusbar::show();
     if (panel) {
         close_panel(parent);
         return ESP_OK;
@@ -385,6 +389,7 @@ esp_err_t open(uint32_t parent)
         ui = {};
         return failure(op.id(),op.result);
     }
+    statusbar::show();
     panel = root;
     manager_visible(true,false);
     refresh();

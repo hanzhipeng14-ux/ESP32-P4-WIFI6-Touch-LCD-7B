@@ -1,6 +1,6 @@
 #include "launcher.hpp"
 #include "wifi_page.hpp"
-#include "v2_display_stats.hpp"
+#include "v2_statusbar.hpp"
 #include "v2_trace.hpp"
 #include <atomic>
 #include <cstdio>
@@ -32,17 +32,13 @@ const lv_font_t *font(Face face)
 }
 
 namespace {
-constexpr uint32_t colors[] = {0x4fe8ff,0xffcc45,0x54edb2,0xffa659,0xc59aff};
 struct Screen {
-    lv_obj_t *root, *settings, *clock, *date, *small, *value[5], *bar[5], *hz, *pulse[6];
-    lv_obj_t *com, *signal[4], *error;
+    lv_obj_t *root, *settings, *clock, *date;
+    lv_obj_t *error;
     lv_obj_t *hands[3];
     lv_point_precise_t points[3][2];
     int seconds = -1;
     Desktop hooks;
-    unsigned tick;
-    int previous[5];
-    bool initialized;
 };
 Screen ui{};
 lv_image_dsc_t image{};
@@ -56,9 +52,8 @@ void hide(lv_obj_t *obj, bool hidden)
     else lv_obj_remove_flag(obj,LV_OBJ_FLAG_HIDDEN);
 }
 
-void click(lv_event_t *event)
+void enter(Action action)
 {
-    const auto action = uintptr_t(lv_event_get_user_data(event));
     trace::Scope op({"system","desktop",names[action]});
     hide(ui.error,true);
     switch (action) {
@@ -71,7 +66,7 @@ void click(lv_event_t *event)
         current.store(1);
         break;
     case Wifi:
-        open_wifi(event);
+        open_wifi(nullptr);
         if (!wifi_visible()) op.result = ESP_FAIL;
         break;
     case Test:
@@ -82,6 +77,11 @@ void click(lv_event_t *event)
         break;
     }
     if (op.result != ESP_OK) hide(ui.error,false);
+}
+
+void click(lv_event_t *event)
+{
+    enter(Action(uintptr_t(lv_event_get_user_data(event))));
 }
 
 lv_obj_t *box(lv_obj_t *parent,int x,int y,int w,int h,uint32_t color,int radius)
@@ -210,6 +210,13 @@ void set(lv_obj_t *obj,const char *text)
 }
 }
 
+void navigate(bool wireless)
+{
+    if (!ui.root || (wireless && wifi_visible())) return;
+    if (ui.hooks.home(0)!=ESP_OK) return;
+    enter(wireless ? Wifi : Monitor);
+}
+
 unsigned layout() { return current.load(); }
 void reset() { ui = {}; current.store(1); }
 
@@ -236,6 +243,8 @@ bool mount(lv_obj_t *page, const Desktop &hooks)
     if (!root) return false;
     lv_image_set_src(root,&image);
     lv_obj_add_flag(root,LV_OBJ_FLAG_CLICKABLE);
+    // The original artwork includes a baked-in header. Never expose it in full screen.
+    if (!box(root,0,0,1024,statusbar::height,0x050a19,0)) return false;
     if (!dial(root)) return false;
     ui.clock = label(root,30,386,"--:--:--",Face::Clock);
     ui.date = label(root,30,470,"时间未同步",Face::Date,0xd8e7ff);
@@ -244,52 +253,8 @@ bool mount(lv_obj_t *page, const Desktop &hooks)
         lv_obj_set_width(text,460);
         lv_obj_set_style_text_align(text,LV_TEXT_ALIGN_CENTER,0);
     }
-    ui.small = label(root,961,11,"--:--",Face::Status);
-    auto *strip = box(root,0,0,858,43,0x050a19,0);
-    ui.com = box(root,899,17,8,8,0x64748b,4);
-    if (!ui.clock || !ui.date || !ui.small || !ui.com || !strip) return false;
-    constexpr int left[] = {10,132,254,392,530,694,814};
-    constexpr const char *titles[] = {"C0","C1","RAM","DMA","PSRAM"};
-    for (int i=0;i<6;++i) {
-        const int w=left[i+1]-left[i]-8;
-        const int x=left[i]+1;
-        if (i==5) {
-            ui.hz=label(strip,x+54,11,"--Hz",Face::Status,0x99efff);
-            if (!ui.hz) return false;
-            for (int j=0;j<6;++j) {
-                ui.pulse[j]=box(strip,x+14+5*j,21,3,2,0x5dd6ff,1);
-                if (!ui.pulse[j]) return false;
-            }
-            continue;
-        }
-        auto *name=label(strip,x+8,13,titles[i],Face::Status,colors[i]);
-        ui.value[i]=label(strip,x+w-48,11,"--",Face::Status);
-        auto *track=box(strip,x+w-82,19,34,5,0x26344e,3);
-        ui.bar[i]=box(strip,x+w-82,19,1,5,colors[i],3);
-        if (!name || !ui.value[i] || !track || !ui.bar[i]) return false;
-        lv_obj_set_style_text_font(name,&lv_font_montserrat_14,0);
-        lv_obj_set_width(ui.value[i],39);
-        lv_obj_set_style_text_align(ui.value[i],LV_TEXT_ALIGN_RIGHT,0);
-        hide(ui.bar[i],true);
-    }
-    ui.signal[0]=box(strip,839,27,5,5,0xffffff,3);
-    if (!ui.signal[0]) return false;
-    for (int i=1;i<=3;++i) {
-        const int r=4+i*4;
-        auto *arc=ui.signal[i]=lv_arc_create(strip);
-        if (!arc) return false;
-        lv_obj_remove_style_all(arc);
-        lv_obj_remove_flag(arc,LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_set_pos(arc,841-r,29-r);
-        lv_obj_set_size(arc,2*r,2*r);
-        lv_arc_set_bg_angles(arc,225,315);
-        lv_obj_set_style_arc_width(arc,2,LV_PART_MAIN);
-        lv_obj_set_style_arc_width(arc,0,LV_PART_INDICATOR);
-        lv_obj_set_style_arc_rounded(arc,true,LV_PART_MAIN);
-    }
     for (int i=0;i<4;++i)
         if (!button(root,530+234*(i%2),92+230*(i/2),206,206,Action(i))) return false;
-    if (!button(root,4,0,809,43,Monitor) || !button(root,818,0,42,43,Wifi)) return false;
     auto *menu = ui.settings = box(root,518,74,472,468,0x091630,24);
     if (!menu) return false;
     lv_obj_add_flag(menu,LV_OBJ_FLAG_CLICKABLE);
@@ -305,79 +270,21 @@ bool mount(lv_obj_t *page, const Desktop &hooks)
     return true;
 }
 
-#ifdef P4_SIM
-const std::tm *test_time = nullptr;
-#endif
-void draw(const Sample &sample,const wifi::View &radio)
+void draw(const std::tm &local)
 {
-    if (!ui.root || current.load()==1) return;
+    if (!ui.root || current.load()==1 || (ui.hooks.foreground && ui.hooks.foreground())) return;
     char buf[64];
-    const auto now = std::time(nullptr);
-    std::tm local{};
-#ifdef P4_SIM
-    const bool valid = test_time || localtime_s(&local,&now)==0;
-    if (test_time) local=*test_time;
-#else
-    const bool valid = localtime_r(&now,&local)!=nullptr;
-#endif
-    if (valid && local.tm_year>=124) {
+    if (local.tm_year>=124) {
         move_hands((local.tm_hour%12)*3600+local.tm_min*60+local.tm_sec);
         std::strftime(buf,sizeof(buf),"%H:%M:%S",&local);
         set(ui.clock,buf);
-        buf[5]=0;
-        set(ui.small,buf);
         const char *const days[] = {"日","一","二","三","四","五","六"};
         std::snprintf(buf,sizeof(buf),"%d月%d日 星期%s",local.tm_mon+1,local.tm_mday,days[local.tm_wday]);
         set(ui.date,buf);
     } else {
         move_hands(-1);
         set(ui.clock,"--:--:--");
-        set(ui.small,"--:--");
         set(ui.date,"时间未同步");
     }
-    const auto &mem=sample.memory;
-    const auto usage=[](const HeapStats &h) { return h.usage.total ? int(h.usage.tenths) : -1; };
-    const int values[]={sample.cpu[0],sample.cpu[1],usage(mem.internal),
-                        usage(mem.internal_dma),usage(mem.psram)};
-    for (int i=0;i<5;++i) {
-        const int v=sample.sequence ? values[i] : -1;
-        if (ui.initialized && ui.previous[i]==v) continue;
-        ui.previous[i]=v;
-        if (v<0 || v>1000) {
-            set(ui.value[i],"--");
-            hide(ui.bar[i],true);
-            continue;
-        }
-        std::snprintf(buf,sizeof(buf),"%d%%",(v+5)/10);
-        set(ui.value[i],buf);
-        hide(ui.bar[i],!v);
-        if (v) lv_obj_set_width(ui.bar[i],(34*v+999)/1000);
-        const auto color=lv_color_hex(v>950 ? 0xff5661 : v>800 ? 0xff913d : colors[i]);
-        lv_obj_set_style_bg_color(ui.bar[i],color,0);
-        lv_obj_set_style_text_color(ui.value[i],color,0);
-    }
-    ui.initialized=true;
-    const bool joining=radio.state && (!std::strcmp(radio.state,"Connecting...") ||
-                                      !std::strcmp(radio.state,"Starting C6..."));
-    const int strength=radio.ip[0] ? (radio.signal>=-60 ? 3 : radio.signal>=-75 ? 2 : 1)
-                                   : joining && (ui.tick%4<2) ? 3 : -1;
-    const auto signal=[strength](int i) { return lv_color_hex(i<=strength ? 0xffffff : 0x465167); };
-    lv_obj_set_style_bg_color(ui.signal[0],signal(0),0);
-    for (int i=1;i<=3;++i) lv_obj_set_style_arc_color(ui.signal[i],signal(i),LV_PART_MAIN);
-    lv_obj_set_style_bg_color(ui.com,lv_color_hex(sample.com_mode==2 ? 0x22d3ee :
-        sample.com_mode ? 0x22c55e : 0x64748b),0);
-    const int hz = last_display_hz();
-    if (hz<0) set(ui.hz,"--Hz");
-    else {
-        std::snprintf(buf,sizeof(buf),"%dHz",hz);
-        set(ui.hz,buf);
-    }
-    constexpr int wave[] = {4,8,14,10,6,3};
-    for (unsigned i=0;i<6;++i) {
-        const int height = hz>0 ? wave[(ui.tick+i)%6] : 2;
-        lv_obj_set_height(ui.pulse[i],height);
-        lv_obj_set_y(ui.pulse[i],21-height/2);
-    }
-    ++ui.tick;
 }
 }

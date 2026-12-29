@@ -4,6 +4,7 @@
 #include "v2_wifi.hpp"
 #include "wifi_page.hpp"
 #include "launcher.hpp"
+#include "v2_statusbar.hpp"
 #ifndef P4_SIM
 #include "bsp/esp32_p4_wifi6_touch_lcd_7b.h"
 #include "bsp/display.h"
@@ -21,6 +22,9 @@
 #include "v2_display_stats.hpp"
 
 namespace v2 {
+#ifdef P4_SIM
+const std::tm *test_time = nullptr;
+#endif
 void observe_display(lv_display_t *display);
 namespace {
 Events channel;
@@ -36,8 +40,6 @@ struct Row {
 EXT_RAM_BSS_ATTR Row rows[5]{};
 lv_indev_t *input = nullptr;
 lv_obj_t *clock_label = nullptr;
-lv_obj_t *cores[2]{}, *com_label = nullptr;
-EXT_RAM_BSS_ATTR char core_text[2][20], com_text[16];
 lv_obj_t *status = nullptr, *radio_status = nullptr, *power_label = nullptr;
 bool manual_shown;
 EXT_RAM_BSS_ATTR char radio_text[72];
@@ -148,12 +150,34 @@ esp_err_t read_touch(esp_lcd_touch_handle_t tp, esp_lcd_touch_point_data_t *poin
 }
 
 #endif
+std::tm local_clock()
+{
+    std::tm local{};
+    const auto now=std::time(nullptr);
+#ifdef P4_SIM
+    if (test_time) return *test_time;
+    if (localtime_s(&local,&now)!=0) return {};
+#else
+    if (!localtime_r(&now,&local)) return {};
+#endif
+    return local;
+}
+
+void refresh_bar()
+{
+    const auto local=local_clock();
+    statusbar::draw(channel.read(),wifi::view(0),last_display_hz(),&local);
+}
+
 void draw(lv_timer_t *)
 {
-    if (wifi_visible() || desktop_scene() == 2) return;
-    const auto s = channel.read();
+    const auto s=channel.read();
+    const auto radio=wifi::view(0);
+    const auto local=local_clock();
+    statusbar::draw(s,radio,last_display_hz(),&local);
+    if (wifi_visible() || desktop_scene()==2) return;
     if (launcher::layout()!=1) {
-        if (desktop_scene()!=3) launcher::draw(s,wifi::view(0));
+        launcher::draw(local);
         return;
     }
     if (!s.sequence || s.sequence == rendered) return;
@@ -178,7 +202,6 @@ void draw(lv_timer_t *)
             update(r.detail, r.detail_text, "Image / chip %u.%02u%%", pct / 100, pct % 100);
         }
     }
-    const auto radio = wifi::view(0);
     if (radio.manual != manual_shown) {
         manual_shown = radio.manual;
         lv_label_set_text_static(power_label, manual_shown ? "WiFi OFF" : "WiFi ON");
@@ -187,12 +210,6 @@ void draw(lv_timer_t *)
         update(radio_status, radio_text, "%s  %d dBm", radio.ip, radio.signal);
     else update(radio_status, radio_text, "%s", radio.state ? radio.state : "WiFi OFF");
     rendered = s.sequence;
-    for (unsigned i = 0; i < 2; ++i) {
-        const int load = s.cpu[i];
-        if (load < 0) update(cores[i], core_text[i], "CPU%u  --", i);
-        else update(cores[i], core_text[i], "CPU%u  %d.%d%%", i, load / 10, load % 10);
-    }
-    update(com_label, com_text, "COM %s", s.com_mode == 2 ? "DETAIL" : s.com_mode ? "ON" : "OFF");
     update(clock_label, clock_text, "Up %llds  #%lu  %lldus",
            static_cast<long long>(s.uptime_us / 1000000),
            static_cast<unsigned long>(s.sequence), static_cast<long long>(s.sample_us));
@@ -260,13 +277,14 @@ esp_err_t delete_page(void *root)
     }
     shutdown_desktop = nullptr;
     gesture::detach();
+    statusbar::detach();
     launcher::reset();
     if (input) esp_lv_adapter_set_touch_callbacks(input, nullptr);
     input = nullptr;
     lv_obj_delete(static_cast<lv_obj_t *>(root));
     for (auto &row : rows) row = {};
     clock_label = status = radio_status = page = nullptr;
-    cores[0] = cores[1] = com_label = power_label = nullptr;
+    power_label = nullptr;
     manual_shown = false;
     rendered = 0;
     return ESP_OK;
@@ -365,13 +383,7 @@ esp_err_t start_diagnostics(Resources &owner, const Desktop &hooks)
     lv_obj_set_style_pad_all(page, 0, 0);
     lv_obj_remove_flag(page, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_text_font(page, &lv_font_montserrat_20, 0);
-    auto *title = label_at(32, 6, "P4JK V2 / KiB");
-    cores[0] = label_at(182, 6, "CPU0  --");
-    cores[1] = label_at(333, 6, "CPU1  --");
-    com_label = label_at(484, 6, "COM OFF");
-    if (!cores[0] || !cores[1] || !com_label) return ESP_ERR_NO_MEM;
-    lv_obj_set_style_text_color(cores[0], lv_color_hex(0x62D5FF), 0);
-    lv_obj_set_style_text_color(cores[1], lv_color_hex(0xFFCD70), 0);
+    auto *title = label_at(32, 46, "System monitor / KiB");
     clock_label = label_at(0, 0, "");
     radio_status = label_at(32, 531, "");
     status = label_at(32, 496, "1024 x 600    RGB888");
@@ -380,7 +392,7 @@ esp_err_t start_diagnostics(Resources &owner, const Desktop &hooks)
     lv_obj_set_size(clock_label, 360, 26);
     lv_label_set_long_mode(clock_label, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_style_text_align(clock_label, LV_TEXT_ALIGN_RIGHT, 0);
-    lv_obj_align(clock_label, LV_ALIGN_TOP_RIGHT, -32, 6);
+    lv_obj_align(clock_label, LV_ALIGN_TOP_RIGHT, -32, 46);
     if (!make_row(rows[0], 73, "Internal RAM") ||
         !make_row(rows[1], 159, "DMA   /   subset of internal RAM") ||
         !make_row(rows[2], 245, "PSRAM") ||
@@ -412,6 +424,8 @@ esp_err_t start_diagnostics(Resources &owner, const Desktop &hooks)
             return ESP_ERR_NO_MEM;
         }
     }
+    if (!statusbar::mount(display,launcher::font(launcher::Face::Status),
+                          launcher::navigate,refresh_bar)) return ESP_ERR_NO_MEM;
     draw(nullptr);
     refresh = lv_timer_create(draw, 250, nullptr);
     if (!refresh) return ESP_ERR_NO_MEM;

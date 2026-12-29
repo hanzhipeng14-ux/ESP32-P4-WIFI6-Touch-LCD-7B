@@ -1,4 +1,5 @@
 #include "wifi_page.hpp"
+#include "v2_statusbar.hpp"
 #include "v2_trace.hpp"
 #include "v2_wifi.hpp"
 #include <cstdio>
@@ -195,7 +196,8 @@ void open_wifi(lv_event_t *)
     }
     lv_obj_remove_style_all(panel);
     lv_obj_add_flag(panel, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_size(panel, 1024, 600);
+    lv_obj_set_pos(panel, 0, statusbar::height);
+    lv_obj_set_size(panel, 1024, statusbar::content_height);
     lv_obj_remove_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(panel, lv_color_hex(0x102333), 0);
     lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
@@ -204,7 +206,7 @@ void open_wifi(lv_event_t *)
     networks = label(68, "");
     link = label(405, "");
     password = label(212, digits);
-    notice = label(522, "");
+    notice = label(480, "");
     keys = lv_buttonmatrix_create(panel);
     if (!keys || !networks || !link || !password || !notice ||
         !label(20, "WiFi   /   networks by signal") || !label(172, "Password   /   digits") ||
@@ -215,7 +217,7 @@ void open_wifi(lv_event_t *)
     }
     lv_obj_set_pos(keys, 524, 14);
     lv_obj_set_style_text_font(keys, &lv_font_montserrat_20, LV_PART_ITEMS);
-    lv_obj_set_size(keys, 484, 542);
+    lv_obj_set_size(keys, 484, 492);
     lv_obj_add_flag(keys, LV_OBJ_FLAG_PRESS_LOCK);
     lv_buttonmatrix_set_map(keys, map);
     lv_buttonmatrix_set_button_ctrl_all(keys, LV_BUTTONMATRIX_CTRL_NO_REPEAT);
