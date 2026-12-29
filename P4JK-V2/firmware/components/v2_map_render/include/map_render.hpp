@@ -5,6 +5,11 @@ namespace v2::maps {
 struct View {
     lv_obj_t *page{},*info{};
     lv_image_dsc_t images[limit]{};
+    lv_obj_t *marker{};
+    Camera point{};
+    int heading{-1},quality{},mx{-100},my{-100};
+    void locate(Camera center,int status,Camera fix,int course,uint32_t parent);
+    void place(Camera center);
     lv_obj_t *objects[limit]{};
     const char *mode="北京示例区";
     void reset();

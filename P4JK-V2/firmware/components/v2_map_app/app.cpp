@@ -3,6 +3,7 @@
 #include "v2_app.hpp"
 #include "v2_trace.hpp"
 #include "Detection.hpp"
+#include "esp_timer.h"
 #include "esp_heap_caps.h"
 #include <new>
 #include <cmath>
@@ -105,12 +106,19 @@ void follow(Session &s)
         s.receiver=sensors::detect_open(gps.id(),true);
         if (!s.receiver) gps.result=ESP_ERR_INVALID_STATE;
     }
-    if (!s.follow || s.nav.active) return;
     auto p=sensors::position();
     bool live=s.receiver && p.state>=3 && p.state<=5;
     int mode=live?2:p.known?1:0;
-    if (mode==s.fix_state && !live) return;
-    Camera next=p.known?project(p.last.lon/1e7,p.last.lat/1e7,s.target.z):project(116.3974,39.9093,s.target.z);
+    Camera fix=p.known?project(p.last.lon/1e7,p.last.lat/1e7,s.target.z):Camera{};
+    int heading=-1;
+    sensors::Snapshot sample{};
+    if (live && sensors::read(sensors::gps,esp_timer_get_time()/1000,sample) &&
+        sample.state==sensors::State::Valid && (sample.valid&sensors::Course) &&
+        sample.values.course_deg>=0 && sample.values.course_deg<=360)
+        heading=int(std::round(sample.values.course_deg))%360;
+    s.view.locate(s.nav.active?s.nav.preview:s.target,mode,fix,heading,s.cache.parent);
+    if (!s.follow || s.nav.active || (mode==s.fix_state && !live)) return;
+    Camera next=p.known?fix:project(116.3974,39.9093,s.target.z);
     if (mode==s.fix_state && (!s.cache.done || s.dirty ||
         (std::abs(next.x-s.target.x)*world(next.z)<32 && std::abs(next.y-s.target.y)*world(next.z)<32))) return;
     trace::Scope t({"map","gps","map_position"},s.cache.parent);
@@ -119,6 +127,7 @@ void follow(Session &s)
     s.fix_state=mode;
     if (next.x!=s.target.x || next.y!=s.target.y) {
         s.target=next;
+        s.nav.redraw=true;
         refresh(s);
     }
 }

@@ -31,8 +31,12 @@ esp_err_t layer(Cache &c,Slot &slot,Download &net,const Key &key,uint8_t *tmp,bo
         trace::Scope t({"map","decode",label?"cva_png":"vec_png"},slot.parent);
         if (!unpack(tmp,size,tmp+input_limit,raster)) return t.result=ESP_ERR_INVALID_RESPONSE;
     }
-    trace::Scope blend({"map","render",label?"cva_blend":"vec_bgr"},slot.parent);
-    if (!composite(raster,slot.pixels,label)) return blend.result=ESP_ERR_INVALID_RESPONSE;
+    auto blend=trace::begin({"map","render",label?"cva_blend":"vec_bgr"},slot.parent);
+    unsigned changed{};
+    bool ok=composite(raster,slot.pixels,label,changed);
+    trace::finish(blend,ok?ESP_OK:ESP_ERR_INVALID_RESPONSE,label && ok?int(changed):-1);
+    if (!ok) return ESP_ERR_INVALID_RESPONSE;
+    if (label) slot.changed=changed;
     return ESP_OK;
 }
 esp_err_t fetch(Cache &c,const Key &key,uint32_t parent)
@@ -85,14 +89,19 @@ esp_err_t fetch(Cache &c,const Key &key,uint32_t parent)
             error=t.result=e;
             break;
         }
-        if (labels && !c.cancel) {
+        if (!c.cancel) {
             e=layer(c,slot,net,key,tmp,true);
+            if (!c.cancel && (e==ESP_ERR_TIMEOUT ||
+                              (e>=0x50000+500 && e<0x50000+600))) {
+                trace::Scope retry({"map","download","cva_retry"},slot.parent);
+                e=retry.result=layer(c,slot,net,key,tmp,true);
+            }
             if (e) {
                 error=t.result=e;
                 labels=false; // Preserve readable base tiles when annotation service fails.
             }
         }
-        slot.complete=labels && !c.cancel;
+        slot.complete=!e && !c.cancel;
         c.ready=i+1;
         vTaskDelay(1);
     }

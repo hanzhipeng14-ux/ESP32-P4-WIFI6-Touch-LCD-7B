@@ -15,14 +15,14 @@ NAMES = dict(net_connect="地图建立连接", net_retry1="地图重新连接 1"
              home_map="桌面打开地图", map_settings="地图设置", map_submit="提交地图配置",
              map_key_save="保存地图密钥", map_key_read="读取地图密钥", map_leave="退出地图设置",
              map_discard="放弃未保存的输入", map_open="创建地图视图", map_alloc="登记地图资源",
-             map_hit="复用地图瓦片", map_pan="拖动地图", map_pinch="双指缩放", map_follow="回到定位",
+             map_marker="更新定位标记", map_hit="复用地图瓦片", map_pan="拖动地图", map_pinch="双指缩放", map_follow="回到定位",
              gps_restore="恢复上次位置", gps_save="保存定位", gps_status="定位状态变化",
              map_receiver="启动地图定位", map_position="选取定位中心", map_plan="计算可见瓦片",
              map_online="等待地图联网", map_time="等待地图校时", map_acquire="申请地图网络",
              map_release="归还地图网络", map_scratch="申请解码工作区", map_load="加载地图视野",
              map_pixels="申请瓦片像素", map_tile="处理单张瓦片", vec_get="下载矢量底图", cva_get="下载中文注记",
              vec_png="解码矢量底图", cva_png="解码中文注记", vec_bgr="转换底图颜色",
-             cva_blend="叠加中文注记", map_show="提交瓦片显示", map_cancel="地图加载已取消",
+             cva_retry="重试中文注记", cva_blend="叠加中文注记", map_show="提交瓦片显示", map_cancel="地图加载已取消",
              map_retry="重新加载地图", map_free="释放地图缓存", map_tmp_free="释放解码工作区", map_gps_stop="停止地图定位",
              home_settings="桌面设置", home_monitor="打开系统监控", home_wifi="桌面无线网络",
              gps_sync="GPS 系统校时", ntp_request="网络授时请求", ntp_sync="网络系统校时", clock_zone="北京时间设置",
@@ -123,7 +123,7 @@ class History:
                 sql += f" AND {key}=?"
                 params.append(value)
         if failed:
-            sql += " AND (result<>0 OR remaining>0)"
+            sql += " AND (result<>0 OR (remaining>0 AND action!='cva_blend'))"
         if recent:
             sql = "SELECT * FROM (" + sql + " ORDER BY seq DESC LIMIT 200)"
         order = " ORDER BY start DESC,seq DESC" if newest else " ORDER BY start,seq"
@@ -131,6 +131,9 @@ class History:
 
 
 def result_label(row):
+    if row["action"]=="cva_blend" and not row["result"]:
+        count=row["remaining"]
+        return "旧版未统计" if count<0 else f"改变 {count:,} 像素" if count else "无可见变化"
     if row["remaining"] > 0:
         return f"残留 {row['remaining']} 项 / {row['result']}"
     if row["result"] and row["app"] == "map":
@@ -304,7 +307,8 @@ def launch():
                     break
                 r = current
                 count += 1
-                tag = "fail" if r["result"] or r["remaining"]>0 else "audit" if r["remaining"]==0 else ""
+                residual = -1 if r["action"]=="cva_blend" else r["remaining"]
+                tag = "fail" if r["result"] or residual>0 else "audit" if residual==0 else ""
                 last = table.insert("", "end", tags=(tag,), values=(
                     "%.3f"%(r["start"]/1e6), r["id"], r["parent"] or "—", r["app"], r["module"],
                     NAMES.get(r["action"],r["action"]), "%.3f"%((r["end"]-r["start"])/1000),

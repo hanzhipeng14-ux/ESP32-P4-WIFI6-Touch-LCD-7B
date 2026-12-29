@@ -86,8 +86,9 @@ bool unpack(uint8_t *data,size_t size,void *scratch,Raster &r)
     }
     return true;
 }
-bool composite(const Raster &r,uint8_t *dst,bool overlay)
+bool composite(const Raster &r,uint8_t *dst,bool overlay,unsigned &changed)
 {
+    changed=0;
     for (unsigned y=0;y<256;++y) {
         const auto *p=r.row+y*r.stride+1;
         for (unsigned x=0;x<256;++x,dst+=3) {
@@ -109,8 +110,17 @@ bool composite(const Raster &r,uint8_t *dst,bool overlay)
                 if (r.type==6) alpha=rgb[3];
                 else if (r.palette[0][3] && !memcmp(rgb,r.palette[0],3)) alpha=0;
             }
-            for (int c=0;c<3;++c)
-                dst[c]=(rgb[2-c]*alpha+(overlay?dst[c]:255)*(255-alpha)+127)/255;
+            if (overlay && !alpha) continue;
+            // Give label strokes full contrast; keep antialiasing on faint edges.
+            if (overlay && alpha>115) alpha=255;
+            bool different=false;
+            for (int c=0;c<3;++c) {
+                const unsigned bg=overlay?dst[c]:255;
+                const uint8_t value=(rgb[2-c]*alpha+bg*(255-alpha)+127)/255;
+                different|=value!=bg;
+                dst[c]=value;
+            }
+            changed+=different;
         }
     }
     return true;

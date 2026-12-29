@@ -54,6 +54,14 @@ class Operations(unittest.TestCase):
             self.assertEqual(row["parent"],50)
             self.assertIn(expected,result_label(row))
 
+    def test_label_pixels(self):
+        self.h.ingest([line(i,app="map",module="render",action="cva_blend",remaining=n)
+                       for i,n in enumerate((-1,0,10368),1)])
+        session=self.h.sessions()[0]
+        self.assertEqual([result_label(r) for r in self.h.events(session)],
+                         ["旧版未统计","无可见变化","改变 10,368 像素"])
+        self.assertFalse(list(self.h.events(session,failed=True)))
+
     def test_map_layers(self):
         from operations import NAMES
         events = [("gps","map_position",261), ("download","vec_get",0),
