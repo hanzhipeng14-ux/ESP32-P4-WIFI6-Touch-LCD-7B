@@ -4,6 +4,8 @@
 
 ## 当前停在哪里
 
+2026-12-29 10:06 · P1 设置中心 TF 页在 8b815a2 上开发，已核对 output/sim-20261229-100607-376 的完成标记、progress.log、settings.bmp、tf-share.bmp、tf-off.bmp，模拟验证通过。下一步按阶段确认 P2。实机驱动未接入，后续 WiFi 文件服务由用户手动开启，上传无需密码。未授权编译刷写 P4。
+
 2026-12-29 09:44 · e449924 刷后用户暂未观察到蓝屏，继续观察。基于该版修改 WiFi 自动恢复和开关保存、屏幕独立 Hz、未同步走时、PC 时间线最新置顶。已核对 output/sim-20261229-094311-744 的完成标记、PASS、未同步与极值截图，模拟 Retry 返回桌面通过。PC 数据库只读核对 826 条。模拟设备不能验证 NVS、VSYNC 和真实联网。尚未获准编译刷写 P4。
 
 2026-12-29 09:29 · 优先排查 CPU1 中断看门狗。output/编译刷写-20261229-091731-523918/progress.log 对应镜像 0e2a1428bd31b1c8，output/monitor/operations.sqlite3 中 25 条 panic 现场快照关联该镜像，26 组启动探针 CPU1 Tick 均为 0、空闲回调停在 13 次。MEPC 0x4ff27526 位于 WFI 后，根因未定。boot_probe.cpp 新增临时对照保护，仅离线检查，尚未编译刷写。待授权后看第二采样日志 CPU1 WFI guard（ready、timeout、active 或 no idle entry），核对六点双核 Tick、复位与蓝屏。保护从首次采样注册后 CPU1 进入空闲回调才生效，更早异常无法覆盖。若仍复位，保留完整串口现场，不延长看门狗。

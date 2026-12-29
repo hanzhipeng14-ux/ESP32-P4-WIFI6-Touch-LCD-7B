@@ -1,4 +1,5 @@
 #include "launcher.hpp"
+#include "v2_settings.hpp"
 #include "wifi_page.hpp"
 #include "v2_statusbar.hpp"
 #include "v2_trace.hpp"
@@ -33,7 +34,7 @@ const lv_font_t *font(Face face)
 
 namespace {
 struct Screen {
-    lv_obj_t *root, *settings, *clock, *date;
+    lv_obj_t *root, *clock, *date;
     lv_obj_t *error;
     lv_obj_t *hands[3];
     lv_point_precise_t points[3][2];
@@ -58,10 +59,17 @@ void enter(Action action)
     hide(ui.error,true);
     switch (action) {
     case Settings:
-        hide(ui.settings,false);
+        if (!settings::open(ui.root,[](settings::Route dest) {
+                enter(dest==settings::Route::Wifi ? Wifi :
+                      dest==settings::Route::Monitor ? Monitor : Back);
+            })) {
+            op.result=ESP_ERR_NO_MEM;
+            break;
+        }
         current.store(5);
         break;
     case Monitor:
+        settings::close();
         hide(ui.root,true);
         current.store(1);
         break;
@@ -218,12 +226,12 @@ void navigate(bool wireless)
 }
 
 unsigned layout() { return current.load(); }
-void reset() { ui = {}; current.store(1); }
+void reset() { settings::close(); ui = {}; current.store(1); }
 
 void back()
 {
     if (!ui.root) return;
-    hide(ui.settings,true);
+    settings::close();
     hide(ui.error,true);
     hide(ui.root,false);
     current.store(4);
@@ -255,15 +263,6 @@ bool mount(lv_obj_t *page, const Desktop &hooks)
     }
     for (int i=0;i<4;++i)
         if (!button(root,530+234*(i%2),92+230*(i/2),206,206,Action(i))) return false;
-    auto *menu = ui.settings = box(root,518,74,472,468,0x091630,24);
-    if (!menu) return false;
-    lv_obj_add_flag(menu,LV_OBJ_FLAG_CLICKABLE);
-    if (!label(menu,24,18,"设置") ||
-        !button(menu,24,70,424,68,Wifi,"无线网络") ||
-        !button(menu,24,150,424,68,Monitor,"系统信息") ||
-        !label(menu,40,243,"存储管理    暂未接入",Face::Text,0x95a7bb) ||
-        !label(menu,40,300,"系统更新    暂未接入",Face::Text,0x95a7bb) ||
-        !button(menu,24,370,424,68,Back,"返回桌面")) return false;
     ui.error = label(root,155,522,"无法打开 请重试",Face::Text,0xffaa88);
     if (!ui.error) return false;
     back();
@@ -272,7 +271,7 @@ bool mount(lv_obj_t *page, const Desktop &hooks)
 
 void draw(const std::tm &local)
 {
-    if (!ui.root || current.load()==1 || (ui.hooks.foreground && ui.hooks.foreground())) return;
+    if (!ui.root || current.load()!=4 || (ui.hooks.foreground && ui.hooks.foreground())) return;
     char buf[64];
     move_hands((local.tm_hour%12)*3600+local.tm_min*60+local.tm_sec);
     std::snprintf(buf,sizeof(buf),"%02d:%02d:%02d",local.tm_hour,local.tm_min,local.tm_sec);

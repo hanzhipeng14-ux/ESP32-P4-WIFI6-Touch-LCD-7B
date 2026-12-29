@@ -2,7 +2,7 @@
 
 项目根目录运行 `simulator\build.cmd`，增量构建后启动 1024×600 客户区。需要 Visual Studio C++ x64 工具、工程自带 CMake、Ninja 和当前工程的 LVGL 源码。不读写串口，不调用固件构建流程。
 
-自动验证使用 `pwsh -NoProfile -File simulator/verify.ps1`。每轮保留独立目录 `output/sim-日期-时间-毫秒`，查看 progress.log、home.bmp、settings.bmp 和终态标记。先核对终态与日志，再判断是否需要上板。编译产物位于 output/simulator，复制运行时 EXE、faces.a4、gemini.bgr 应放在同一目录。
+自动验证使用 `pwsh -NoProfile -File simulator/verify.ps1`。每轮保留独立目录 `output/sim-日期-时间-毫秒`，查看 progress.log、home.bmp、settings.bmp 和终态标记。先核对终态与日志，再判断是否需要上板。编译产物位于 output/simulator，复制运行时 EXE、faces.a4、settings.a4、gemini.bgr 应放在同一目录。
 
 ## 运行范围
 
@@ -10,6 +10,8 @@
 - 窗口使用 RGB888 像素缓冲。PC 时间来自本机，双核、内存、COM、WiFi 和刷新率由 devices.cpp 提供模拟值。测试网络仅在本地改变状态，不要输入真实凭据。跟踪信息只输出到控制台。
 - 自动检查通过 LVGL 指针输入走实际控件和触摸处理。检查首页、设置、无线网络、监控、测试应用、挂起恢复、全部结束与返回桌面。不能据此判断板端总线、真实内存、刷新率、看门狗或触摸硬件。
 - 扩展页面优先在共享组件实现。新增依赖或源文件时同步 simulator/CMakeLists.txt 和模拟设备接口，并在 main.cpp 的 verify 中加入对应流程。模拟器验证不能代替硬件验收。
+
+设置默认进入 TF 管理，模拟挂载、刷新、卸载与服务开关。settings.bmp、tf-share.bmp、tf-off.bmp 分别为默认、模拟共享、卸载状态。不会开启网络监听或读写真实存储卡。
 
 ## 资源
 

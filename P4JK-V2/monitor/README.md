@@ -1,5 +1,7 @@
 # APP 操作监控
 
+TF 界面 P1 沿用 home_settings、home_back、home_wifi、home_monitor 和 swipe_home。模拟器 system/settings 下的 tf_demo_refresh、tf_demo_mount、tf_demo_share 仅用于界面演示，不能作为存储操作成功记录。
+
 操作时间线实时、历史与筛选列表按开机时间从新到旧，同一时刻按 seq 倒序。实时仅取最近 200 条，回放按原时间正序。
 
 WiFi 的 auto_on 表示开机申请保持，是否联网成功看 connect。manual_on / manual_off 改变手动持有，save_power 记录工作任务写入 NVS 的最终结果，快速切换可合并为最后状态。仅浏览列表不持有长期连接，Connect / Retry 会申请保持。Drop 仅断开本次连接。若要采冷启动基准，先在诊断页点 WiFi OFF，确认 save_power 成功再重启。

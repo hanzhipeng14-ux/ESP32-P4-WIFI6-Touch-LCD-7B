@@ -1,6 +1,8 @@
 #include "lvgl.h"
 #include "gesture.hpp"
 #include "launcher.hpp"
+#include "v2_settings.hpp"
+#include "settings_pixels.h"
 #include "v2_statusbar.hpp"
 #include "v2_app.hpp"
 #include "wifi_page.hpp"
@@ -16,6 +18,7 @@ namespace v2 { extern const std::tm *test_time; }
 extern "C" {
 uint8_t backdrop[1024*600*3];
 uint8_t sim_pixels[30607];
+uint8_t tf_pixels[TF_GLYPH_BYTES];
 }
 
 namespace {
@@ -171,7 +174,18 @@ void verify()
     snapshot("limits.bmp");
     tap(620,190); check(desktop_scene()==5,"Settings");
     snapshot("settings.bmp");
-    tap(730,174); check(wifi_visible(),"Settings WiFi");
+    check(settings::mounted() && !settings::sharing(),"TF demo default");
+    tap(950,382); check(settings::sharing(),"Demo sharing");
+    snapshot("tf-share.bmp");
+    tap(359,528);
+    tap(704,528); check(!settings::mounted() && !settings::sharing(),"TF unload");
+    snapshot("tf-off.bmp");
+    tap(704,528); check(settings::mounted(),"TF reload");
+    tap(942,84); check(desktop_scene()==4,"Settings back");
+    tap(620,190);
+    swipe(false); check(desktop_scene()==4,"Settings gesture");
+    tap(620,190);
+    tap(799,85); check(wifi_visible(),"Settings WiFi");
     snapshot("wireless.bmp");
     tap(765,445);
     check(wifi::view(0).manual,"Retry keeps WiFi");
@@ -217,6 +231,7 @@ try {
     };
     load("gemini.bgr",backdrop);
     load("faces.a4",sim_pixels);
+    load("settings.a4",tf_pixels);
     bitmap.bmiHeader={40,W,-H,1,24,BI_RGB};
     lv_init();
     lv_tick_set_cb([]() -> uint32_t { return ticks; });

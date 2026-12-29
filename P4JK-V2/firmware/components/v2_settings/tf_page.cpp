@@ -1,0 +1,213 @@
+#include "v2_settings.hpp"
+#include "v2_trace.hpp"
+#include <cstdint>
+
+extern "C" {
+LV_FONT_DECLARE(settings_body)
+LV_FONT_DECLARE(settings_title)
+LV_FONT_DECLARE(settings_number)
+}
+
+namespace v2::settings {
+namespace {
+constexpr uint32_t white=0xf4f8ff, muted=0xa3b6d2, aqua=0x55dfff, dim=0x7c91af;
+lv_obj_t *page;
+Navigate route;
+#ifdef P4_SIM
+constexpr bool demo=true;
+#else
+constexpr bool demo=false;
+#endif
+bool card, service, refreshed;
+constexpr int top=44;
+
+// Coordinates relative to the usable area between status and gesture bars.
+// All draw strings have static storage. No extra canvas or screenshot buffer.
+struct Painter {
+    lv_layer_t *layer;
+    void rect(int x,int y,int w,int h,int radius,uint32_t color,uint32_t border=0,uint32_t end=0)
+    {
+        lv_area_t area{x,top+y,x+w-1,top+y+h-1};
+        lv_draw_rect_dsc_t r;
+        lv_draw_rect_dsc_init(&r);
+        r.radius=radius;
+        r.bg_color=lv_color_hex(color);
+        if (border) {
+            r.border_width=1;
+            r.border_color=lv_color_hex(border);
+        }
+        if (end) {
+            r.bg_grad.dir=LV_GRAD_DIR_VER;
+            r.bg_grad.stops_count=2;
+            r.bg_grad.stops[0].color=r.bg_color;
+            r.bg_grad.stops[1].color=lv_color_hex(end);
+            r.bg_grad.stops[0].opa=r.bg_grad.stops[1].opa=LV_OPA_COVER;
+            r.bg_grad.stops[0].frac=0;
+            r.bg_grad.stops[1].frac=255;
+        }
+        lv_draw_rect(layer,&r,&area);
+    }
+    void text(int x,int y,const char *s,uint32_t color=white,const lv_font_t *font=&settings_body)
+    {
+        lv_draw_label_dsc_t l;
+        lv_draw_label_dsc_init(&l);
+        l.text=s;
+        l.font=font;
+        l.color=lv_color_hex(color);
+        lv_area_t area{x,top+y,1023,top+y+font->line_height-1};
+        lv_draw_label(layer,&l,&area);
+    }
+    void icon(int x,int y,const char *s,uint32_t color=muted)
+    {
+        text(x,y,s,color,&lv_font_montserrat_20);
+    }
+};
+
+void paint(lv_event_t *e)
+{
+    Painter p{lv_event_get_layer(e)};
+    p.rect(0,0,1024,520,0,0x050c22,0,0x102750);
+    p.rect(14,10,216,502,18,0x19263f,0x395278,0x183761);
+    p.icon(35,31,LV_SYMBOL_SETTINGS);
+    p.text(70,29,"设置中心",white,&settings_title);
+    p.rect(15,75,214,1,0,0x354869);
+    const char *const tabs[]={"天气设置","地图设置","传感器检测","TF 卡管理","WiFi 设置","OTA 升级","主题设置"};
+    const char *const icons[]={LV_SYMBOL_TINT,LV_SYMBOL_GPS,LV_SYMBOL_EYE_OPEN,LV_SYMBOL_SD_CARD,
+                               LV_SYMBOL_WIFI,LV_SYMBOL_UPLOAD,LV_SYMBOL_IMAGE};
+    for (int i=0;i<7;++i) {
+        const int y=89+i*53;
+        if (i==3) {
+            p.rect(14,y,4,45,2,aqua);
+            p.rect(25,y,194,45,10,0x184d72,0x48cfff,0x22608b);
+        }
+        p.icon(38,y+11,icons[i],i==3 ? aqua : i==4 ? white : dim);
+        p.text(74,y+10,tabs[i],i==3 || i==4 ? white : muted,&settings_title);
+    }
+    p.rect(28,462,188,1,0,0x365077);
+    p.icon(38,475,LV_SYMBOL_LIST);
+    p.text(74,476,"系统信息");
+    p.text(252,29,"TF 卡管理",white,&settings_title);
+    p.rect(368,25,250,32,9,card ? 0x0a3435 : 0x213047);
+    p.rect(380,37,8,8,4,card ? 0x44dd91 : muted);
+    p.text(396,31,card ? "已挂载  FAT32  /  SDMMC 4-bit" : demo ? "已安全卸载" : "存储驱动未接入",
+           card ? 0x5be5a1 : muted);
+    if (demo) p.text(629,31,"模拟数据",0xffc666);
+    p.rect(735,17,124,47,12,0x172b49,0x365071);
+    p.icon(750,29,LV_SYMBOL_WIFI,aqua);
+    p.text(779,30,"WiFi 设置");
+    p.rect(869,17,139,47,12,0x203553,0x445f81);
+    p.icon(885,29,LV_SYMBOL_LEFT,white);
+    p.text(907,30,"返回桌面");
+
+    p.rect(250,76,758,220,16,0x1b2944,0x354a68,0x14223c);
+    p.text(270,89,"容量总览",white,&settings_title);
+    if (card) {
+        p.text(270,119,"11.4 GB",white,&settings_number);
+        p.text(391,129,"/ 32.0 GB",muted,&settings_title);
+        p.text(713,130,"可用容量",muted);
+        p.text(791,126,"20.6 GB  (64.4%)",white,&settings_title);
+        // Tenths of a decimal GB. The final 206 units are unallocated.
+        constexpr int units[]={62,18,11,9,7,4,3};
+        constexpr uint32_t colors[]={0x428dff,0x30c780,0xffc62f,0xb05cf8,0xff8638,0x32d6e3,0xa9b8ce};
+        const char *const items[]={
+            "/maps   离线地图    6.2 GB   (2450 文件)", "/tracks   轨迹日志    1.8 GB   (320 文件)",
+            "/themes   主题壁纸    1.1 GB   (128 文件)", "/ota   固件升级    0.9 GB   (4 文件)",
+            "/sys   系统文件    0.7 GB   (512 文件)", "/fonts   中文字体    0.4 GB   (16 文件)",
+            "其他    0.3 GB   (28 文件)"};
+        p.rect(270,164,718,17,6,0x35435b);
+        int sum=0;
+        for (int i=0;i<7;++i) {
+            int start=sum*718/320;
+            sum+=units[i];
+            p.rect(270+start,164,sum*718/320-start-1,17,2,colors[i]);
+            const int x=270+365*(i%2), y=191+24*(i/2);
+            p.rect(x,y+5,12,12,3,colors[i]);
+            p.text(x+20,y,items[i],0xd3def0);
+        }
+    } else {
+        p.icon(615,141,LV_SYMBOL_SD_CARD);
+        p.text(527,181,demo ? "TF 卡已安全卸载" : "TF 卡驱动尚未接入",white,&settings_title);
+        p.text(505,221,demo ? "点击下方重新挂载恢复模拟数据" : "容量及文件统计将在挂载后显示",muted);
+    }
+    p.rect(250,310,758,139,16,0x192944,0x364d71,0x1a3258);
+    p.text(270,325,"WiFi 文件服务",white,&settings_title);
+    p.text(832,329,service ? "模拟开启" : card ? "已关闭" : "不可用",service ? 0x59e29a : muted);
+    p.rect(923,323,60,32,16,service ? 0x22b76b : 0x415573);
+    p.rect(service ? 953 : 927,327,24,24,12,white);
+    p.text(270,370,"局域网上传地址",muted);
+    p.text(404,370,service ? "http://192.0.2.1:8080/tf" : "服务未开启",service ? aqua : muted);
+    p.text(270,408,service ? "仅模拟显示，未启动网络服务" : "文件上传无需密码，仅在可信局域网开启",muted);
+    if (refreshed) p.text(850,408,"已刷新模拟统计",aqua);
+    const char *const buttons[]={"刷新统计","清理缓存",card ? "安全卸载" : "重新挂载","格式化 TF 卡"};
+    const char *const symbols[]={LV_SYMBOL_REFRESH,LV_SYMBOL_TRASH,LV_SYMBOL_EJECT,LV_SYMBOL_WARNING};
+    for (int i=0;i<4;++i) {
+        const int x=250+192*i;
+        const bool enabled=demo && ((i==0 && card) || i==2);
+        p.rect(x,463,182,47,11,i==3 ? 0x612638 : enabled ? 0x24476d : 0x20324c,
+               i==3 ? 0x974759 : enabled ? 0x4f739e : 0x364866);
+        const auto color=i==3 ? 0xe4959e : enabled ? white : dim;
+        p.icon(x+22,475,symbols[i],color);
+        p.text(x+54,476,buttons[i],color);
+    }
+}
+
+void click(lv_event_t *e)
+{
+    auto *in=lv_indev_active();
+    if (!in || !route) return;
+    lv_point_t point{};
+    lv_indev_get_point(in,&point);
+    const int x=point.x,y=point.y-top;
+    if (y>=17 && y<64 && x>=869 && x<1008) { route(Route::Home); return; }
+    if ((y>=17 && y<64 && x>=735 && x<859) ||
+        (x>=25 && x<219 && y>=301 && y<346)) { route(Route::Wifi); return; }
+    if (x>=25 && x<219 && y>=463 && y<510) { route(Route::Monitor); return; }
+    if (!demo) return;
+    if (card && x>=815 && x<997 && y>=312 && y<364) {
+        trace::Scope toggle({"system","settings","tf_demo_share"});
+        service=!service;
+    } else if (x>=634 && x<816 && y>=463 && y<510) {
+        trace::Scope mount({"system","settings","tf_demo_mount"});
+        card=!card;
+        service=refreshed=false;
+    } else if (card && x>=250 && x<432 && y>=463 && y<510) {
+        trace::Scope refresh({"system","settings","tf_demo_refresh"});
+        refreshed=true;
+    } else return;
+    lv_obj_invalidate(lv_event_get_target_obj(e));
+}
+}
+
+bool open(lv_obj_t *parent,Navigate callback)
+{
+    if (page) return true;
+    page=lv_obj_create(parent);
+    if (!page) return false;
+    route=callback;
+    card=demo;
+    service=refreshed=false;
+    lv_obj_remove_style_all(page);
+    lv_obj_set_pos(page,0,top);
+    lv_obj_set_size(page,1024,520);
+    lv_obj_remove_flag(page,LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(page,LV_OBJ_FLAG_CLICKABLE);
+    if (!lv_obj_add_event_cb(page,paint,LV_EVENT_DRAW_MAIN,nullptr) ||
+        !lv_obj_add_event_cb(page,click,LV_EVENT_SHORT_CLICKED,nullptr)) {
+        close();
+        return false;
+    }
+    return true;
+}
+
+void close()
+{
+    if (page) lv_obj_delete(page);
+    page=nullptr;
+    route=nullptr;
+    card=service=refreshed=false;
+}
+#ifdef P4_SIM
+bool mounted() { return card; }
+bool sharing() { return service; }
+#endif
+}
