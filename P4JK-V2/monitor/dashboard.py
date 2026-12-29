@@ -105,6 +105,20 @@ def boot_cpu_lines(db,device,image,boot):
                 return " / ".join(values)
             lines.append(prefix+f"    Tick {pair('ticks',1)}    空闲循环 {pair('visits',4)}"
                          f"    空闲计时 μs {pair('idle',0)}")
+        if "irq" in point:
+            irq = point["irq"]
+            lines.append(f"    SYSTIMER 配置 {irq[0]:08X}  锁存低位 {irq[1]:08X}  "
+                         f"Alarm1 配置/目标 {irq[2]:08X}/{irq[3]:08X}  "
+                         f"使能/原始/状态 {irq[4]:X}/{irq[5]:X}/{irq[6]:X}  "
+                         f"路由 {irq[7]:X}  空闲保护 {irq[8]}")
+            for i,label in enumerate(("允许等待前","下次空闲")):
+                if i>=irq[9]:
+                    lines.append(f"    CPU1 {label} 未采到")
+                    continue
+                cycle,route,ctl,threshold,status = irq[10+i*5:15+i*5]
+                control = f"{ctl:08X}" if (route & 63)<32 else "未读"
+                lines.append(f"    CPU1 {label} 周期 {cycle}  路由 {route:X}  CLIC {control}  "
+                             f"阈值 {threshold:08X}  mstatus {status:08X}")
         previous = point
     return lines or ["无启动双核诊断数据（旧固件、未收到或未保留）"]
 

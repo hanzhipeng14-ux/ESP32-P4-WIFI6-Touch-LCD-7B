@@ -1,5 +1,7 @@
 # P4JK-V2 开发交接
 
+2026-12-29 14:42 · CPU1 只读诊断，基线 bc5fedf。boot_probe.cpp 在六点记录追加 irq，采集 SYSTIMER 已锁存值低位、Alarm1 配置及目标、使能/原始/状态、路由及保护状态。CPU1 首次允许等待前和下一次空闲回调保存周期、路由、CLIC、阈值和 mstatus，非直接 WFI 执行证据。两份记录合计增加 960 B，另有 44 B 本核快照。live.py 兼容旧帧，dashboard.py 故障记录显示，check_live.py 34 项、check_source 及 P4 语法通过。未完整构建刷写，未修复重启。先重启 PC 监控加载新解析器，实机检查同一 origin 的快照。
+
 2026-12-29 14:33 · P2 延迟试读。boot_probe.cpp 保留六点回放，继续观察两核连续 3 个窗口 Tick 增量（预期 ±10%），满 10 秒后放行，30 秒仍不合格则停止探测。monitor.cpp 调用 fonts.cpp 的 probe_sample，TF 不可用或占用时跳过。每次启动最多一个临时任务（栈 12 KiB），按顺序试渲染四个 TTF 各一字，释放文件、解码内存及任务。font_load 记录结果耗时，串口 INFO 记录 CPU、空闲内存、任务栈及成功位图。保持内置显示，无字形缓存。P4 三文件语法、check_source 和 check_live 34 项通过，未完整构建、刷写或实机验证。待核对缺字库及四文件齐全两次启动、Tick 和资源回收。
 
 2026-12-29 14:25 · P1 字体链接对照，基线 9834eb0。v2_hardware 私有依赖 v2_fonts。TF_FONT_LINK_ONLY 只保留 p4_font_link_probe 常量表，引用 8 个 FreeType 函数及 4 个模块。P4 语法、预处理分支和 check_source 通过。无字体加载任务和 TF 字体访问，内置界面不变。未完整构建、刷写或实测。下一步核对 ELF 符号、分区余量、CPU1 Tick 与复位，07.01 未验收。

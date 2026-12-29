@@ -197,6 +197,9 @@ class Live(unittest.TestCase):
         self.assertIn("前一条缺失",lines())
         send(dict(stuck,idx=4,us=4072000,mask=5,ticks=[200,0]))
         self.assertIn("Tick 100 / 缺测",lines())
+        send(dict(stuck,idx=5,us=5072000,irq=[0]*8+[4,1,42,8,257,0,8]+[0]*5))
+        self.assertIn("CLIC 00000101",lines())
+        self.assertIn("CPU1 下次空闲 未采到",lines())
         for bad in (dict(point,idx=6),dict(point,mask=True),dict(point,us=-1),
                     dict(point,ticks=[0]),dict(point,origin="bad"),dict(stuck,idle=[1,2])):
             with self.assertRaises(ValueError):
@@ -208,12 +211,17 @@ class Live(unittest.TestCase):
         fields = src.split("snprintf(line,size,",1)[1].split("device,boot,image,r.id",1)[0]
         fmt = "".join(json.loads(x.strip().rstrip(",")) for x in
                       fields.replace('" PRIx64 "',"x").strip().splitlines())
-        raw = (fmt % tuple(["a"*12,"b"*16,"c"*16,1,5,15]+[0xffffffff]*7)).encode()
+        raw = (fmt % tuple(["a"*12,"b"*16,"c"*16,1,5,15]+[0xffffffff]*15+[4,2]+[0xffffffff]*10)).encode()
         self.assertLess(len(raw),896)
         h = History(":memory:")
         self.addCleanup(h.db.close)
         live.Store(h).accept(b"@P4JK "+raw)
         self.assertEqual(h.db.execute("SELECT origin FROM boot_cpu").fetchone()[0],"0"*15+"1")
+        obj = json.loads(raw)
+        self.assertEqual(len(obj["irq"]),20)
+        for bad in ([],[0]*19,[0]*9+[3]+[0]*10,[True]*20):
+            with self.assertRaises(ValueError):
+                live.Store(h).accept(b"@P4JK "+json.dumps(dict(obj,irq=bad)).encode())
 
     def test_reset_history(self):
         h = History(":memory:")

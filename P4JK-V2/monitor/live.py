@@ -468,6 +468,13 @@ class Store:
 
     def boot_cpu(self,obj):
         fields = "v type device boot image origin idx mask us ticks visits idle".split()
+        if "irq" in obj:
+            fields.append("irq")
+            irq = obj["irq"]
+            if (not isinstance(irq,list) or len(irq)!=20 or
+                    any(type(v) is not int or not 0<=v<=0xffffffff for v in irq)
+                    or irq[8]>4 or irq[9]>2):
+                raise ValueError("invalid boot IRQ snapshot")
         if (set(obj) != set(fields) or type(obj["v"]) is not int or obj["v"] != 1
                 or any(not isinstance(obj[k],str) or not re.fullmatch("[0-9a-f]{%d}" % n,obj[k])
                        for k,n in (("device",12),("boot",16),("image",16),("origin",16)))

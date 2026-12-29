@@ -7,6 +7,10 @@
 #include "esp_attr.h"
 #include "esp_cpu.h"
 #include "esp_log.h"
+#include "soc/soc.h"
+#include "soc/systimer_reg.h"
+#include "soc/interrupt_core1_reg.h"
+#include "soc/clic_reg.h"
 #include <cstdio>
 #include <cstring>
 #include <cinttypes>
@@ -16,6 +20,7 @@ namespace {
 constexpr unsigned limit = 6;
 struct Point {
     uint32_t us, ticks[2], visits[2], idle[2];
+    uint32_t timer[9], local[11];
 };
 struct Record {
     uint64_t id;
@@ -23,7 +28,7 @@ struct Record {
     Point points[limit];
     uint32_t seal;
 };
-static_assert(sizeof(Record) <= 200);
+static_assert(sizeof(Record) <= 672);
 // Best effort across a warm panic reset only. Never trust RAM after power-on.
 __NOINIT_ATTR Record retained;
 Record previous{};
@@ -36,6 +41,21 @@ DRAM_ATTR uint32_t ticks[2], visits[2];
 // Temporary CPU1 idle experiment. Only idle1 writes after registration.
 enum : uint32_t { off, armed, active, ready, timed_out };
 DRAM_ATTR uint32_t guard_state, first_cycle;
+// CPU1 publishes two immutable snapshots. Never wait for an idle callback.
+DRAM_ATTR uint32_t local_data[2][5], published;
+inline __attribute__((always_inline)) void capture_local()
+{
+    const unsigned i=__atomic_load_n(&published,__ATOMIC_RELAXED);
+    if (i>=2) return;
+    auto &row=local_data[i];
+    row[0]=esp_cpu_get_cycle_count();
+    row[1]=REG_READ(INTERRUPT_CORE1_SYSTIMER_TARGET1_INT_MAP_REG);
+    const unsigned line=row[1]&63u;
+    row[2]=line<32 ? REG_READ(CLIC_INT_CTRL_REG(line+CLIC_EXT_INTR_NUM_OFFSET)) : 0;
+    row[3]=REG_READ(CLIC_INT_THRESH_REG);
+    asm volatile("csrr %0, mstatus" : "=r"(row[4]));
+    __atomic_store_n(&published,i+1,__ATOMIC_RELEASE);
+}
 constexpr uint32_t guard_cycles = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ * 200000u;
 static_assert(__atomic_always_lock_free(sizeof(uint32_t), nullptr));
 
@@ -51,7 +71,10 @@ bool IRAM_ATTR idle1()
 {
     bump(&visits[1]);
     const auto state = __atomic_load_n(&guard_state,__ATOMIC_ACQUIRE);
-    if (state != armed && state != active) return true;
+    if (state != armed && state != active) {
+        if (state==ready || state==timed_out) capture_local();
+        return true;
+    }
     const uint32_t now = esp_cpu_get_cycle_count();
     if (state == armed) {
         first_cycle = now;
@@ -65,6 +88,7 @@ bool IRAM_ATTR idle1()
         __atomic_store_n(&guard_state,ready,__ATOMIC_RELEASE);
     else
         return false; // Skip only this idle wait. Interrupts stay enabled.
+    capture_local();
     return true;
 }
 constexpr esp_freertos_tick_cb_t tick_fn[] = {tick0,tick1};
@@ -143,6 +167,19 @@ void sample(int64_t now, const uint32_t *idle)
     }
     Point &p = retained.points[retained.count];
     p.us = uint32_t(now);
+    // Read the already latched counter only. No UPDATE, alarm clear or interrupt writes.
+    p.timer[0]=REG_READ(SYSTIMER_CONF_REG);
+    p.timer[1]=REG_READ(SYSTIMER_UNIT1_VALUE_LO_REG);
+    p.timer[2]=REG_READ(SYSTIMER_TARGET1_CONF_REG);
+    p.timer[3]=REG_READ(SYSTIMER_REAL_TARGET1_LO_REG);
+    p.timer[4]=REG_READ(SYSTIMER_INT_ENA_REG);
+    p.timer[5]=REG_READ(SYSTIMER_INT_RAW_REG);
+    p.timer[6]=REG_READ(SYSTIMER_INT_ST_REG);
+    p.timer[7]=REG_READ(INTERRUPT_CORE1_SYSTIMER_TARGET1_INT_MAP_REG);
+    p.timer[8]=__atomic_load_n(&guard_state,__ATOMIC_ACQUIRE);
+    p.local[0]=__atomic_load_n(&published,__ATOMIC_ACQUIRE);
+    for (unsigned i=0;i<p.local[0];++i)
+        memcpy(p.local+1+5*i,local_data[i],sizeof(local_data[i]));
     for (unsigned i = 0; i < 2; ++i) {
         p.ticks[i] = __atomic_load_n(&ticks[i],__ATOMIC_RELAXED);
         p.visits[i] = __atomic_load_n(&visits[i],__ATOMIC_RELAXED);
@@ -182,10 +219,16 @@ void transmit(const char *device, const char *boot, const char *image,
         const int n = snprintf(line,size,
             "{\"v\":1,\"type\":\"boot_cpu\",\"device\":\"%s\",\"boot\":\"%s\","
             "\"image\":\"%s\",\"origin\":\"%016" PRIx64 "\",\"idx\":%u,\"mask\":%u,"
-            "\"us\":%u,\"ticks\":[%u,%u],\"visits\":[%u,%u],\"idle\":[%u,%u]}",
+            "\"us\":%u,\"ticks\":[%u,%u],\"visits\":[%u,%u],\"idle\":[%u,%u],"
+            "\"irq\":[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u]}",
             device,boot,image,r.id,index,unsigned(r.mask),unsigned(p.us),
             unsigned(p.ticks[0]),unsigned(p.ticks[1]),unsigned(p.visits[0]),unsigned(p.visits[1]),
-            unsigned(p.idle[0]),unsigned(p.idle[1]));
+            unsigned(p.idle[0]),unsigned(p.idle[1]),
+            unsigned(p.timer[0]),unsigned(p.timer[1]),unsigned(p.timer[2]),unsigned(p.timer[3]),
+            unsigned(p.timer[4]),unsigned(p.timer[5]),unsigned(p.timer[6]),unsigned(p.timer[7]),
+            unsigned(p.timer[8]),unsigned(p.local[0]),unsigned(p.local[1]),unsigned(p.local[2]),
+            unsigned(p.local[3]),unsigned(p.local[4]),unsigned(p.local[5]),unsigned(p.local[6]),
+            unsigned(p.local[7]),unsigned(p.local[8]),unsigned(p.local[9]),unsigned(p.local[10]));
         if (n <= 0 || size_t(n) >= size) { ESP_LOGE("probe","Frame overflow"); break; }
         if (!emit(line)) break;
         ++index;
