@@ -8,7 +8,7 @@ import time
 import tkinter as tk
 from tkinter import ttk, messagebox
 
-from live import Client, Store, STAGES, ports, display_summary, gps_summary, differences
+from live import map_draw_summary, Client, Store, STAGES, ports, display_summary, gps_summary, differences
 
 
 COLORS = ("#5ee6a7","#6fbaff","#ffcd60","#ff857c","#cb9aff","#5fe3ee","#fb93d2","#dce9fa")
@@ -361,7 +361,7 @@ def install(root, parent, history, path, on_events):
     body.bind("<Configure>",fit_readout)
     graph.pack(side="left",fill="both",expand=True,padx=(0,12))
     performance = tk.StringVar(value="等待显示性能采样")
-    tk.Label(parent,textvariable=performance,bg="#101f30",fg="#e2ecf7",anchor="w").pack(fill="x",padx=18)
+    tk.Label(parent,textvariable=performance,justify="left",bg="#101f30",fg="#e2ecf7",anchor="w").pack(fill="x",padx=18)
     details = tk.StringVar(value="CPU0 绿色   CPU1 蓝色   ·   内存单位 KiB   ·   DMA 已包含在 RAM 中")
     tk.Label(parent,textvariable=details,bg="#101f30",fg="#c5d7e6",anchor="w").pack(fill="x",padx=18,pady=(4,0))
 
@@ -543,7 +543,8 @@ def install(root, parent, history, path, on_events):
         stats = display_summary([s])
         if stats:
             performance.set(f"绘制 {fmt(stats[2])} ms/帧    刷屏调用及等待 {fmt(stats[3])} ms/帧    "
-                            f"刷新面积 {fmt(stats[4])}%    慢帧 {stats[5]}    绘制缓冲 {buffer_label(stats)}")
+                            f"刷新面积 {fmt(stats[4])}%    慢帧 {stats[5]}    绘制缓冲 {buffer_label(stats)}"
+                            + ("\n"+map_draw_summary(s) if "map_draw" in s else ""))
         else:
             performance.set("当前固件未采集显示性能")
         lines = ["             Used / Total (KiB)     Usage     Largest"]

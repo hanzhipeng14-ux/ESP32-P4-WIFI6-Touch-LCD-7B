@@ -253,8 +253,24 @@ void tick()
         int(perf.external), unsigned(perf.handlers), unsigned(perf.handler_us),
         unsigned(perf.touches), unsigned(perf.touch_us), previous_calls, previous_us,
         mode, degraded, unsigned(trace::unavailable_through()));
-    if (n > 0 && size_t(n) < sizeof(line)) emit(line);
-    else ESP_LOGE("monitor", "Sample too long");
+    if (n<=0 || size_t(n)>=sizeof(line)) {
+        ESP_LOGE("monitor","Sample too long");
+        return;
+    }
+    if (perf.map_seen) {
+        static_assert(unsigned(MapPart::Count)==10);
+        const auto *u=perf.map_us;
+        const auto remaining=sizeof(line)-size_t(n-1);
+        int added=snprintf(line+n-1,remaining,
+            ",\"map_draw\":[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u]}",
+            unsigned(u[0]),unsigned(u[1]),unsigned(u[2]),unsigned(u[3]),unsigned(u[4]),
+            unsigned(u[5]),unsigned(u[6]),unsigned(u[7]),unsigned(u[8]),unsigned(u[9]));
+        if (added<=0 || size_t(added)>=remaining) {
+            ESP_LOGE("monitor","Map sample too long");
+            return;
+        }
+    }
+    emit(line);
 }
 
 esp_err_t stop() { change_mode(0); return ESP_OK; }

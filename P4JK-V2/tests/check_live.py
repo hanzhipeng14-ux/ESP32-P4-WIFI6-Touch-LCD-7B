@@ -25,6 +25,19 @@ def measured(seq,boot="a",image="1",radio=1,mode=1,**fields):
     return obj
 
 
+class MapDraw(unittest.TestCase):
+    def test_map_draw(self):
+        row=measured(1,scene=[3,1],display=[1000000,1,60,15000,2000,1024,0,153600,1],map_draw=[12300,100,200,300,400,500,600,700,800,900])
+        live.check_sample(row)
+        text=live.map_draw_summary(row)
+        for word in ("瓦片 12.3","旋转缩放 0.4","生成预览 0.7","刷屏等待 0.9","其余绘制 1.2"):
+            self.assertIn(word,text)
+        self.assertEqual(live.map_draw_summary(sample()),"")
+        for bad in ([0]*9,[0]*11,[True]*10,[-1]*10,[2**32]*10,None):
+            with self.assertRaises(ValueError):
+                live.check_sample(dict(row,map_draw=bad))
+
+
 class GPS(unittest.TestCase):
     def test_status(self):
         self.assertIn("未采集", live.gps_summary(sample()))

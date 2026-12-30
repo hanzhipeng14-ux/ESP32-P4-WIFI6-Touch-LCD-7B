@@ -148,6 +148,7 @@ esp_err_t show(Session &s,uint32_t parent)
         low.result=ESP_ERR_NO_MEM;
         s.cache.rotate=false;
     }
+    s.view.reserve_canvas(s.cache);
     {
         trace::Scope alloc({"map","road","road_alloc"},t.id());
         s.cache.records=static_cast<road::Row *>(heap_caps_malloc(32*sizeof(road::Row),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
@@ -334,6 +335,7 @@ void tick(lv_timer_t *timer)
         trace::Scope low({"map","render","map_dir_low"},s.cache.parent);
         low.result=ESP_ERR_NO_MEM;
         s.cache.rotate=false;
+        s.view.reserve_canvas(s.cache);
         s.view.orient(0);
         s.fix_state=-1;
         s.nav.redraw=true;

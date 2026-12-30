@@ -33,7 +33,7 @@ def reset_info(code):
 
 
 def check_sample(s):
-    if not isinstance(s, dict) or set(s) - {"display","timing","monitor","reset","scene","gps"} != set(
+    if not isinstance(s, dict) or set(s) - {"display","timing","monitor","reset","scene","gps","map_draw"} != set(
         "v type device boot firmware image seq uptime rssi cpu ram dma psram flash cursor".split()
     ) or s["type"] != "sample" or s["v"] != 1:
         raise ValueError("sample")
@@ -54,6 +54,11 @@ def check_sample(s):
         if (type(info) is not list or len(info)!=3 or any(type(v)!=int for v in info)
                 or info[0] not in (1,2) or not 0<=info[1]<=3 or not 0<=info[2]<2**32):
             raise ValueError("monitor")
+    if "map_draw" in s:
+        parts = s["map_draw"]
+        if ("display" not in s or type(parts) is not list or len(parts)!=10 or
+                any(type(x)!=int or not 0 <= x < 2**32 for x in parts)):
+            raise ValueError("map_draw")
     if "timing" in s:
         timing = s["timing"]
         if ("display" not in s or type(timing) is not list or len(timing)!=6 or
@@ -91,6 +96,21 @@ def gps_summary(s):
     duration = f"首次定位 {first/1000:.1f} 秒" if first>=0 else f"已等待 {elapsed/1000:.1f} 秒"
     return (f"GPS  {label}    使用 {used if used>=0 else '—'} 颗    "
             f"可见 {visible if visible>=0 else '—'} 颗    {duration}")
+
+
+def map_draw_summary(sample):
+    """Wall time per sample. Image subtotals are part of draw, waits part of flush."""
+    values = sample.get("map_draw")
+    if values is None:
+        return ""
+    labels = ("瓦片","画布","缩放","旋转","旋转缩放","预览")
+    duration = sample["display"][0]/1e6
+    stages = "  ".join(f"{key} {value/1000:.1f}" for key,value in zip(labels,values))
+    other = sample["display"][3] - sum(values[:6])
+    rest = f"{other/1000:.1f}" if other>=0 else "时段重叠"
+    pack,capture,ppa,wait = (value/1000 for value in values[6:])
+    return (f"地图 {duration:.2f}s 内耗时 (ms)  {stages}  其余绘制 {rest}  ｜  拼图 {pack:.1f}  生成预览 {capture:.1f}"
+            f"  PPA缩放 {ppa:.1f}  ｜  刷屏等待 {wait:.1f}")
 
 
 def display_summary(samples):

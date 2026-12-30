@@ -32,6 +32,8 @@ struct View {
     uint8_t *buffer{};
     int packed{},left{},top{};
     bool fallback{};
+    void reserve_canvas(Cache &);
+    void release_canvas(Cache &);
     void pack(Cache &);
     bool covers(const Cache &,Camera) const;
     void prepare(Cache &,Camera);

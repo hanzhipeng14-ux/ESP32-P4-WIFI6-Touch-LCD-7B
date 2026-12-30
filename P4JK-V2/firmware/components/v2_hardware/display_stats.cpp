@@ -18,7 +18,15 @@ static_assert(std::atomic<unsigned>::is_always_lock_free);
 bool connected;
 int64_t previous;
 v2::DisplayStats totals{};
+// Map descriptors are installed/removed under the LVGL lock. The target uses
+// one synchronous SW draw unit. Never dereference a tracked source pointer.
+struct Sources {
+    uintptr_t first, end;
+    const void *sheet,*zoom,*prior;
+};
+Sources sources{};
 struct Frame {
+    uint32_t image[6],wait;
     int64_t start, flush_start, wait_start;
     uint32_t flush, pixels;
 };
@@ -60,13 +68,22 @@ void observe(lv_event_t *e)
         frame.wait_start = esp_timer_get_time();
         break;
     case LV_EVENT_FLUSH_WAIT_FINISH:
-        if (frame.wait_start) frame.flush += esp_timer_get_time() - frame.wait_start;
+        if (frame.wait_start) {
+            auto us=uint32_t(esp_timer_get_time()-frame.wait_start);
+            frame.wait+=us;
+            frame.flush+=us;
+        }
         frame.wait_start = 0;
         break;
     case LV_EVENT_RENDER_READY: {
         const auto duration = uint32_t(esp_timer_get_time() - frame.start);
         frame.start = 0;
         portENTER_CRITICAL(&gate);
+        if (sources.first) {
+            totals.map_seen=true;
+            for (unsigned i=0;i<6;i++) totals.map_us[i]+=frame.image[i];
+            totals.map_us[unsigned(v2::MapPart::Wait)]+=frame.wait;
+        }
         ++totals.frames;
         totals.draw_us += duration > frame.flush ? duration - frame.flush : 0;
         totals.flush_us += frame.flush;
@@ -102,6 +119,30 @@ extern "C" esp_err_t __wrap_esp_lcd_dpi_panel_register_event_callbacks(
     return err;
 }
 
+extern "C" void __real_lv_draw_sw_image(lv_draw_task_t *, const lv_draw_image_dsc_t *, const lv_area_t *);
+extern "C" void __wrap_lv_draw_sw_image(lv_draw_task_t *task, const lv_draw_image_dsc_t *d, const lv_area_t *area)
+{
+    using v2::MapPart;
+    if (!sources.first || !frame.start || !active.load(std::memory_order_relaxed) || !d) {
+        __real_lv_draw_sw_image(task,d,area);
+        return;
+    }
+    const auto addr=reinterpret_cast<uintptr_t>(d->src);
+    const bool tile=addr>=sources.first && addr<sources.end;
+    const bool prior=d->src==sources.prior;
+    if (!tile && !prior && d->src!=sources.sheet && d->src!=sources.zoom) {
+        __real_lv_draw_sw_image(task,d,area);
+        return;
+    }
+    const bool scaled=d->scale_x!=LV_SCALE_NONE || d->scale_y!=LV_SCALE_NONE;
+    const auto part=prior?MapPart::Prior:
+        d->rotation?(scaled?MapPart::Both:MapPart::Rotate):
+        scaled?MapPart::Scale:tile?MapPart::Tile:MapPart::Sheet;
+    const auto start=esp_timer_get_time();
+    __real_lv_draw_sw_image(task,d,area);
+    frame.image[unsigned(part)]+=uint32_t(esp_timer_get_time()-start);
+}
+
 // Inclusive wall time. Touch and render can be nested in the handler.
 extern "C" uint32_t __real_lv_timer_handler(void);
 extern "C" uint32_t __wrap_lv_timer_handler(void)
@@ -118,6 +159,21 @@ extern "C" uint32_t __wrap_lv_timer_handler(void)
 }
 
 namespace v2 {
+void map_sources(const void *tiles,unsigned bytes,const void *sheet,const void *zoom,const void *prior)
+{
+    const auto first=reinterpret_cast<uintptr_t>(tiles);
+    sources={first,first+bytes,sheet,zoom,prior};
+}
+
+void map_prepare_time(MapPart part,uint32_t elapsed)
+{
+    if (!active.load(std::memory_order_relaxed)) return;
+    portENTER_CRITICAL(&gate);
+    totals.map_seen=true;
+    totals.map_us[unsigned(part)]+=elapsed;
+    portEXIT_CRITICAL(&gate);
+}
+
 // Called by LVGL only. PC sampling resets its own window independently.
 int display_hz_tenths()
 {

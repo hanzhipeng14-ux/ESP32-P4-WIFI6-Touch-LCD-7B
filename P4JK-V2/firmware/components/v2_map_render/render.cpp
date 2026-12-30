@@ -1,5 +1,7 @@
 #include "map_render.hpp"
+#include "v2_display_stats.hpp"
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
 #include "driver/ppa.h"
 #include "src/draw/lv_draw_triangle.h"
 #include "src/misc/cache/instance/lv_image_cache.h"
@@ -188,6 +190,7 @@ bool View::create(lv_event_cb_t retry,lv_event_cb_t locate,lv_event_cb_t select)
         lv_obj_center(title);
         if (!lv_obj_add_event_cb(button,i?locate:retry,LV_EVENT_CLICKED,nullptr)) return false;
     }
+    map_sources(images,sizeof(images),&raster,&zoomed,&history);
     return true;
 }
 void View::update(Cache &c)
@@ -337,17 +340,35 @@ esp_err_t transfer(void *client,const uint8_t *src,int sw,int sh,int sx,int sy,i
 }
 }
 
-// Only prepare a complete view, one tile per idle tick. The image is not
-// attached until all source rows have been copied. Never write a visible sheet.
+void View::reserve_canvas(Cache &c)
+{
+    if (buffer || c.rotate) return;
+    trace::Scope alloc({"map","render","map_canvas"},c.parent);
+    // Leave space for the worst north-up grid plus scratch, besides the heap reserve.
+    if (heap_caps_get_free_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)>=
+            canvas_bytes+20*side*side*3+5*1024*1024)
+        buffer=c.memory.take(canvas_bytes);
+    if (!buffer) alloc.result=ESP_ERR_NO_MEM;
+}
+
+void View::release_canvas(Cache &c)
+{
+    if (!buffer) return;
+    trace::Scope free({"map","render","map_canvas_free"},c.parent);
+    c.memory.drop(buffer,canvas_bytes);
+}
+
+// Copy one tile per idle tick. Never write an attached sheet.
 void View::pack(Cache &c)
 {
     if (c.rotate || sheet || fallback || failed || !shown || !c.done || c.cancel ||
         shown!=c.count || c.ready!=shown) return;
     if (!packed) {
         if (!buffer) {
-            trace::Scope alloc({"map","render","map_canvas"},c.parent);
+            // A complete grid already exists. Retry without reserving that grid twice.
+            trace::Scope retry({"map","render","map_canvas_retry"},c.parent);
             buffer=c.memory.take(canvas_bytes);
-            if (!buffer) { fallback=true; alloc.result=ESP_ERR_NO_MEM; return; }
+            if (!buffer) { fallback=true; retry.result=ESP_ERR_NO_MEM; return; }
         }
         if (!accelerator && !software) {
             trace::Scope t({"map","render","map_ppa"},c.parent);
@@ -372,11 +393,12 @@ void View::pack(Cache &c)
         trace::Scope invalid({"map","render","map_pack"},c.parent);
         invalid.result=ESP_ERR_INVALID_SIZE;
         fallback=true;
-        c.memory.drop(buffer,canvas_bytes);
+        release_canvas(c);
         return;
     }
     {
         trace::Scope copy({"map","render","map_pack"},s.parent);
+        const auto started=esp_timer_get_time();
         if (!software) {
             auto err=transfer(accelerator,s.pixels,side,side,0,0,side,side,
                               buffer,stride/3,4*side,x,y,1.0f);
@@ -388,6 +410,7 @@ void View::pack(Cache &c)
         }
         if (software) for (int row=0;row<side;++row)
             memcpy(buffer+(row+y)*stride+x*3,s.pixels+row*side*3,side*3);
+        map_prepare_time(MapPart::Pack,esp_timer_get_time()-started);
     }
     if (++packed!=shown) return;
     trace::Scope t({"map","render","map_sheet"},c.parent);
@@ -395,7 +418,7 @@ void View::pack(Cache &c)
     if (!sheet) {
         fallback=true;
         t.result=ESP_ERR_NO_MEM;
-        c.memory.drop(buffer,canvas_bytes);
+        release_canvas(c);
         return;
     }
     raster.header.magic=LV_IMAGE_HEADER_MAGIC;
@@ -472,7 +495,10 @@ void View::prepare(Cache &c,Camera target)
         auto &p=c.prior;
         if (!p.pixels) p.pixels=c.memory.take(Preview::bytes);
         if (p.pixels) memset(p.pixels,0,Preview::bytes);
-        if (capture(c,p.pixels)) {
+        const auto started=esp_timer_get_time();
+        const bool copied=capture(c,p.pixels);
+        map_prepare_time(MapPart::Capture,esp_timer_get_time()-started);
+        if (copied) {
             p.camera=c.camera;
             p.available=true;
         } else t.result=ESP_ERR_NO_MEM;
@@ -481,7 +507,9 @@ void View::prepare(Cache &c,Camera target)
     if (!prior) lv_obj_remove_flag(waiting,LV_OBJ_FLAG_HIDDEN);
     restore_sheet(c);
     reset();
-    if (buffer && !c.memory.room(canvas_bytes+640*1024)) c.memory.drop(buffer,canvas_bytes);
+    // An existing buffer does not need a second buffer-sized contiguous hole.
+    if (buffer && heap_caps_get_free_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)<5*1024*1024)
+        release_canvas(c);
 }
 void View::restore_sheet(Cache &c)
 {
@@ -514,7 +542,9 @@ bool View::scale_sheet(Cache &c,int scale,int x,int y)
     if (!scaled) scaled=c.memory.take(preview_bytes);
     if (!scaled) { software=true; t.result=ESP_ERR_NO_MEM; return false; }
     int dw=w*scale/256,dh=h*scale/256;
+    const auto started=esp_timer_get_time();
     t.result=transfer(accelerator,buffer,stride/3,4*side,sx,sy,w,h,scaled,dw,dh,0,0,scale/256.f);
+    map_prepare_time(MapPart::Ppa,esp_timer_get_time()-started);
     if (t.result) { software=true; return false; }
     last_scale=scale; crop_x=sx; crop_y=sy;
     if (!using_zoom || zoomed.header.w!=unsigned(dw) || zoomed.header.h!=unsigned(dh)) {
@@ -583,6 +613,7 @@ void View::reset()
 }
 void View::destroy(Cache &c)
 {
+    map_sources(nullptr,0,nullptr,nullptr,nullptr);
     hide_prior(c);
     restore_sheet(c);
     reset();
@@ -591,7 +622,7 @@ void View::destroy(Cache &c)
         stop.result=ppa_unregister_client(static_cast<ppa_client_handle_t>(accelerator));
     }
     if (page) lv_obj_delete(page);
-    c.memory.drop(buffer,canvas_bytes);
+    release_canvas(c);
     *this={};
 }
 }
