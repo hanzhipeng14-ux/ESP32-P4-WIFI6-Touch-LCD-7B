@@ -25,6 +25,21 @@ class Operations(unittest.TestCase):
         self.h = History(":memory:")
         self.addCleanup(self.h.db.close)
 
+    def test_road(self):
+        import road_log as log
+        import contextlib, io
+        def make(i):
+            data=log.ROW.pack(i,*([0]*19),1,0,0)
+            return data[:60]+log.checksum(data[:60]).to_bytes(4,"little")
+        self.assertEqual(log.ROW.size,64)
+        self.assertEqual(len(next(log.records(make(1)))),len(log.FIELDS))
+        with contextlib.redirect_stderr(io.StringIO()):
+            rows=list(log.records(make(1)+bytes(64)+make(2)+b"x"))
+        self.assertEqual([int(r[0],16) for r in rows],[1,2])
+        ring=make(1)+make(2)*(log.LIMIT//64-1)+(64).to_bytes(4,"little")
+        self.assertEqual(int(next(log.records(ring))[0],16),2)
+        self.assertEqual(result_label(json.loads(line(action="road_cpu",remaining=951*1002+201))),"95.0% / 20.0%")
+
     def test_wifi_phases(self):
         self.h.ingest([line(i, module="radio", action=a, remaining=n, result=r, end=i*10)
                        for i,(a,n,r) in enumerate([("sta_start",-1,0),("sta_leave",201,0),

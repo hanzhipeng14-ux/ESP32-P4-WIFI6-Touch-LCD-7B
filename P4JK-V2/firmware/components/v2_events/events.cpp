@@ -1,4 +1,19 @@
 #include "v2_events.hpp"
+#include "road.hpp"
+#include "esp_attr.h"
+extern "C" { DRAM_ATTR volatile unsigned v2_dsi_short=0; }
+namespace v2::road {
+RTC_NOINIT_ATTR static Row last;
+void save(const Row &r) { last=r; }
+void clear() { last.checksum=0; }
+Row previous()
+{
+    Row r=last;
+    clear();
+    if (r.version!=1 || r.checksum!=sum(r)) return {};
+    return r;
+}
+}
 
 namespace v2 {
 esp_err_t Events::bind()

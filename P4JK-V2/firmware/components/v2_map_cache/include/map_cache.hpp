@@ -1,5 +1,6 @@
 #pragma once
 #include "map_core.hpp"
+#include "road.hpp"
 #include "map_memory.hpp"
 #include "map_store.hpp"
 #include "esp_err.h"
@@ -18,6 +19,13 @@ struct Preview {
 };
 enum class Link { Idle, Downloading, Connecting, Offline, Clock, Retry, Low, Closed };
 struct Cache {
+    // Single LVGL producer, single cache worker consumer. Owned by the PSRAM session.
+    road::Row *records{};
+    std::atomic<unsigned> pushed{}, drained{};
+    uint32_t last_sample{}, lost{};
+    int64_t retry_log{};
+    void record(road::Row row);
+    void flush_log(bool final);
     std::atomic<int> live{},https{-1}; // Link * 4 + live connections
     Preview prior;
     store::Store disk;

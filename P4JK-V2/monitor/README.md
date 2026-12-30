@@ -1,5 +1,11 @@
 # APP 操作监控
 
+### 地图行车记录
+
+- 地图打开时 road_alloc 申请 2 KiB PSRAM，按系统采样序号记录，road_save 由加载任务空闲时每满 8 条写一次，挂起、结束时尝试补写。TF 根目录 P4ROAD1.BIN 上限 512 KiB 加 4 字节游标。TF 被占用、未挂载或掉电可能缺记录，dropped 为本次缓冲满后丢弃数。不会记录经纬度、SSID 或密钥。
+- 从 TF 文件服务下载后使用 python -B monitor/road_log.py P4ROAD1.BIN > road.csv。按 boot 和 ms 对照，内存为可用字节及最大连续块，DMA 与 RAM 重叠。CPU 千分比，hz10、kmh10 除 10，负数及卫星 255 为缺测。flags 低位依次为解码、旋转、写、读、跟随、预取，step 对应 map_cache.hpp 的 Step。underruns 是本次启动 DSI 供数不足累计次数，不能仅凭复位判定蓝屏。
+- 软复位后若保留上次有效快照，COM 同步上报 road_reset、road_cpu、road_z、road_dsi，时间为补报时刻，复位原因属于本次启动。map_jump 记录暂缓采用的跳点，map_marker 每秒合并插值帧并单列状态变化。map_course_plan、map_prefetch、map_ahead_put、map_ahead_hit 对照前向预取。车载复现、TF 导出和退出回收待验。
+
 系统校时使用 system/clock。以 gps_sync、ntp_sync 的成功结果确认实际写入系统时间。ntp_request 表示一次网络请求周期，GPS 优先完成时记为 ntp_superseded。clock_zone 表示时区设置失败。监控排序与超时继续使用单调开机时间。验收时对比校时前后日期、北京时间跨日、断网和退出传感器后的走时，分别记录软件复位与完全断电结果。
 
 INA226 异常时，ina_status 下记录失败类型及释放后的 SDA/SCL 电平。ina_addr_nack、ina_reg_nack、ina_timeout、ina_id、ina_mode、ina_pins 分别对应地址、寄存器、超时、标识、模式及引脚故障。ina_both_low、ina_scl_low、ina_sda_low、ina_both_high 仅描述采样瞬间，不能单独认定接线原因。状态不变时不重复发送。

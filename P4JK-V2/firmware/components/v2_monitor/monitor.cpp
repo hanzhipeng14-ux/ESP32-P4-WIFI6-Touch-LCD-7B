@@ -3,6 +3,7 @@
 #include "v2_diagnostics.hpp"
 #include "v2_display_stats.hpp"
 #include "v2_trace.hpp"
+#include "road.hpp"
 #include "v2_wifi.hpp"
 #include "esp_app_desc.h"
 #include "esp_log.h"
@@ -194,9 +195,18 @@ void sample_status(Sample &value)
 
 void tick()
 {
+    static road::Row prior=road::previous();
     if (esp_timer_get_time() >= 30000000) checkpoint(Stage::Baseline);
     if (!mode) return;
     if (warming_up) { warming_up = false; return; }
+    if (prior.version && synced && esp_reset_reason()!=ESP_RST_POWERON) {
+        auto at=esp_timer_get_time();
+        trace::point({"map","road","road_reset"},at,0,ESP_FAIL,int(esp_reset_reason()));
+        trace::point({"map","road","road_cpu"},at,0,ESP_OK,(prior.cpu[0]+1)*1002+prior.cpu[1]+1);
+        trace::point({"map","road","road_z"},at,0,ESP_OK,prior.zoom);
+        trace::point({"map","road","road_dsi"},at,0,ESP_OK,prior.underruns);
+        prior={};
+    }
     // Report the preceding complete send cycle, including its sample line.
     const unsigned previous_calls = send_calls, previous_us = send_us;
     send_calls = send_us = 0;

@@ -1,4 +1,5 @@
 #include "map_render.hpp"
+#include "esp_timer.h"
 #include "driver/ppa.h"
 #include "src/draw/lv_draw_triangle.h"
 #include "src/misc/cache/instance/lv_image_cache.h"
@@ -79,7 +80,11 @@ void View::place(Camera center)
 void View::locate(Camera center,int status,Camera fix,int course,uint32_t parent)
 {
     if (status!=quality || course!=heading || fix.x!=point.x || fix.y!=point.y) {
-        trace::Scope t({"map","render","map_marker"},parent);
+        // Coalesce interpolation frames, retain state transitions.
+        if (status!=quality || lv_tick_elaps(last_marker)>=1000) {
+            last_marker=lv_tick_get();
+            trace::point({"map","render","map_marker"},esp_timer_get_time(),parent,ESP_OK,-1);
+        }
         point=fix;
         if (quality!=status || heading!=course) lv_obj_invalidate(marker);
         quality=status;

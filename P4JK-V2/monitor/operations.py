@@ -118,7 +118,9 @@ WIFI_REASONS = {1:"未指定", 2:"认证过期", 3:"离开认证", 4:"关联超�
                 200:"信标超时", 201:"未找到热点", 202:"认证失败", 203:"关联失败",
                 204:"握手超时", 205:"连接失败", 208:"关联等待过长", 210:"安全模式不兼容",
                 211:"认证模式不达标", 212:"信号低于阈值"}
-MEASURED = ("sta_leave","phase_lost","sta_no_ap","sta_other","sta_down","sta_ip_err","sta_no_ip","net_pool","net_available","cva_blend","map_peak","net_lane1","net_lane2","net_lane3",
+NAMES.update(road_alloc="申请行车记录缓冲",road_reset="上次地图复位", road_cpu="复位前双核", road_z="复位前地图层级",
+             road_dsi="复位前供数不足累计",road_save="写入行车诊断",map_jump="暂缓采用定位跳点")
+MEASURED = ("road_reset","road_cpu","road_z","road_dsi","sta_leave","phase_lost","sta_no_ap","sta_other","sta_down","sta_ip_err","sta_no_ip","net_pool","net_available","cva_blend","map_peak","net_lane1","net_lane2","net_lane3",
             "map_l1","map_needed","map_l2_hit","map_tf_read","map_tf_batch","map_tf_khz",
             "map_tf_queue","map_tf_count","map_tf_peak")
 
@@ -181,6 +183,13 @@ class History:
 
 def result_label(row):
     action=row["action"]
+    if action.startswith("road_"):
+        n=row["remaining"]
+        if action=="road_reset": return {4:"程序异常",5:"中断看门狗",6:"任务看门狗",7:"看门狗",9:"欠压"}.get(n,f"复位原因 {n}")
+        if action=="road_cpu":
+            return " / ".join(f"{(x-1)/10:.1f}%" if x else "缺测" for x in divmod(n,1002))
+        if action=="road_z": return f"Z{n}"
+        if action=="road_dsi": return f"{n} 次"
     if action=="phase_lost": return f"丢失 {row['remaining']} 条"
     if action in ("sta_leave","sta_no_ap","sta_other","sta_down","sta_ip_err","sta_no_ip"):
         n=row["remaining"]

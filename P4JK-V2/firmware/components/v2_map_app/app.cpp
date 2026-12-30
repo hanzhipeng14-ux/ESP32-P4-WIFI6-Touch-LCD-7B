@@ -10,6 +10,10 @@
 #include <cmath>
 #include "v2_gesture.hpp"
 #include "navigation.hpp"
+#include "motion.hpp"
+#include "v2_diagnostics.hpp"
+#include "v2_display_stats.hpp"
+#include "esp_system.h"
 namespace v2::maps {
 namespace {
 constexpr bool auto_return(uint32_t elapsed,bool moving,bool touching)
@@ -30,9 +34,13 @@ struct Session {
     int fix_state{-1};
     uint32_t browse{},motion_start{};
     int64_t first_sample{},slow_since{};
-    Camera filtered{};
+    Motion motion{};
+    uint32_t last_draw{};
+    double lead{};
+    float speed{};
+    int mode{},heading{-1};
     int forward_x{},forward_y{};
-    bool tracking{},moving{},filtered_valid{};
+    bool tracking{},moving{};
     bool receiver{},paused{},restart{};
 };
 Lease registered;
@@ -102,6 +110,9 @@ void discard(Session &s)
     trace::Scope free({"map","cache","map_free"},s.cache.parent);
     s.view.destroy(s.cache);
     clear(s.cache);
+    heap_caps_free(s.cache.records);
+    s.cache.records=nullptr;
+    road::clear();
     stop_gps(s);
     if (s.timer) { lv_timer_delete(s.timer); s.timer=nullptr; }
 }
@@ -137,12 +148,22 @@ esp_err_t show(Session &s,uint32_t parent)
         low.result=ESP_ERR_NO_MEM;
         s.cache.rotate=false;
     }
+    {
+        trace::Scope alloc({"map","road","road_alloc"},t.id());
+        s.cache.records=static_cast<road::Row *>(heap_caps_malloc(32*sizeof(road::Row),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+        if (!s.cache.records) alloc.result=ESP_ERR_NO_MEM;
+    }
     s.cache.style=s.selected;
     s.view.highlight(s.selected);
     gesture::observer=touch;
     s.nav={};
     s.slow_since=0;
-    s.tracking=s.moving=s.filtered_valid=false;
+    s.tracking=s.moving=false;
+    s.motion={};
+    s.lead=0;
+    s.mode=0;
+    s.heading=-1;
+    s.speed=0;
     s.forward_x=s.forward_y=0;
     s.planned=0;
     s.receiver_try=lv_tick_get();
@@ -174,6 +195,32 @@ void follow(Session &s)
     const bool measured=valid && (sample.valid&sensors::Speed) &&
         std::isfinite(sample.values.speed_mps) && sample.values.speed_mps>=0;
     const float speed=measured?sample.values.speed_mps:0;
+    const auto stats=events().read();
+    auto &cache=s.cache;
+    if (stats.sequence && stats.sequence!=cache.last_sample) {
+        cache.last_sample=stats.sequence;
+        road::Row r{};
+        r.boot=trace::boot_id();
+        r.ms=stats.uptime_us/1000;
+        r.cpu[0]=stats.cpu[0]; r.cpu[1]=stats.cpu[1];
+        const HeapStats *heaps[]={&stats.memory.internal,&stats.memory.internal_dma,&stats.memory.psram};
+        for (int i=0;i<3;i++) {
+            r.free[i]=heaps[i]->usage.free_bytes;
+            r.largest[i]=heaps[i]->largest;
+        }
+        r.underruns=v2_dsi_short;
+        r.hz10=display_hz_tenths();
+        r.zoom=s.target.z;
+        r.lanes=cache.active.load();
+        r.flags=cache.decoding | (cache.rotate<<1) | (cache.writing<<2) |
+            (cache.reading<<3) | (s.follow<<4) | (cache.predicting<<5);
+        r.step=uint8_t(cache.step.load());
+        r.fix=p.state;
+        r.sats=valid && (sample.valid&sensors::Satellites)?sample.values.satellites:255;
+        r.speed10=measured?int(std::fmin(32767.0,speed*36.0)):-1;
+        r.reset=esp_reset_reason();
+        cache.record(r);
+    }
     // Parking and map idleness advance independently. Stale speed cannot prove a stop.
     if (!measured || speed>=3.0f/3.6f) s.slow_since=0;
     else if (!s.slow_since) s.slow_since=sample.sample_ms;
@@ -187,19 +234,29 @@ void follow(Session &s)
     } else if (lv_tick_elaps(s.motion_start)>=1000 && sample.sample_ms>s.first_sample) {
         s.moving=true;
     }
-    // Filter only the displayed point. Never feed smoothed coordinates back to GPS.
-    if (live && s.filtered_valid && s.filtered.z==fix.z) {
-        double dx=std::remainder(fix.x-s.filtered.x,1.0),dy=fix.y-s.filtered.y;
-        double distance=std::hypot(dx,dy)*world(fix.z);
-        if (distance<180) {
-            double k=(!s.moving && distance<2)?0.0:distance<=0.5?1.0:0.55;
-            fix.x=s.filtered.x+k*dx;
-            fix.x-=std::floor(fix.x);
-            fix.y=s.filtered.y+k*dy;
+    s.mode=live && !valid?1:mode;
+    if (live && valid) {
+        if (sample.sample_ms>s.motion.stamp && sample.sample_ms>s.motion.suspect && !s.motion.sample(fix,sample.sample_ms,p.last.lat/1e7,speed,heading,s.moving)) {
+            trace::Scope rejected({"map","gps","map_jump"},s.cache.parent);
+            rejected.result=ESP_ERR_INVALID_RESPONSE;
         }
+        s.heading=s.motion.bearing?int(std::round(s.motion.course))%360:-1;
+        s.speed=s.moving?speed:0;
+    } else {
+        s.speed=0;
+        s.motion.vx=s.motion.vy=0;
+        if (!s.motion.known && p.known) s.motion.shown=fix;
     }
-    s.filtered=fix;
-    s.filtered_valid=live;
+}
+
+void animate(Session &s)
+{
+    auto &motion=s.motion;
+    const int mode=s.mode,heading=s.heading;
+    const bool live=mode==2 && motion.known;
+    const double speed=s.speed;
+    Camera fix=live?motion.advance(s.target.z,esp_timer_get_time()/1000,lv_tick_get()):motion.shown;
+    fix.z=s.target.z;
     s.view.locate(s.nav.active?s.nav.preview:s.target,mode,fix,heading,s.cache.parent);
     if (!s.follow) {
         if (!auto_return(lv_tick_elaps(s.browse),s.moving,s.nav.active)) return;
@@ -216,48 +273,42 @@ void follow(Session &s)
             s.nav.redraw=true;
         }
     }
-    Camera next=p.known?fix:project(116.3974,39.9093,s.target.z);
+    Camera next=mode?fix:project(116.3974,39.9093,s.target.z);
     s.forward_x=s.forward_y=0;
-    if (s.moving && heading>=0) {
+    double desired=s.moving && heading>=0?std::fmin(110.0,36.0+speed*3.0):0;
+    s.lead+=0.16*(desired-s.lead);
+    if (s.lead>=0.5 && heading>=0) {
         // North-up: reserve space along the course, not always towards north.
         const double angle=(s.cache.rotate?s.view.bearing:heading)*0.017453292519943295;
         const double east=std::sin(angle),south=-std::cos(angle);
-        const double lead=std::fmin(110.0,36.0+speed*3.0);
+        const double lead=s.lead;
         next=move(fix,int(std::round(east*lead)),int(std::round(south*lead)),0,0,fix.z);
-        if (std::abs(east)>=std::abs(south)) s.forward_x=east>0?1:-1;
-        else s.forward_y=south>0?1:-1;
-    }
-    if (mode==s.fix_state) {
-        if (s.dirty) return;
-        double dx=std::remainder(next.x-s.target.x,1.0)*world(next.z);
-        double dy=(next.y-s.target.y)*world(next.z);
-        const double distance=std::hypot(dx,dy);
-        if (distance<(s.moving?2:8)) return;
-        if (distance<240 && distance>6) {
-            next.x=s.target.x+0.45*dx/world(next.z);
-            next.x-=std::floor(next.x);
-            next.y=s.target.y+0.45*dy/world(next.z);
+        if (s.moving) {
+            if (std::abs(east)>=std::abs(south)) s.forward_x=east>0?1:-1;
+            else s.forward_y=south>0?1:-1;
         }
-        // Reposition an already packed sheet without cancelling a download.
-        if (s.view.covers(s.cache,next) || (s.cache.rotate && s.cache.count &&
-            s.cache.camera.z==next.z &&
-            std::abs(std::remainder(next.x-s.cache.camera.x,1.0)*world(next.z))<24 &&
-            std::abs((next.y-s.cache.camera.y)*world(next.z))<24)) {
-            s.target=next;
-            s.nav.redraw=true;
-            return;
-        }
-        if (!s.cache.done) return;
     }
-    trace::Scope t({"map","gps","map_position"},s.cache.parent);
-    if (!p.known) t.result=ESP_ERR_NOT_FOUND;
-    s.view.mode=live?(s.cache.rotate?"航向跟随":"GPS 跟随"):p.known?"上次位置":"北京示例区";
-    s.fix_state=mode;
-    if (next.x!=s.target.x || next.y!=s.target.y) {
+    const bool changed=mode!=s.fix_state;
+    if (changed) {
+        trace::Scope t({"map","gps","map_position"},s.cache.parent);
+        if (!mode) t.result=ESP_ERR_NOT_FOUND;
+        s.view.mode=live?(s.cache.rotate?"航向跟随":"GPS 跟随"):mode?"上次位置":"北京示例区";
+        s.fix_state=mode;
+    }
+    const double shift=Motion::distance(next,s.target)*world(next.z);
+    if (changed || shift>=0.9) {
         s.target=next;
         s.nav.redraw=true;
-        refresh(s);
     }
+    // Camera and marker move even when the worker is busy. Only replace a
+    // moving batch when it is too distant to use, or on a new fix.
+    auto &c=s.cache;
+    if (s.dirty || !c.count || c.camera.z!=next.z) return;
+    const double drift=Motion::distance(s.target,c.camera)*world(next.z);
+    if (drift<1 || s.view.covers(c,s.target)) return;
+    if (!c.done && drift<360 && !changed) return;
+    if (!changed && (drift<(s.moving?36:8) || lv_tick_elaps(s.planned)<450)) return;
+    refresh(s);
 }
 void tick(lv_timer_t *timer)
 {
@@ -289,6 +340,10 @@ void tick(lv_timer_t *timer)
         refresh(s);
     }
     if (lv_tick_elaps(s.poll)>=250) { s.poll=lv_tick_get(); follow(s); }
+    if (lv_tick_elaps(s.last_draw)>=55 || (s.follow && s.fix_state<0)) {
+        s.last_draw=lv_tick_get();
+        animate(s);
+    }
     auto &c=s.cache;
     const bool moving=s.nav.active && (s.nav.drag || s.nav.pinch);
     const Camera goal=moving?s.nav.preview:s.target;
@@ -367,6 +422,7 @@ void locate(lv_event_t *)
     s.follow=true;
     s.fix_state=-1;
     follow(s);
+    animate(s);
 }
 esp_err_t open(app::Id id,void *)
 {

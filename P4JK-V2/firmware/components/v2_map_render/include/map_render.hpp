@@ -7,6 +7,7 @@ struct View {
     lv_image_dsc_t images[limit]{};
     lv_obj_t *marker{};
     Camera point{};
+    uint32_t last_marker{};
     int bearing{};
     double cs=1,sn=0;
     void orient(int degrees);

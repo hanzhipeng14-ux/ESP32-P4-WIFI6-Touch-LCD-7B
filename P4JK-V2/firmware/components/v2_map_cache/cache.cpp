@@ -480,6 +480,8 @@ void prefetch(Cache &c,Lane *jobs,int n,Decoder &decoder,uint32_t parent)
     if (c.cancel || !count || count!=c.ready) return;
     const int dx=c.ahead_x,dy=c.ahead_y;
     const bool forward=dx || dy;
+    // Rotated coverage is circular. Select the exposed boundary of each
+    // row/column instead of requiring it to touch the bounding square.
     int active=0;
     store::Window window;
     bool local[3]{};
@@ -493,13 +495,13 @@ void prefetch(Cache &c,Lane *jobs,int n,Decoder &decoder,uint32_t parent)
             step=tile.left<=0?-1:1;
         }
         const int px=c.rotate?rotation_radius-512:0,py=c.rotate?rotation_radius-278:0;
-        if ((step<0 && tile.left>-px) || (step>0 && tile.left+side<1024+px) ||
-            (dy<0 && tile.top>-py) || (dy>0 && tile.top+side<556+py)) continue;
+        if (!(forward && c.rotate) && ((step<0 && tile.left>-px) || (step>0 && tile.left+side<1024+px) ||
+            (dy<0 && tile.top>-py) || (dy>0 && tile.top+side<556+py))) continue;
         tile.x=(tile.x+width+step)%width;
         tile.y+=dy;
         if (tile.y<0 || tile.y>=width) continue;
         bool cached=false;
-        for (int j=count;j<count+c.retained;++j) {
+        for (int j=0;j<count+c.retained;++j) {
             auto &old=c.slots[j].tile;
             if (old.z==tile.z && old.x==tile.x && old.y==tile.y) cached=true;
         }
@@ -748,7 +750,9 @@ void worker(void *arg)
             // joining the handshake task or releasing the pool's WiFi demand.
             const bool stopping=c.shutdown.load();
             if (stopping || !(checks++%10) || pool.pending==2) pool.maintain(c);
+            if (!stopping && !pool.pending) c.flush_log(false);
             if (stopping) {
+                c.flush_log(true);
                 if (pool.pending) { vTaskDelay(pdMS_TO_TICKS(30)); continue; }
                 store::Stop tail{c.service,c.shutdown,c.touching,c.cancel,c.activity,activity,esp_timer_get_time()+3000000};
                 while (c.disk.head && !tail.paused()) {
@@ -820,6 +824,23 @@ esp_err_t start(Cache &c,Camera camera,bool force)
         c.slots[hits].tile=tiles[i];
         tiles[i]=tiles[hits++];
     }
+    // Hits stay pinned. Order only missing tiles, keeping the vehicle visible
+    // before fetching the leading edge. No extra tile buffers or requests.
+    if ((c.ahead_x || c.ahead_y) && n>hits+1) {
+        auto rank=[&](const Tile &tile) {
+            int x=tile.left+128-512,y=tile.top+128-278;
+            if (std::abs(x)<=128 && std::abs(y)<=128) return -1;
+            x-=c.ahead_x*160;
+            y-=c.ahead_y*160;
+            return x*x+y*y;
+        };
+        for (int i=hits+1;i<n;++i) {
+            Tile tile=tiles[i];
+            int j=i;
+            while (j>hits && rank(tiles[j-1])>rank(tile)) { tiles[j]=tiles[j-1]; --j; }
+            tiles[j]=tile;
+        }
+    }
     auto l1=trace::begin({"map","cache","map_l1"},t.id());
     trace::finish(l1,ESP_OK,hits);
     auto need=trace::begin({"map","cache","map_needed"},t.id());
@@ -855,7 +876,7 @@ esp_err_t start(Cache &c,Camera camera,bool force)
     c.step=Step::Key;
     c.done=false;
     if (c.service.exchange(1)==2) return ESP_OK;
-    if (xTaskCreatePinnedToCoreWithCaps(worker,"map_load",12288,&c,2,nullptr,0,
+    if (xTaskCreatePinnedToCoreWithCaps(worker,"map_load",12288,&c,2,nullptr,1,
             MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)==pdPASS) return ESP_OK;
     c.step=Step::Memory;
     c.service=0;
