@@ -14,6 +14,7 @@
 #include "motion.hpp"
 #include "v2_diagnostics.hpp"
 #include "v2_display_stats.hpp"
+#include "v2_fonts.hpp"
 #include "esp_system.h"
 namespace v2::maps {
 namespace {
@@ -289,6 +290,17 @@ void follow(Session &s)
         s.course_tick=lv_tick_get();
     }
     s.view.night(is_night(s));
+    // Altitude: prefer the barometer, fall back to GPS until the BMP390 is fitted.
+    sensors::Snapshot baro{};
+    const bool has_baro=sensors::read(sensors::pressure,esp_timer_get_time()/1000,baro) &&
+        baro.state==sensors::State::Valid && (baro.valid&sensors::Pascals) &&
+        std::isfinite(baro.values.pressure_pa) && baro.values.pressure_pa>0;
+    const bool has_gps_alt=valid && (sample.valid&sensors::Altitude) &&
+        std::isfinite(sample.values.altitude_m);
+    const bool has_alt=has_baro || has_gps_alt;
+    const float alt=has_baro?float(44330.0*(1.0-std::pow(baro.values.pressure_pa/101325.0,1.0/5.255)))
+                            :has_gps_alt?sample.values.altitude_m:0.0f;
+    s.view.telemetry(int(std::lround(speed*3.6)),s.heading,measured,s.heading>=0,has_alt,alt);
 }
 
 void animate(Session &s)
@@ -393,6 +405,9 @@ void tick(lv_timer_t *timer)
         s.nav.redraw=true;
         refresh(s);
     }
+    // The desktop timer that normally drives the font loader is paused while
+    // the map is in front, so keep rasterising queued glyphs from here.
+    fonts::poll();
     if (lv_tick_elaps(s.poll)>=250) { s.poll=lv_tick_get(); follow(s); }
     s.view.beam_step();
     if (lv_tick_elaps(s.last_draw)>=55 || (s.follow && s.fix_state<0)) {

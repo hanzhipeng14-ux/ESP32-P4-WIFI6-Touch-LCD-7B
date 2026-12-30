@@ -23,6 +23,12 @@ struct View {
     void refresh_vehicle();
     void night(bool on);
     void beam_step();
+    // V1 cruise widgets: speed gauge, bearing and altitude strips.
+    lv_obj_t *gauge{},*speed{},*direction{},*altitude{};
+    // Last drawn values, so unchanged telemetry costs no redraw.
+    int shown_kmh{-1},shown_course{-1},shown_alt{-1};
+    bool speed_known{},course_known{},alt_known{};
+    void telemetry(int kmh,int course,bool has_speed,bool has_course,bool has_alt,float alt);
     Camera point{};
     uint32_t last_marker{};
     int bearing{};

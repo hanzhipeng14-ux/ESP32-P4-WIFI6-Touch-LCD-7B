@@ -7,10 +7,11 @@
 #include "src/misc/cache/instance/lv_image_cache.h"
 #include "v2_statusbar.hpp"
 #include "v2_trace.hpp"
+#include "v2_fonts.hpp"
 #include <cstdio>
 #include <cmath>
 #include <cstring>
-extern "C" { LV_FONT_DECLARE(settings_body) }
+extern "C" { LV_FONT_DECLARE(settings_body) LV_FONT_DECLARE(settings_number) }
 #include "truck_images.inc"
 #include "beam.inc"
 namespace v2::maps {
@@ -135,6 +136,49 @@ void View::beam_step()
     if (!beam_level && !beam_goal && !lv_obj_has_flag(beam,LV_OBJ_FLAG_HIDDEN))
         lv_obj_add_flag(beam,LV_OBJ_FLAG_HIDDEN);
 }
+void View::telemetry(int kmh,int course,bool has_speed,bool has_course,bool has_alt,float alt)
+{
+    if (!speed || !gauge || !direction || !altitude) return;
+    // Only redraw when a value actually changed.
+    if (has_speed!=speed_known || (has_speed && kmh!=shown_kmh)) {
+        speed_known=has_speed;
+        shown_kmh=kmh;
+        if (has_speed) {
+            char text[16];
+            std::snprintf(text,sizeof(text),"%d",kmh);
+            lv_label_set_text(speed,text);
+            lv_arc_set_value(gauge,kmh>0?kmh:0);
+        } else {
+            lv_label_set_text_static(speed,"--");
+            lv_arc_set_value(gauge,0);
+        }
+    }
+    if (has_course!=course_known || (has_course && course!=shown_course)) {
+        course_known=has_course;
+        shown_course=course;
+        if (has_course) {
+            static const char *const dir[]={"北","东北","东","东南","南","西南","西","西北"};
+            char text[32];
+            std::snprintf(text,sizeof(text),"%s  %03d°",dir[int((course+22.5)/45)%8],
+                          int(std::lround(course))%360);
+            lv_label_set_text(direction,text);
+        } else {
+            lv_label_set_text_static(direction,"--");
+        }
+    }
+    const int tenths=has_alt?int(std::lround(alt*10)):-1;
+    if (has_alt!=alt_known || tenths!=shown_alt) {
+        alt_known=has_alt;
+        shown_alt=tenths;
+        if (has_alt) {
+            char text[32];
+            std::snprintf(text,sizeof(text),"海拔 %.1f m",double(tenths)/10.0);
+            lv_label_set_text(altitude,text);
+        } else {
+            lv_label_set_text_static(altitude,"海拔 --");
+        }
+    }
+}
 void View::position(lv_obj_t *image,int x,int y)
 {
     // Rotate the tile origin around the viewport, then pixels about the tile origin.
@@ -217,7 +261,8 @@ bool View::create(lv_event_cb_t retry,lv_event_cb_t locate,lv_event_cb_t select)
     lv_obj_set_style_bg_opa(page,LV_OPA_COVER,0);
     if (!lv_obj_add_event_cb(page,draw_background,
             lv_event_code_t(LV_EVENT_DRAW_MAIN|LV_EVENT_PREPROCESS),this)) return false;
-    lv_obj_set_style_text_font(page,&settings_body,0);
+    // The whole page inherits this face, so every label follows the TF library.
+    lv_obj_set_style_text_font(page,fonts::face(fonts::Role::Detail,&settings_body),0);
     lv_obj_set_style_text_color(page,lv_color_hex(0xf0fbff),0);
     waiting=lv_label_create(page);
     if (!waiting) return false;
@@ -270,7 +315,8 @@ bool View::create(lv_event_cb_t retry,lv_event_cb_t locate,lv_event_cb_t select)
     info=lv_label_create(page);
     if (!info) return false;
     lv_label_set_text_static(info,"天地图   正在读取配置");
-    lv_obj_set_pos(info,16,14);
+    // Right of the speed card, clear of the reload buttons on the far right.
+    lv_obj_set_pos(info,166,14);
     lv_obj_set_style_pad_all(info,10,0);
     lv_obj_set_style_radius(info,12,0);
     lv_obj_set_style_bg_opa(info,LV_OPA_90,0);
@@ -318,6 +364,69 @@ bool View::create(lv_event_cb_t retry,lv_event_cb_t locate,lv_event_cb_t select)
         lv_label_set_text_static(title,i?"回到定位":"重新加载");
         lv_obj_center(title);
         if (!lv_obj_add_event_cb(button,i?locate:retry,LV_EVENT_CLICKED,nullptr)) return false;
+    }
+    // V1 cruise widgets: speed gauge card plus bearing and altitude strips.
+    // Screen coordinates from V1 minus the status bar height.
+    auto *card=lv_obj_create(page);
+    if (!card) return false;
+    lv_obj_remove_style_all(card);
+    lv_obj_remove_flag(card,lv_obj_flag_t(LV_OBJ_FLAG_CLICKABLE|LV_OBJ_FLAG_SCROLLABLE));
+    lv_obj_set_pos(card,18,10);
+    lv_obj_set_size(card,136,136);
+    lv_obj_set_style_radius(card,68,0);
+    lv_obj_set_style_bg_color(card,lv_color_hex(0x203d57),0);
+    lv_obj_set_style_bg_opa(card,LV_OPA_COVER,0);
+    lv_obj_set_style_bg_grad_color(card,lv_color_hex(0x040f20),0);
+    lv_obj_set_style_bg_grad_dir(card,LV_GRAD_DIR_VER,0);
+    lv_obj_set_style_border_width(card,2,0);
+    lv_obj_set_style_border_color(card,lv_color_hex(0x527797),0);
+    lv_obj_set_style_shadow_width(card,12,0);
+    lv_obj_set_style_shadow_offset_y(card,5,0);
+    gauge=lv_arc_create(card);
+    if (!gauge) return false;
+    lv_obj_remove_style_all(gauge);
+    lv_obj_remove_flag(gauge,lv_obj_flag_t(LV_OBJ_FLAG_CLICKABLE|LV_OBJ_FLAG_SCROLLABLE));
+    lv_obj_set_size(gauge,120,120);
+    lv_obj_center(gauge);
+    lv_arc_set_rotation(gauge,135);
+    lv_arc_set_bg_angles(gauge,0,270);
+    lv_arc_set_range(gauge,0,160);
+    lv_arc_set_value(gauge,0);
+    const lv_part_t parts[]={LV_PART_MAIN,LV_PART_INDICATOR};
+    for (lv_part_t part : parts) {
+        lv_obj_set_style_arc_width(gauge,6,part);
+        lv_obj_set_style_arc_rounded(gauge,true,part);
+    }
+    lv_obj_set_style_arc_color(gauge,lv_color_hex(0x38536b),LV_PART_MAIN);
+    lv_obj_set_style_arc_color(gauge,lv_color_hex(0x26ebed),LV_PART_INDICATOR);
+    speed=lv_label_create(card);
+    if (!speed) return false;
+    lv_label_set_text_static(speed,"--");
+    lv_obj_set_style_text_font(speed,fonts::face(fonts::Role::Number,&settings_number),0);
+    lv_obj_set_style_text_color(speed,lv_color_hex(0xf5faff),0);
+    lv_obj_align(speed,LV_ALIGN_TOP_MID,0,32);
+    auto *unit=lv_label_create(card);
+    if (!unit) return false;
+    lv_label_set_text_static(unit,"km/h");
+    lv_obj_set_style_text_color(unit,lv_color_hex(0x25ceff),0);
+    lv_obj_align(unit,LV_ALIGN_BOTTOM_MID,0,-22);
+    const char *strips[]={"--","海拔 --"};
+    lv_obj_t **labels[]={&direction,&altitude};
+    for (int i=0;i<2;++i) {
+        auto *strip=lv_obj_create(page);
+        if (!strip) return false;
+        lv_obj_remove_style_all(strip);
+        lv_obj_remove_flag(strip,lv_obj_flag_t(LV_OBJ_FLAG_CLICKABLE|LV_OBJ_FLAG_SCROLLABLE));
+        lv_obj_set_pos(strip,18,152+i*48);
+        lv_obj_set_size(strip,152,40);
+        lv_obj_set_style_bg_color(strip,lv_color_hex(0x091827),0);
+        lv_obj_set_style_bg_opa(strip,LV_OPA_COVER,0);
+        lv_obj_set_style_radius(strip,12,0);
+        auto *text=*labels[i]=lv_label_create(strip);
+        if (!text) return false;
+        lv_label_set_text_static(text,strips[i]);
+        lv_obj_set_style_text_color(text,lv_color_hex(0x45ebca),0);
+        lv_obj_center(text);
     }
     map_sources(images,sizeof(images),&raster,&zoomed,&history);
     return true;
