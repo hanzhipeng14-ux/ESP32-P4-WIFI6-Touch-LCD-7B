@@ -16,6 +16,7 @@ lv_timer_t *timer;
 char digits[65];
 unsigned index_ap, generation;
 bool first_scan;
+unsigned reopen_ticks;
 // Browsing networks alone must not override a persisted OFF switch.
 wifi::Demand settings{wifi::Demand::Mode::scan_only};
 uint32_t instance, scan_parent;
@@ -33,11 +34,12 @@ esp_err_t remove_timer(void *handle)
     return ESP_OK;
 }
 wifi::Network selected{};
+bool saved_match{};
 const char *const map[] = {
     "Prev", "Next", "Scan", "\n",
     "1", "2", "3", "\n", "4", "5", "6", "\n", "7", "8", "9", "\n",
     "Clear", "0", "Del", "\n",
-    "Connect", "Retry", "Drop", "\n", "Forget", "Back", ""
+    "Connect", "Retry", "Drop", "\n", "Forget", "Off", "Back", ""
 };
 
 void clear_digits()
@@ -51,6 +53,19 @@ void message(const char *text) { lv_label_set_text_static(notice, text); }
 
 void refresh(lv_timer_t *)
 {
+    if (reopen_ticks) {
+        const auto rc=wifi::acquire(settings);
+        if (rc==ESP_OK) {
+            reopen_ticks=0;
+            first_scan=true;
+            message("");
+        } else {
+            if (--reopen_ticks && rc==ESP_ERR_INVALID_STATE) return;
+            reopen_ticks=0;
+            message("WiFi unavailable - go back and retry");
+            return;
+        }
+    }
     if (first_scan && wifi::request(Action::scan, {}, "", scan_parent)) first_scan = false;
     auto v = wifi::view(index_ap);
     if (generation != v.generation || index_ap >= v.count) {
@@ -60,9 +75,10 @@ void refresh(lv_timer_t *)
         v = wifi::view(0);
     }
     selected = v.selected;
+    saved_match = v.saved_match;
     if (v.count)
-        lv_label_set_text_fmt(networks, "%u / %u    %s    %d dBm\n%s", index_ap + 1,
-                              v.count, wifi::security(selected.auth), int(selected.signal), selected.name);
+        lv_label_set_text_fmt(networks, "%u / %u    %s    %d dBm%s\n%s", index_ap + 1,
+                              v.count, wifi::security(selected.auth), int(selected.signal), saved_match ? " [Saved]" : "", selected.name);
     else lv_label_set_text_static(networks, v.scan_status ? v.scan_status : "Waiting for WiFi");
     if (v.ip[0])
         lv_label_set_text_fmt(link, "%s   %d dBm\n%s\n%s", v.state, v.signal, v.connected, v.ip);
@@ -79,7 +95,7 @@ void key(lv_event_t *)
     static const char *const actions[] = {
         "prev", "next", "rescan", "input", "input", "input",
         "input", "input", "input", "input", "input", "input",
-        "clear", "input", "delete", "join", "retry", "drop", "forget", "back"
+        "clear", "input", "delete", "join", "retry", "drop", "forget", "wifi_off", "back"
     };
     if (id >= sizeof(actions) / sizeof(actions[0])) return;
     trace::Scope event({"wifi", "ui", actions[id]}, instance);
@@ -87,6 +103,12 @@ void key(lv_event_t *)
         event.result = ESP_ERR_INVALID_ARG;
         message(reason);
     };
+    if (!strcmp(text, "Off")) {
+        event.result = wifi::set_manual(false);
+        if (event.result != ESP_OK) return message("WiFi busy - retry");
+        event.result = close_wifi(event.id());
+        return;
+    }
     if (!strcmp(text, "Back")) {
         event.result = close_wifi(event.id());
         return;
@@ -127,15 +149,16 @@ void key(lv_event_t *)
             if (!selected.name[0]) return reject("Select a network first");
             if (!strcmp(wifi::security(selected.auth), "Unsupported")) return reject("Unsupported security");
             if (!selected.auth && n) return reject("Open network - clear password");
-            if (selected.auth && n < 8) return reject("Enter at least 8 digits");
+            if (selected.auth && !(saved_match && !n) && n < 8) return reject("Enter at least 8 digits");
             if (n == 64 && !strcmp(wifi::security(selected.auth), "WPA3"))
                 return reject("WPA3 maximum 63 digits");
-            action = Action::join;
+            action = saved_match && !n ? Action::reconnect : Action::join;
         } else if (!strcmp(text, "Retry")) action = Action::reconnect;
         else if (!strcmp(text, "Drop")) action = Action::disconnect;
         else if (!strcmp(text, "Forget")) action = Action::forget;
         else return;
-        if (!wifi::request(action, selected, digits, event.id())) {
+        const bool retry_saved = !strcmp(text, "Retry");
+        if (!wifi::request(action, retry_saved ? wifi::Network{} : selected, digits, event.id())) {
             event.result = ESP_ERR_INVALID_STATE;
             return message("WiFi busy or unavailable");
         }
@@ -217,7 +240,7 @@ void open_wifi(lv_event_t *)
     notice = label(480, "");
     keys = lv_buttonmatrix_create(panel);
     if (!keys || !networks || !link || !password || !notice ||
-        !label(20, "WiFi   /   networks by signal") || !label(172, "Password   /   digits") ||
+        !label(20, "WiFi / [Saved] Connect without input") || !label(172, "Password   /   digits") ||
         !label(360, "Connection")) {
         open.result = ESP_ERR_NO_MEM;
         close_wifi();
@@ -244,9 +267,15 @@ void open_wifi(lv_event_t *)
         close_wifi();
         return;
     }
+    reopen_ticks=0;
     open.result = wifi::acquire(settings);
     if (open.result != ESP_OK) {
         first_scan = false;
+        if (open.result==ESP_ERR_INVALID_STATE) {
+            reopen_ticks=10;
+            message("Waiting for WiFi shutdown...");
+            return;
+        }
         message("WiFi unavailable - go back and retry");
     }
     refresh(nullptr);

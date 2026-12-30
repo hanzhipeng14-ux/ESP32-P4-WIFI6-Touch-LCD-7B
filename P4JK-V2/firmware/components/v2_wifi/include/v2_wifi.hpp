@@ -16,7 +16,7 @@ struct View {
     int signal;
     unsigned count, generation;
     Network selected;
-    bool manual, shared;
+    bool manual, shared, saved_match;
     Baseline baseline;
 };
 // One non-copyable token per APP/OTA client. Acquire schedules startup;
@@ -30,10 +30,12 @@ private:
     Mode mode_;
     uint32_t session = 0;
     friend esp_err_t acquire(Demand &);
+    friend bool hold_online(Demand &);
     friend void release(Demand &);
     friend View view(unsigned);
 };
 esp_err_t acquire(Demand &client);
+bool hold_online(Demand &client);
 void release(Demand &client);
 esp_err_t set_manual(bool on);
 esp_err_t start(Resources &);

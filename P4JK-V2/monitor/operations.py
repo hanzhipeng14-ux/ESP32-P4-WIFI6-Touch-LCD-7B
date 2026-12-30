@@ -131,7 +131,13 @@ NAMES.update(map_merge="合并相邻地图请求",map_back="申请地图后台�
 NAMES.update(map_canvas_free="释放地图画布",map_canvas_retry="重试申请地图画布")
 NAMES.update(road_alloc="申请行车记录缓冲",road_reset="上次地图复位", road_cpu="复位前双核", road_z="复位前地图层级",
              road_dsi="复位前供数不足累计",road_save="写入行车诊断",map_jump="暂缓采用定位跳点")
-MEASURED = ("road_reset","road_cpu","road_z","road_dsi","sta_leave","phase_lost","sta_no_ap","sta_other","sta_down","sta_ip_err","sta_no_ip","net_pool","net_available","cva_blend","map_peak","net_lane1","net_lane2","net_lane3",
+NAMES.update(wifi_auto="自动连接已保存网络", wifi_saved="手动连接已保存网络", wifi_switch="切换网络",
+             wifi_join="手动输入连接", wifi_off="关闭手动联网", trk_online="联网触发同步",
+             trk_pending="内存待上传", trk_checked="本轮已核对", trk_missing="已知待补传",
+             trk_retry="上传退避", trk_alloc="同步缓冲申请失败")
+TRACK_COUNTS = ("trk_pending","trk_checked","trk_missing","trk_online","trk_post","trk_repair",
+                "trk_point","trk_gap","trk_read","trk_sync","trk_sync_fail")
+MEASURED = TRACK_COUNTS + ("trk_draw","trk_retry","trk_alloc","road_reset","road_cpu","road_z","road_dsi","sta_leave","phase_lost","sta_no_ap","sta_other","sta_down","sta_ip_err","sta_no_ip","net_pool","net_available","cva_blend","map_peak","net_lane1","net_lane2","net_lane3",
             "map_l1","map_needed","map_l2_hit","map_tf_read","map_tf_batch","map_tf_khz",
             "map_tf_queue","map_tf_count","map_tf_peak")
 
@@ -145,6 +151,25 @@ class History:
             id INTEGER, parent INTEGER, app TEXT, module TEXT, action TEXT, start INTEGER,
             end INTEGER, result INTEGER, ram INTEGER, dma INTEGER, psram INTEGER, remaining INTEGER,
             PRIMARY KEY(device,boot,seq))""")
+
+        self.db.execute("""CREATE INDEX IF NOT EXISTS track_recent ON operations(device,boot,action,seq)
+                           WHERE app='track'""")
+
+    def track_summary(self, session):
+        def latest(action, success=False):
+            extra = " AND result=0" if success else ""
+            return self.db.execute("""SELECT remaining,end,result FROM operations
+                WHERE device=? AND boot=? AND app='track' AND action=?""" + extra +
+                " ORDER BY seq DESC LIMIT 1", (session["device"],session["boot"],action)).fetchone()
+        def count(name):
+            row=latest(name)
+            return str(row["remaining"]) if row and row["remaining"]>=0 else "—"
+        def when(name):
+            row=latest(name,True)
+            return f"开机 {row['end']/1e6:.1f}s" if row else "—"
+        return (f"轨迹 · 内存待发 {count('trk_pending')} 点    已核对 {count('trk_checked')} 点"
+                f"    已知待补 {count('trk_missing')} 点    最近上报成功 {when('trk_post')}"
+                f"    最近完整对账 {when('trk_sync')}")
 
     def ingest(self, lines):
         count = 0
@@ -194,6 +219,21 @@ class History:
 
 def result_label(row):
     action=row["action"]
+    if action=="trk_draw" and not row["result"]:
+        return f"{row['remaining']} µs"
+    if action in TRACK_COUNTS or action in ("trk_retry","trk_alloc"):
+        n,code=row["remaining"],row["result"]
+        reason={-1:"请求失败",257:"内存不足",259:"状态异常",260:"报文超长",
+                263:"超时",264:"响应异常",265:"校验失败",409:"HTTP 409 冲突"}.get(code)
+        if not reason:
+            reason=f"HTTP {code}" if 400<=code<=599 else f"错误 {code}"
+        if action=="trk_retry":
+            return f"{reason} · {n}s 后重试"
+        if code:
+            return reason + (f" · {n} 点" if n>0 else "")
+        if action=="trk_post" and n==0:
+            return "心跳 / 实时定位"
+        return f"{n} 点" if n>=0 else "成功"
     if action.startswith("road_"):
         n=row["remaining"]
         if action=="road_reset": return {4:"程序异常",5:"中断看门狗",6:"任务看门狗",7:"看门狗",9:"欠压"}.get(n,f"复位原因 {n}")
@@ -366,6 +406,8 @@ def launch():
     table.grid(row=0,column=0,sticky="nsew")
     scroll.grid(row=0,column=1,sticky="ns")
     slide.grid(row=1,column=0,sticky="ew")
+    track_status = tk.StringVar()
+    tk.Label(timeline, textvariable=track_status, anchor="w", bg="#101f30", fg="#81e6c5").pack(fill="x", padx=18)
     status = tk.StringVar(value="离线历史  ·  导入操作 JSONL 文件开始查看")
     tk.Label(timeline, textvariable=status, anchor="w", bg="#101f30", fg="#81e6c5").pack(fill="x", padx=18, pady=(0,2))
     tk.Label(timeline, text="Δ 为操作期间系统已用字节变化，DMA 与内部 RAM 重叠。回收检查仅覆盖已登记资源。",
@@ -389,6 +431,7 @@ def launch():
             return
         table.delete(*table.get_children())
         session = sessions[session_box.current()]
+        track_status.set("轨迹 · 历史回放请看逐条操作" if play else history.track_summary(session))
         rows = history.events(session, *[b.get() if b.current()>0 else "" for b in filters], failed.get(),recent=live, newest=not play)
         table.yview_moveto(0)
         count = 0

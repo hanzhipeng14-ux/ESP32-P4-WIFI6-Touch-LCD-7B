@@ -220,3 +220,8 @@ map_ppa、map_ppa_free 是独立 SRM 客户端注册和注销。map_pack 记录�
 ## 轨迹服务
 
 按 APP track 筛选。trk_start、trk_stop 是独立服务的启动和停服。trk_point 的 remaining 是队列深度，trk_gap 是缓冲满累计丢点数。trk_save、trk_crc 为分批写卡及损坏告警。trk_action、trk_options、trk_config 分别记录设置操作、持久化和配置读取。trk_post、trk_check、trk_repair、trk_conflict、trk_sync、trk_sync_fail 记录上报、核对、补传、冲突和对账结果。trk_post 和 trk_repair 的 remaining 是该批点数，trk_sync 是已核对点数。trk_layer、trk_read、trk_draw、trk_release 分别为显示快照、历史加载、每秒累计绘制提交微秒、历史缓存释放。禁止记录密钥和坐标。退出地图保留已开启的采集服务，进行同条件对比。
+
+### WiFi 与轨迹联网验收
+按同一设备和启动筛选。wifi_auto、wifi_saved、wifi_join、wifi_switch 为自动、使用已保存凭据、手动输入、切换请求，最终以 connect、sta_ip 和 save_profile 为准。wifi_off 取消手动持有，其他服务可继续用网。
+trk_online 表示检测到 IP 并触发上报。trk_pending 仅统计内存未发点，trk_checked、trk_missing 为本轮 TF 已核对和已知未补点数。两类计数不可相加。trk_post 的 0 点为心跳或实时定位，trk_repair 为补传批次，耗时看操作列。上报成功不等于全量对账完成，完整对账以 trk_sync 为准。trk_alloc、trk_retry 分别记录缓冲申请失败及失败原因和退避秒数。
+实机待验收已保存网络空密码重连、新网络失败后旧凭据保留、地图退出时当前请求结束后释放、手动关网、离线落卡再联网补传、服务器不可达及同条件内存回收。不得记录凭据和坐标。

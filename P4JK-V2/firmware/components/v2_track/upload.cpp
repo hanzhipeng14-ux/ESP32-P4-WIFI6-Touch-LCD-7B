@@ -49,6 +49,16 @@ esp_http_client_handle_t client{};
 int64_t backoff{},config_at{},idle{};
 uint32_t epoch{};
 bool connected{};
+unsigned retry_ms=5000;
+esp_err_t transfer_error=ESP_FAIL;
+void metric(const char *name,unsigned count,esp_err_t result=ESP_OK) {
+    trace::point({"track","sync",name},esp_timer_get_time(),0,result,int(count));
+}
+struct Transfer {
+    wifi::Demand lease;
+    bool held=wifi::hold_online(lease);
+    ~Transfer() { if (held) wifi::release(lease); }
+};
 void close_client() {
     if (client) esp_http_client_cleanup(client);
     client=nullptr;
@@ -125,7 +135,7 @@ esp_err_t receive(esp_http_client_event_t *e)
 }
 bool post(State &s,Packet &a,const char *endpoint)
 {
-    if (a.bad) return false;
+    if (a.bad) {transfer_error=ESP_ERR_INVALID_SIZE;return false;}
     char url[560],auth[532];
     snprintf(url,sizeof url,"%s/api/%s",s.credentials.url,endpoint);
     snprintf(auth,sizeof auth,"Bearer %s",s.credentials.token);
@@ -137,14 +147,18 @@ bool post(State &s,Packet &a,const char *endpoint)
         cfg.user_data=&a;
         client=esp_http_client_init(&cfg);
     }
+    esp_err_t transport=ESP_OK;
     if (!client || esp_http_client_set_url(client,url) || esp_http_client_set_user_data(client,&a) ||
         esp_http_client_set_method(client,HTTP_METHOD_POST) ||
         esp_http_client_set_header(client,"Authorization",auth) ||
         esp_http_client_set_header(client,"Content-Type","application/json") ||
         esp_http_client_set_header(client,"X-P4-Ack","1") ||
-        esp_http_client_set_post_field(client,a.body,a.used) || esp_http_client_perform(client) ||
+        esp_http_client_set_post_field(client,a.body,a.used) || (transport=esp_http_client_perform(client)) != ESP_OK ||
         esp_http_client_get_status_code(client)!=200 || a.bad || !a.got) {
-        if (client && esp_http_client_get_status_code(client)==409) {
+        const int status=client?esp_http_client_get_status_code(client):0;
+        transfer_error=!client?ESP_ERR_NO_MEM:transport!=ESP_OK?transport:
+            status>=400 && status<=599?status:ESP_ERR_INVALID_RESPONSE;
+        if (status==409) {
             trace::Scope conflict({"track","upload","trk_conflict"}); conflict.result=ESP_ERR_INVALID_STATE;
         }
         close_client(); return false;
@@ -197,7 +211,7 @@ bool send(State &s,Packet &a,const Point *points,unsigned n,uint64_t session,int
             }
         }
     }
-    trace::finish(op,ok?ESP_OK:ESP_FAIL,n);
+    trace::finish(op,ok?ESP_OK:transfer_error,n);
     return ok;
 }
 bool reconcile(State &s,Packet &a)
@@ -208,7 +222,7 @@ bool reconcile(State &s,Packet &a)
         if (r==Read::End) {
             trace::point({"track","sync",gap?"trk_sync_fail":"trk_sync"},esp_timer_get_time(),0,
                          gap?ESP_ERR_INVALID_CRC:ESP_OK,int(checked));
-            reset();audit.due=ms()+86400000;
+            reset();retry_ms=5000;audit.due=ms()+86400000;
             return true;
         }
         if (r==Read::Bad) gap=true;
@@ -224,11 +238,13 @@ bool reconcile(State &s,Packet &a)
         if (!ok || a.got!=unsigned(k)+h.count || memcmp(prefix,a.reply,k) ||
             strspn(a.reply+k,"01")!=h.count) {
             --audit.cursor.index;
-            op.result=ESP_FAIL; return false;
+            op.result=transfer_error; return false;
         }
         memcpy(audit.mask,a.reply+k,h.count+1);
         audit.probed=true; audit.pos=0; checked+=h.count;
         for (unsigned i=0;i<h.count;i++) if (audit.mask[i]=='1') ++missing;
+        metric("trk_checked",checked.load());
+        metric("trk_missing",missing.load()-repaired.load());
         return true;
     }
     Point pending[chunk];
@@ -239,6 +255,7 @@ bool reconcile(State &s,Packet &a)
     }
     if (n && !send(s,a,pending,n,b.h.session,b.h.start,true)) return false;
     audit.pos=i; repaired+=n;
+    if (n) metric("trk_missing",missing.load()-repaired.load());
     if (i==b.h.count) audit.probed=false;
     return true;
 }
@@ -246,29 +263,57 @@ bool reconcile(State &s,Packet &a)
 void network(State &s,bool ending)
 {
     const auto now=ms();
-    if (ending) { reset(); close_client(); s.credentials={}; return; }
+    if (ending) { reset(); close_client(); connected=false; online=false; s.credentials={}; return; }
     if (now>=config_at && (reload || epoch!=storage::font_epoch())) {
         config_at=now+3000; load(s);
     }
     live=now<s.follow;
+    // RAM backlog is separate from TF blocks whose server state is not known yet.
+    const unsigned first=s.sent<s.out.load()?s.out.load():s.sent;
+    const unsigned pending=s.in.load()-first+s.tail_n;
+    static unsigned reported=~0u;
+    static int64_t report_at=0;
+    if (pending!=reported || now>=report_at) {
+        metric("trk_pending",pending);
+        reported=pending;report_at=now+30000;
+    }
     if (!configured || !(flags&Upload) || !wifi::view(0).ip[0]) {
         if (connected || client || audit.block) { close_client(); reset(); s.tail_n=0; }
         online=false; connected=false; live=false; s.follow=0;
         return;
     }
-    if (!connected) { connected=true; sync_now=true; s.contact=0; backoff=0; }
+    if (!connected) {
+        connected=true; sync_now=true; s.contact=0; backoff=0; retry_ms=5000;
+        metric("trk_online",pending);
+    }
     if (idle && now>idle) close_client();
     if (now<backoff) return;
-    if (!busy && (sync_now || now>=audit.due)) {
+    // Live updates take priority; resume a fresh pass after tracking ends.
+    if (live && busy) {
+        reset();
+        sync_now=true;
+    }
+    if (!busy && (sync_now || now>=audit.due) && !interacting && !live) {
         audit.block=alloc<Block>();
         if (audit.block) {
             sync_now=false; busy=true;gap=false; checked=missing=repaired=0;
+            metric("trk_checked",0);
+            metric("trk_missing",0);
+        } else {
+            metric("trk_alloc",0,ESP_ERR_NO_MEM);
+            audit.due=now+5000;sync_now=false;
         }
     }
     bool regular=now>=s.contact;
     if (!regular && (!busy || interacting || live || s.contact-now<500)) return;
+    Transfer transfer;
+    if (!transfer.held) { close_client(); reset(); connected=false;online=false; return; }
     auto *a=alloc<Packet>();
-    if (!a) {backoff=now+5000;return;}
+    if (!a) {
+        metric("trk_alloc",0,ESP_ERR_NO_MEM);
+        close_client();reset();sync_now=true;backoff=now+5000;return;
+    }
+    transfer_error=ESP_ERR_INVALID_RESPONSE;
     bool ok;
     if (regular) {
         if (s.sent<s.out) s.sent=s.out;
@@ -284,9 +329,19 @@ void network(State &s,bool ending)
             ok=send(s,*a,n?s.points+at:nullptr,n,s.session,n?s.start:0,false);
             if (ok) s.sent+=n;
         }
+        // Drain accumulated points without waiting a full heartbeat per packet.
+        if (ok && s.sent<s.in.load() && s.contact>ms()+150) s.contact=ms()+150;
     } else ok=reconcile(s,*a);
     heap_caps_free(a);
-    if (!ok) {backoff=ms()+5000;online=false;}
-    else if (regular) online=true;
+    if (!ok) {
+        close_client();online=false;
+        metric("trk_retry",retry_ms/1000,transfer_error);
+        backoff=ms()+retry_ms;
+        retry_ms=retry_ms>=30000?60000:retry_ms>=20000?30000:retry_ms*2;
+        reset();sync_now=true;
+    } else if (regular) {
+        online=true;
+        if (!busy) retry_ms=5000;
+    }
 }
 }

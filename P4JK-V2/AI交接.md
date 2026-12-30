@@ -1,5 +1,7 @@
 # P4JK-V2 开发交接
 
+2026-12-31 07:28 · WiFi 与轨迹同步代码完成，未编译、未刷机、未实机验收，进度不勾选。已保存网络标记及免重复输入、Off 释放手动联网、IP 恢复触发上报、当前传输临时持有、失败退避、PC 时间线分项统计。复用任务，借用现有 PSRAM 包和历史块。check_operations 20 项、check_track 5 项、check_source 通过。按 monitor/README.md 验收重连、切换、断网补传和资源释放。并行主题提交 8987485 不属本轮。
+
 2026-12-31 06:12 · 08.09 轨迹第一版代码与离线检查完成，实机未验收，进度不勾选。v2_track 与地图/设置/共享定位接入，车镜 5185ca1 同步接收及回放优化。11 个涉及的 P4 单元以已有编译参数补入头路径做语法检查通过，track/map_canvas/operations/live/map_store/source/app/gesture 八组通过，车镜 10 项及 JS 语法通过。配置模板 tools/track.example.json，说明 轨迹模块.md。未做固件完整构建、刷机或路由器部署。待核对 TF 文件服务关闭后重读、跨天和断网恢复、压力传感器实值、地图流畅度、退出内存归还及供电切换。
 
 2026-12-31 05:29 · P12～P16 · 工作期间并行提交 9d441c9、7fc6c73 已包含本轮 app.cpp、render.cpp、map_render.hpp、operations.py 变更，核对保留，不改写历史。本次只提交剩余 Mosaic 缓存、监控说明、tests/check_map_canvas.py 和三份记录。map_canvas 4、operations 19、live 37、map_store 3、source/app/gesture 离线通过，未编译刷机。待实机检查 CPU1、整图显示、注记、低内存及退出回收，未勾选。下一项 08.09 轨迹仅拟方案。

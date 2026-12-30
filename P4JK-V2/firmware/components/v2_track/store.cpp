@@ -72,9 +72,9 @@ bool save(State &s,unsigned n)
     if (ok) {
         // Keep the last few unsent points independent of ring reuse. A long
         // offline backlog is reconciled from TF once connectivity returns.
-        if (s.sent<begin+h.count && online) {
+        if (s.sent<begin+h.count) {
             const auto pending=begin+h.count-s.sent;
-            if (s.sent>=begin && pending<=chunk && !s.tail_n) {
+            if (online && s.sent>=begin && pending<=chunk && !s.tail_n) {
                 memcpy(s.tail,b->rows+(s.sent-begin),pending*sizeof(Point));
                 s.tail_n=pending;
             } else sync_now=true;

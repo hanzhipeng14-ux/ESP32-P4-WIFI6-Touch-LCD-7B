@@ -33,6 +33,21 @@ class Track(unittest.TestCase):
             out.extend(batch)
         self.assertEqual(out,sorted(missing))
 
+    def test_wifi_sync_contract(self):
+        net=(T/'upload.cpp').read_text()
+        page=(T.parent/'v2_hardware/wifi_page.cpp').read_text()
+        radio=(T.parent/'v2_wifi/wifi.cpp').read_text()
+        self.assertIn("saved_match && !n ? Action::reconnect",page)
+        self.assertIn("n.auth == saved_id.auth",radio)
+        self.assertIn("matches_saved(network)",radio)
+        self.assertIn("wifi::hold_online(lease)",net)
+        self.assertIn("if (held) wifi::release(lease)",net)
+        self.assertNotIn("wifi::acquire(",net)
+        self.assertIn("s.contact=0; backoff=0",net)
+        self.assertIn("live?2000:5000",net)
+        self.assertIn("heap_caps_free(a);",net)
+        self.assertIn("reset();sync_now=true;",net)
+
     def test_config(self):
         config=json.loads((ROOT/'tools/track.example.json').read_text())
         self.assertEqual(set(config),{'device_id','url','token'})

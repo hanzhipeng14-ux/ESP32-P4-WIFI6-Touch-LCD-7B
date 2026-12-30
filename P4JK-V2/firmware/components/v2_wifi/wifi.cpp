@@ -56,6 +56,18 @@ esp_netif_t *netif;
 bool initialized, started;
 nvs_handle_t storage;
 Profile saved{}, target{};
+// Only publish identity under mux. Credentials stay on the WiFi worker.
+Network saved_id{};
+void publish_saved()
+{
+    Guard guard;
+    memcpy(saved_id.name, saved.name, sizeof saved_id.name);
+    saved_id.auth = saved.auth;
+}
+bool matches_saved(const Network &n)
+{
+    return n.name[0] && n.auth == saved_id.auth && !strcmp(n.name, saved_id.name);
+}
 bool want, trying, online, save_pending;
 int64_t deadline, check_signal;
 unsigned delay_s = 1;
@@ -323,6 +335,7 @@ void poll_link()
         if (save.result == ESP_OK) save.result = nvs_commit(storage);
         if (save.result == ESP_OK) {
             saved = target;
+            publish_saved();
             save_pending = false;
         }
     }
@@ -351,6 +364,19 @@ void execute(const Command &cmd)
     trace::Scope event({"wifi", "radio", cmd.action == Action::forget ? "forget" :
                         cmd.action == Action::disconnect ? "disconnect" :
                         cmd.action == Action::join ? "join" : "reconnect"}, origin);
+    if (cmd.action == Action::reconnect && cmd.profile.name[0] &&
+        (cmd.profile.auth != saved.auth || strcmp(cmd.profile.name, saved.name))) {
+        event.result = ESP_ERR_NOT_FOUND;
+        state("Saved network changed - rescan");
+        return;
+    }
+    if (cmd.action == Action::join || cmd.action == Action::reconnect) {
+        const bool switching = cmd.action == Action::join && valid(saved) &&
+            (strcmp(cmd.profile.name, saved.name) || cmd.profile.auth != saved.auth);
+        trace::point({"wifi","radio",switching ? "wifi_switch" :
+                     cmd.action == Action::join ? "wifi_join" : "wifi_saved"},
+                     esp_timer_get_time(), event.id(), ESP_OK, -1);
+    }
     const auto disconnect_result = local_leave();
     want = trying = online = save_pending = false;
     wipe(target);
@@ -361,7 +387,7 @@ void execute(const Command &cmd)
         wifi_config_t blank{};
         auto cleared = esp_wifi_set_config(WIFI_IF_STA, &blank);
         event.result = err != ESP_OK ? err : cleared;
-        if (err == ESP_OK) wipe(saved);
+        if (err == ESP_OK) { wipe(saved); publish_saved(); }
         state(err != ESP_OK ? "Forget failed" : cleared == ESP_OK ? "Forgotten" : "Saved removed; reset WiFi");
     } else if (cmd.action == Action::disconnect) {
         event.result = disconnect_result;
@@ -479,6 +505,7 @@ void worker(void *)
     trace::finish(boot, result);
     if (result == ESP_OK) {
         state(storage ? "WiFi ON" : "WiFi ON - no storage");
+        publish_saved();
         target = saved;
         const bool has_profile = valid(target);
         {
@@ -487,6 +514,7 @@ void worker(void *)
             if (has_profile && !want) info.state = "WiFi OFF - Retry to connect";
             ready = !stopping;
         }
+        if (want) trace::point({"wifi","radio","wifi_auto"}, esp_timer_get_time(),0,ESP_OK,-1);
         bool scan_only = has_profile && !want;
         for (;;) {
             flush_power();
@@ -494,7 +522,7 @@ void worker(void *)
             {
                 Guard guard;
                 if (stopping) break;
-                if (scan_only && network_users) {
+                if (scan_only && network_users && pending.action == Action::idle) {
                     want = true;
                     scan_only = false;
                 }
@@ -630,6 +658,18 @@ esp_err_t acquire(Demand &client)
     return ESP_OK;
 }
 
+// A transfer can finish after its owner leaves, but cannot start the radio.
+bool hold_online(Demand &client)
+{
+    Guard guard;
+    if (!enabled || !running || !ready || stopping || !info.ip[0] || !network_users ||
+        client.mode_ != Demand::Mode::network || client.session == session) return false;
+    client.session = session;
+    ++users;
+    ++network_users;
+    return true;
+}
+
 void release(Demand &client)
 {
     Guard guard;
@@ -694,7 +734,10 @@ View view(unsigned index)
         else if (!running && warmed) result.baseline = Baseline::warm;
         else if (running && ready && result.manual && info.ip[0]) result.baseline = Baseline::connected;
     }
-    if (index < info.count) result.selected = list[index];
+    if (index < info.count) {
+        result.selected = list[index];
+        result.saved_match = ready && matches_saved(result.selected);
+    }
     return result;
 }
 
@@ -731,6 +774,11 @@ bool request(Action action, const Network &network, const char *digits, uint32_t
         accepted = accepted && !list;
         cmd.token = epoch;
         if (accepted) info.scan_status = "Scan queued";
+    }
+    if (action == Action::reconnect && network.name[0]) {
+        accepted = accepted && matches_saved(network);
+        cmd.profile.auth = network.auth;
+        memcpy(cmd.profile.name, network.name, sizeof network.name);
     }
     if (accepted) pending = cmd;
     wipe(cmd.profile);

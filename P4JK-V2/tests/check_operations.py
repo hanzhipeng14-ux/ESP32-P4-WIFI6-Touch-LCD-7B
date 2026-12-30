@@ -25,6 +25,18 @@ class Operations(unittest.TestCase):
         self.h = History(":memory:")
         self.addCleanup(self.h.db.close)
 
+    def test_track_summary(self):
+        data=[line(i,app="track",action=key,remaining=n,result=code) for i,(key,n,code) in enumerate([
+            ("trk_pending",9,0),("trk_checked",320,0),("trk_missing",2,0),
+            ("trk_post",16,0),("trk_retry",5,401),("trk_repair",2,0),("trk_sync",320,0)],1)]
+        self.h.ingest(data)
+        s=self.h.sessions()[0]
+        self.assertIn("内存待发 9 点",self.h.track_summary(s))
+        self.assertIn("已知待补 2 点",self.h.track_summary(s))
+        self.assertEqual([r["action"] for r in self.h.events(s,failed=True)],["trk_retry"])
+        self.assertIn("HTTP 401",result_label(json.loads(data[4])))
+        self.assertEqual(result_label(json.loads(data[3])),"16 点")
+
     def test_road(self):
         import road_log as log
         import contextlib, io
