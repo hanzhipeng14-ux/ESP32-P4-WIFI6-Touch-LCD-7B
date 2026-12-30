@@ -2,6 +2,9 @@ bool map_tab=false;
 #ifndef P4_SIM
 struct MapEditor {
     maps::Key key{};
+    maps::ConfigRead config{};
+    uint32_t parent{};
+    bool reading{};
     unsigned length{};
     bool waiting{},upper{},course{},direction{};
     const char *message{};
@@ -61,6 +64,7 @@ void leave_map()
     map_tab=false;
     lv_obj_invalidate(page);
 }
+void poll_map();
 void enter_map()
 {
     if (map_tab) return;
@@ -69,21 +73,17 @@ void enter_map()
     pad={};
     map_tab=true;
     editor={};
-    editor.course=maps::course_up(t.id());
-    maps::Key saved{};
-    editor.waiting=maps::saving();
-    if (!editor.waiting) {
-        auto err=maps::load(saved,t.id());
-        for (volatile char &ch:saved) ch=0;
-        editor.message=!err?"已配置，重新输入可替换":err==ESP_ERR_NOT_FOUND?"请输入天地图服务端 Key":"配置读取失败，请重新保存";
-    }
+    editor.parent=t.id();
+    editor.reading=true;
+    editor.message="...";
+    poll_map();
     lv_obj_invalidate(page);
 }
 void paint_map(Painter &p)
 {
     p.section(266,27,"地图设置");
     p.rect(626,17,228,47,12,pad.down==20?0x02839b:0x203553,0x4177a0);
-    p.text(642,29,editor.course?"方向  行驶方向向上":"方向  北向上",aqua);
+    p.text(642,29,editor.reading?"...":editor.course?"方向  行驶方向向上":"方向  北向上",aqua);
     p.rect(250,78,758,427,18,0x112442,0x35516e);
     p.text(277,101,"天地图  /  矢量底图和中文注记",aqua);
     p.text(277,162,"API Key",muted);
@@ -145,7 +145,7 @@ void map_touch(lv_event_t *event)
     auto *input=lv_indev_active();
     lv_point_t point{};
     if (input) lv_indev_get_point(input,&point);
-    const int key=input && !editor.waiting && code!=LV_EVENT_PRESS_LOST ?
+    const int key=input && !editor.reading && !editor.waiting && code!=LV_EVENT_PRESS_LOST ?
         MapPad::hit(point.x-content_dx,point.y-top):-1;
     const int old=pad.down;
     if (code==LV_EVENT_PRESSED) pad.press(key,lv_tick_get());
@@ -165,13 +165,21 @@ void map_touch(lv_event_t *event)
 bool map_captured() { return pad.captured; }
 void poll_map()
 {
-    if (editor.waiting && !maps::saving()) {
+    if (editor.reading) {
+        if (!editor.config.poll(editor.parent,true)) return;
+        editor.reading=false;
+        editor.course=editor.config.course;
+        auto err=editor.config.direction_error?editor.config.direction_error:editor.config.key_status;
+        editor.message=!err?"已配置，重新输入可替换":err==ESP_ERR_NOT_FOUND?"请输入天地图服务端 Key":"配置读取失败，请重新保存";
+        lv_obj_invalidate(page);
+    } else if (editor.waiting && !maps::saving()) {
         editor.waiting=false;
         const bool dir=editor.direction;
         editor.direction=false;
         if (!maps::saved()) {
+            const bool course=dir?!editor.course:editor.course;
             if (!dir) editor={};
-            editor.course=maps::course_up(0);
+            editor.course=course;
             editor.message=dir?"方向已保存，重新打开地图生效":"已保存";
         }
         else editor.message="保存失败，请重试";

@@ -44,7 +44,7 @@ NAMES = dict(net_connect="地图建立连接", net_retry1="地图重新连接 1"
              map_tf_peak="待写峰值", map_tf_khz="TF 协商频率", map_tf_pause="写卡让出",
              map_tf_drop="清退未写缓存", map_tf_skip="内存保护跳过",
              map_peak="地图缓冲峰值", map_left="地图缓冲未归还",
-             map_direction="设置地图方向", map_dir_read="读取地图方向", map_course_up="保存航向向上",
+             map_direction="设置地图方向", map_cfg_read="异步读取地图配置", map_dir_read="读取地图方向", map_course_up="保存航向向上",
              map_north_up="保存北向上", map_dir_low="内存不足回退北向上", map_turn="按航向旋转地图",
              map_browse="手势暂停跟随", map_auto_follow="移动自动回位", map_course_plan="航向预取规划",
              map_marker="更新定位标记", map_hit="复用地图瓦片", map_pan="拖动地图", map_pinch="双指缩放", map_follow="回到定位",

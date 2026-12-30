@@ -147,6 +147,22 @@ class Operations(unittest.TestCase):
         for name in actions[4:]:
             self.assertIn(name,report)
 
+    def test_map_config_stack_boundary(self):
+        source=(components/"v2_map_config/config.cpp").read_text("utf8")
+        ui=(components/"v2_settings/map_page.inc").read_text("utf8")
+        app=(components/"v2_map_app/app.cpp").read_text("utf8")
+        for page in (ui,app):
+            self.assertNotRegex(page,r"\b(?:nvs_\w+|course_up|maps::load)\s*\(")
+            self.assertIn(".config.poll(",page)
+        for fn in ("read_key","read_course"):
+            body=source.split("static esp_err_t "+fn+"(",1)[1].split("\n}",1)[0]
+            self.assertLess(body.index("esp_ptr_internal"),body.index("nvs_open"))
+        self.assertIn('xTaskCreatePinnedToCore(read_info,"cfg_read",4096,nullptr',source)
+        worker=source.split("static void read_info(",1)[1].split("\n}",1)[0]
+        self.assertIn("volatile char &ch:key",worker)
+        self.assertIn("vTaskDelete(nullptr)",worker)
+        self.assertNotIn("lv_obj",worker)
+
     def test_map_layers(self):
         from operations import NAMES
         events = [("gps","map_position",261), ("download","vec_get",0),

@@ -25,6 +25,8 @@ static_assert(!auto_return(9000,false,false) && !auto_return(9000,true,true));
 struct Session {
     Style selected{};
     Cache cache;
+    ConfigRead config{};
+    bool configuring{};
     View view;
     lv_timer_t *timer{};
     Navigation nav;
@@ -125,6 +127,23 @@ esp_err_t release(void *handle)
     current=0;
     return ESP_OK;
 }
+void configure(Session &s)
+{
+    if (!s.config.poll(s.cache.parent,false)) return;
+    s.configuring=false;
+    s.cache.rotate=!s.config.direction_error && s.config.course;
+    if (s.cache.rotate && heap_caps_get_free_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)<14*1024*1024) {
+        trace::Scope low({"map","render","map_dir_low"},s.cache.parent);
+        low.result=ESP_ERR_NO_MEM;
+        s.cache.rotate=false;
+    }
+    s.view.reserve_canvas(s.cache);
+    {
+        trace::Scope alloc({"map","road","road_alloc"},s.cache.parent);
+        s.cache.records=static_cast<road::Row *>(heap_caps_malloc(32*sizeof(road::Row),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+        if (!s.cache.records) alloc.result=ESP_ERR_NO_MEM;
+    }
+}
 esp_err_t show(Session &s,uint32_t parent)
 {
     trace::Scope t({"map","render","map_open"},parent);
@@ -142,18 +161,9 @@ esp_err_t show(Session &s,uint32_t parent)
         s.receiver=sensors::detect_open(gps.id(),true);
         if (!s.receiver) gps.result=ESP_ERR_INVALID_STATE;
     }
-    s.cache.rotate=course_up(t.id());
-    if (s.cache.rotate && heap_caps_get_free_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)<14*1024*1024) {
-        trace::Scope low({"map","render","map_dir_low"},t.id());
-        low.result=ESP_ERR_NO_MEM;
-        s.cache.rotate=false;
-    }
-    s.view.reserve_canvas(s.cache);
-    {
-        trace::Scope alloc({"map","road","road_alloc"},t.id());
-        s.cache.records=static_cast<road::Row *>(heap_caps_malloc(32*sizeof(road::Row),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
-        if (!s.cache.records) alloc.result=ESP_ERR_NO_MEM;
-    }
+    s.config={};
+    s.configuring=true;
+    configure(s);
     s.cache.style=s.selected;
     s.view.highlight(s.selected);
     gesture::observer=touch;
@@ -329,6 +339,10 @@ void tick(lv_timer_t *timer)
             app::suspend(current);
         }
         return;
+    }
+    if (s.configuring) {
+        configure(s);
+        if (s.configuring) return;
     }
     if (s.cache.rotate && s.cache.done && !s.nav.active &&
         (s.cache.step==Step::Memory || s.view.failed)) {

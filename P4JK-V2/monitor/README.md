@@ -157,7 +157,7 @@ PC 和固件需一起升级。应用启动时切换 UART0 至 921600，保留引
 | 模块 | 操作 |
 |---|---|
 | desktop / lifecycle / manager | home_map、app_start、app_suspend、app_resume、end_instance、retry_cleanup、close |
-| config | map_settings、map_key_read、map_submit、map_key_save、map_discard、map_leave |
+| config | map_settings、map_cfg_read（内部栈异步读取，查看子操作 map_dir_read 和按需 map_key_read，不含密钥内容）、map_key_read、map_submit、map_key_save、map_discard、map_leave |
 | gps / core | map_receiver、map_position、map_plan、map_gps_stop。GPS 任务最终退出另见 system / sensors 的 sensor_session |
 | wifi / clock | map_acquire、map_online、map_time、map_release |
 | cache | map_load、map_scratch、map_tile、map_pixels、map_tmp_free、map_cancel、map_free |
