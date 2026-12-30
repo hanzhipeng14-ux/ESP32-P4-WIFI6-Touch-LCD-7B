@@ -8,6 +8,7 @@
 #include "esp_heap_caps.h"
 #include <new>
 #include <cmath>
+#include <ctime>
 #include "v2_gesture.hpp"
 #include "navigation.hpp"
 #include "motion.hpp"
@@ -33,6 +34,7 @@ struct Session {
     Camera target=project(116.3974,39.9093,zoom);
     bool dirty{},force{},follow=true;
     uint32_t planned{},changed{},poll{},receiver_try{};
+    bool merged{};
     int fix_state{-1};
     uint32_t browse{},motion_start{};
     int64_t first_sample{},slow_since{};
@@ -41,6 +43,10 @@ struct Session {
     double lead{};
     float speed{};
     int mode{},heading{-1};
+    // Displayed heading eases towards the filtered course over 200 ms.
+    double shown_course{-1},course_from{};
+    int course_target{-1};
+    uint32_t course_tick{};
     int forward_x{},forward_y{};
     bool tracking{},moving{};
     bool receiver{},paused{},restart{};
@@ -176,6 +182,7 @@ esp_err_t show(Session &s,uint32_t parent)
     s.heading=-1;
     s.speed=0;
     s.forward_x=s.forward_y=0;
+    s.merged=false;
     s.planned=0;
     s.receiver_try=lv_tick_get();
     s.poll=s.receiver_try-300;
@@ -184,6 +191,23 @@ esp_err_t show(Session &s,uint32_t parent)
     s.dirty=true;
     s.changed=lv_tick_get();
     return t.result;
+}
+// Night decision: a forced setting wins, then the light sensor, then the clock.
+// An unsynchronised clock counts as daytime.
+bool is_night(const Session &s)
+{
+    // 0 = auto, 1 = day, 2 = night. A failed read stays at 0.
+    if (s.config.night==1) return false;
+    if (s.config.night==2) return true;
+    sensors::Snapshot light{};
+    if (sensors::read(sensors::light,esp_timer_get_time()/1000,light) &&
+        light.state==sensors::State::Valid && (light.valid&sensors::Lux) &&
+        std::isfinite(light.values.lux) && light.values.lux<30) return true;
+    const time_t now=time(nullptr);
+    if (now<1704067200) return false;
+    tm local{};
+    if (!localtime_r(&now,&local)) return false;
+    return local.tm_hour>=18 || local.tm_hour<6;
 }
 void follow(Session &s)
 {
@@ -258,6 +282,13 @@ void follow(Session &s)
         s.motion.vx=s.motion.vy=0;
         if (!s.motion.known && p.known) s.motion.shown=fix;
     }
+    // Restart the 200 ms heading ease whenever the filtered course changes.
+    if (s.heading>=0 && s.heading!=s.course_target) {
+        s.course_target=s.heading;
+        s.course_from=s.shown_course<0?double(s.heading):s.shown_course;
+        s.course_tick=lv_tick_get();
+    }
+    s.view.night(is_night(s));
 }
 
 void animate(Session &s)
@@ -269,6 +300,13 @@ void animate(Session &s)
     Camera fix=live?motion.advance(s.target.z,esp_timer_get_time()/1000,lv_tick_get()):motion.shown;
     fix.z=s.target.z;
     s.view.locate(s.nav.active?s.nav.preview:s.target,mode,fix,heading,s.cache.parent);
+    // Ease the displayed heading over 200 ms along the shortest arc, then let
+    // the view quantise it to the nearest pre-baked frame.
+    if (s.course_target>=0) {
+        const double p=std::fmin(1.0,lv_tick_elaps(s.course_tick)/200.0);
+        s.shown_course=std::fmod(s.course_from+p*std::remainder(s.course_target-s.course_from,360.0)+360.0,360.0);
+    }
+    s.view.vehicle(s.shown_course<0?-1:int(std::lround(s.shown_course))%360,speed*3.6);
     if (!s.follow) {
         if (!auto_return(lv_tick_elaps(s.browse),s.moving,s.nav.active)) return;
         trace::Scope resume({"map","gps","map_auto_follow"},s.cache.parent);
@@ -356,6 +394,7 @@ void tick(lv_timer_t *timer)
         refresh(s);
     }
     if (lv_tick_elaps(s.poll)>=250) { s.poll=lv_tick_get(); follow(s); }
+    s.view.beam_step();
     if (lv_tick_elaps(s.last_draw)>=55 || (s.follow && s.fix_state<0)) {
         s.last_draw=lv_tick_get();
         animate(s);
@@ -370,16 +409,25 @@ void tick(lv_timer_t *timer)
     bool early=moving && (zooming || ((std::abs(dx)>=64 || std::abs(dy)>=64) &&
                                       lv_tick_elaps(s.planned)>=150));
     bool settle=!s.nav.active && s.dirty && lv_tick_elaps(s.changed)>=120;
-    // Do not abandon an unfinished batch for a sub-tile move covering the same grid.
-    if (early && !zooming && c.count && !c.cancel && !c.done && !s.force) {
+    // One latest goal, no queue. Preserve an overlapping download for a bounded
+    // interval. Identical north-up grids can complete without any replacement.
+    if ((early || settle) && !zooming && c.count && !c.cancel && !c.done && !s.force) {
         auto origin=[](double value,int half) {
             return int(std::floor((std::round(value)-half)/side));
         };
-        double w=world(goal.z);
+        const double w=world(goal.z);
         auto same_span=[&](double a,double b,int half) {
             return origin(a*w,half)==origin(b*w,half) && origin(a*w,1-half)==origin(b*w,1-half);
         };
-        if (same_span(from.x,goal.x,512) && same_span(from.y,goal.y,278)) early=false;
+        const bool identical=!c.rotate && same_span(from.x,goal.x,512) && same_span(from.y,goal.y,278);
+        const bool near=std::abs(dx)<side && std::abs(dy)<side;
+        if (identical || (near && lv_tick_elaps(s.planned)<(moving?650u:350u))) {
+            if (!s.merged) {
+                trace::Scope merged({"map","cache","map_merge"},c.parent);
+                s.merged=true;
+            }
+            early=settle=false;
+        }
     }
     if (early || settle) {
         bool same=c.count && !zooming && !dx && !dy && !c.cancel && !s.force;
@@ -408,7 +456,9 @@ void tick(lv_timer_t *timer)
                 s.view.switch_layer(c,s.selected);
                 s.force=true;
             } else s.view.prepare(c,goal);
+            s.view.stage(c);
             trace::finish(op,start(c,goal,s.force));
+            s.merged=false;
             s.planned=lv_tick_get();
             s.dirty=s.force=false;
             s.nav.redraw=true;
@@ -416,7 +466,8 @@ void tick(lv_timer_t *timer)
     }
     const int before=s.view.shown;
     s.view.update(s.cache);
-    if (!s.dirty && !zooming && !s.view.sheet && c.done) {
+    if (c.done && !s.nav.active && lv_tick_elaps(s.planned)>1500) s.view.trim(c);
+    if (!s.view.sheet && (c.mosaic.published || (!s.dirty && !zooming && c.done))) {
         const auto deadline=esp_timer_get_time()+1800;
         for (int i=0;i<4;++i) {
             const int previous=s.view.packed;

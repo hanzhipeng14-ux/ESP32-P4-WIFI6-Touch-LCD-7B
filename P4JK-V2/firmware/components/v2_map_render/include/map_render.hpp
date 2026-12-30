@@ -6,6 +6,23 @@ struct View {
     lv_obj_t *page{},*info{};
     lv_image_dsc_t images[limit]{};
     lv_obj_t *marker{};
+    // Pre-baked truck cab frames, 22.5 degree steps. No runtime rotation.
+    lv_image_dsc_t truck[16]{};
+    lv_obj_t *cab{},*beam{};
+    // Night headlight cone. Additive blending on an RGB888 target adds the
+    // source colour and then mixes by alpha, so the image opacity style drives
+    // the brightness and the transform path needs no runtime buffer.
+    lv_image_dsc_t cone{};
+    int frame{-1};
+    uint32_t tint{};
+    int icon_course{-1};
+    double kmh{};
+    int beam_level{},beam_goal{},beam_from{};
+    uint32_t beam_tick{};
+    void vehicle(int course,double kmh);
+    void refresh_vehicle();
+    void night(bool on);
+    void beam_step();
     Camera point{};
     uint32_t last_marker{};
     int bearing{};
@@ -29,7 +46,9 @@ struct View {
     bool scale_sheet(Cache &,int,int,int);
     void restore_sheet(Cache &);
     lv_image_dsc_t raster{};
-    uint8_t *buffer{};
+    uint8_t *buffer{},*spare{};
+    void stage(Cache &);
+    void trim(Cache &);
     int packed{},left{},top{};
     bool fallback{};
     void reserve_canvas(Cache &);

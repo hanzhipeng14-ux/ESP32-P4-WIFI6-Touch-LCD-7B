@@ -46,6 +46,8 @@ NAMES = dict(net_connect="地图建立连接", net_retry1="地图重新连接 1"
              map_peak="地图缓冲峰值", map_left="地图缓冲未归还",
              map_direction="设置地图方向", map_cfg_read="异步读取地图配置", map_dir_read="读取地图方向", map_course_up="保存航向向上",
              map_north_up="保存北向上", map_dir_low="内存不足回退北向上", map_turn="按航向旋转地图",
+             map_night="设置昼夜模式", map_night_read="读取昼夜模式", map_night_auto="保存自动昼夜",
+             map_night_day="保存白天模式", map_night_on="保存黑天模式",
              map_browse="手势暂停跟随", map_auto_follow="移动自动回位", map_course_plan="航向预取规划",
              map_marker="更新定位标记", map_hit="复用地图瓦片", map_pan="拖动地图", map_pinch="双指缩放", map_follow="回到定位",
              gps_restore="恢复上次位置", gps_save="保存定位", gps_status="定位状态变化",
@@ -118,6 +120,7 @@ WIFI_REASONS = {1:"未指定", 2:"认证过期", 3:"离开认证", 4:"关联超�
                 200:"信标超时", 201:"未找到热点", 202:"认证失败", 203:"关联失败",
                 204:"握手超时", 205:"连接失败", 208:"关联等待过长", 210:"安全模式不兼容",
                 211:"认证模式不达标", 212:"信号低于阈值"}
+NAMES.update(map_merge="合并相邻地图请求",map_back="申请地图后台画布",map_back_free="释放地图后台画布")
 NAMES.update(map_canvas_free="释放地图画布",map_canvas_retry="重试申请地图画布")
 NAMES.update(road_alloc="申请行车记录缓冲",road_reset="上次地图复位", road_cpu="复位前双核", road_z="复位前地图层级",
              road_dsi="复位前供数不足累计",road_save="写入行车诊断",map_jump="暂缓采用定位跳点")

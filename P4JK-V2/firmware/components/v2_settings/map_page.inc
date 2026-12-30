@@ -7,6 +7,10 @@ struct MapEditor {
     bool reading{};
     unsigned length{};
     bool waiting{},upper{},course{},direction{};
+    // Day/night switch: 0 = auto, 1 = day, 2 = night. The pending value is
+    // restored when the write fails.
+    uint8_t night{},night_goal{},night_before{};
+    bool night_pending{};
     const char *message{};
     char count[20]{},lines[2][17]{};
 };
@@ -19,6 +23,7 @@ struct MapPad {
     static constexpr int hit(int x,int y)
     {
         if (x>=626 && x<854 && y>=17 && y<64) return 20;
+        if (x>=862 && x<1008 && y>=17 && y<64) return 21;
         int dx=x-left;
         if (dx<0 || dx>=4*pitch || dx%pitch>=width) return -1;
         for (int i=0;i<=16;i+=4)
@@ -46,6 +51,8 @@ struct MapPad {
 MapPad pad;
 static_assert(MapPad::hit(750,218)==4 && MapPad::hit(784,218)==-1);
 static_assert(MapPad::hit(792,218)==5 && MapPad::hit(940,435)==19);
+static_assert(MapPad::hit(640,40)==20 && MapPad::hit(870,40)==21);
+static_assert(MapPad::hit(858,40)==-1 && MapPad::hit(1008,40)==-1);
 static_assert([]{
     MapPad p;
     p.press(4,0);
@@ -84,6 +91,10 @@ void paint_map(Painter &p)
     p.section(266,27,"地图设置");
     p.rect(626,17,228,47,12,pad.down==20?0x02839b:0x203553,0x4177a0);
     p.text(642,29,editor.reading?"...":editor.course?"方向  行驶方向向上":"方向  北向上",aqua);
+    // Day/night switch, right of the direction switch so it stays reachable
+    // with the left side of the touch panel broken.
+    p.rect(862,17,146,47,12,pad.down==21?0x02839b:0x203553,0x4177a0);
+    p.text(876,29,editor.reading?"...":editor.night==1?"昼夜  白天":editor.night==2?"昼夜  黑天":"昼夜  自动",aqua);
     p.rect(250,78,758,427,18,0x112442,0x35516e);
     p.text(277,101,"天地图  /  矢量底图和中文注记",aqua);
     p.text(277,162,"API Key",muted);
@@ -120,6 +131,17 @@ void map_commit(int key)
         t.result=maps::save_course(!editor.course,t.id());
         editor.waiting=editor.direction=!t.result;
         if (t.result) editor.message="保存失败，请重试";
+    } else if (key==21) {
+        trace::Scope t({"map","config","map_night"});
+        editor.night_before=editor.night;
+        editor.night_goal=uint8_t((editor.night+1)%3);
+        t.result=maps::save_night(editor.night_goal,t.id());
+        editor.waiting=editor.night_pending=!t.result;
+        editor.night=editor.night_goal;
+        if (t.result) {
+            editor.night=editor.night_before;
+            editor.message="保存失败，请重试";
+        }
     } else if (key<16) {
         if (editor.length==32) editor.message="已满 32 位，请先退格";
         else {
@@ -156,7 +178,7 @@ void map_touch(lv_event_t *event)
     }
     if (old!=pad.down) {
         const int i=old>=0?old:pad.down;
-        if (i==20) { lv_obj_invalidate(page); return; }
+        if (i==20 || i==21) { lv_obj_invalidate(page); return; }
         const int x=MapPad::left+i%4*MapPad::pitch+content_dx,y=MapPad::row_y(i)+top;
         lv_area_t area{x,y,x+MapPad::width-1,y+MapPad::height-1};
         lv_obj_invalidate_area(page,&area);
@@ -169,20 +191,28 @@ void poll_map()
         if (!editor.config.poll(editor.parent,true)) return;
         editor.reading=false;
         editor.course=editor.config.course;
+        editor.night=editor.config.night;
         auto err=editor.config.direction_error?editor.config.direction_error:editor.config.key_status;
         editor.message=!err?"已配置，重新输入可替换":err==ESP_ERR_NOT_FOUND?"请输入天地图服务端 Key":"配置读取失败，请重新保存";
         lv_obj_invalidate(page);
     } else if (editor.waiting && !maps::saving()) {
         editor.waiting=false;
-        const bool dir=editor.direction;
-        editor.direction=false;
+        const bool dir=editor.direction,night=editor.night_pending;
+        editor.direction=editor.night_pending=false;
+        const bool course=dir?!editor.course:editor.course;
+        const uint8_t shown=editor.night;
         if (!maps::saved()) {
-            const bool course=dir?!editor.course:editor.course;
-            if (!dir) editor={};
+            // Only a key write clears the editor; the two switches keep their state.
+            if (!dir && !night) {
+                editor={};
+                editor.night=shown;
+            }
             editor.course=course;
-            editor.message=dir?"方向已保存，重新打开地图生效":"已保存";
+            editor.message=night?"昼夜已保存，重新打开地图生效":dir?"方向已保存，重新打开地图生效":"已保存";
+        } else {
+            if (night) editor.night=editor.night_before;
+            editor.message="保存失败，请重试";
         }
-        else editor.message="保存失败，请重试";
         lv_obj_invalidate(page);
     }
 }

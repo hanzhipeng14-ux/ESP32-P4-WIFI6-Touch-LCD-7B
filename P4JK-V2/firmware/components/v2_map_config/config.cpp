@@ -14,7 +14,12 @@ namespace {
 std::atomic<bool> busy{};
 std::atomic<esp_err_t> result{ESP_OK};
 Key pending{};
+// Which key the pending write targets. The API key is never mixed with the
+// one-byte settings.
+enum class Field { Key, Course, Night };
+Field field=Field::Key;
 int orientation=-1;
+uint8_t night_mode{};
 trace::Operation op{};
 // Published by the single internal-stack worker before clearing busy.
 ConfigRead snapshot{};
@@ -29,7 +34,11 @@ void write_key(void *)
     auto err=nvs_flash_init();
     if (!err) err=nvs_open("v2_map",NVS_READWRITE,&h);
     if (!err) {
-        err=orientation<0?nvs_set_str(h,"tdt",pending):nvs_set_u8(h,"course",orientation);
+        switch (field) {
+        case Field::Key: err=nvs_set_str(h,"tdt",pending); break;
+        case Field::Course: err=nvs_set_u8(h,"course",uint8_t(orientation)); break;
+        case Field::Night: err=nvs_set_u8(h,"night",night_mode); break;
+        }
         if (!err) err=nvs_commit(h);
         nvs_close(h);
     }
@@ -83,10 +92,27 @@ static esp_err_t read_course(bool &course,uint32_t parent)
     course=!e && value==1;
     return t.result;
 }
+static esp_err_t read_night(uint8_t &night,uint32_t parent)
+{
+    trace::Scope t({"map","config","map_night_read"},parent);
+    nvs_handle_t h{};
+    uint8_t value=0;
+    if (!esp_ptr_internal(&h)) return t.result=ESP_ERR_INVALID_STATE;
+    auto e=nvs_open("v2_map",NVS_READONLY,&h);
+    if (!e) {
+        e=nvs_get_u8(h,"night",&value);
+        nvs_close(h);
+    }
+    if (e!=ESP_ERR_NVS_NOT_FOUND) t.result=e;
+    // An out-of-range or missing value falls back to automatic.
+    night=e || value>2?0:value;
+    return t.result;
+}
 static void read_info(void *)
 {
     ConfigRead next{};
     next.direction_error=read_course(next.course,op.id);
+    read_night(next.night,op.id);
     if (inspect_key) {
         Key key{};
         next.key_status=read_key(key,op.id);
@@ -121,6 +147,7 @@ bool ConfigRead::poll(uint32_t parent,bool check_key)
     trace::finish(op,ESP_ERR_NO_MEM);
     direction_error=key_status=ESP_ERR_NO_MEM;
     course=false;
+    night=0;
     busy=false;
     return true;
 }
@@ -140,6 +167,7 @@ esp_err_t save(const Key &key,uint32_t parent)
 {
     if (!valid(key)) return ESP_ERR_INVALID_ARG;
     if (busy.exchange(true)) return ESP_ERR_INVALID_STATE;
+    field=Field::Key;
     orientation=-1;
     memcpy(pending,key,sizeof key);
     op=trace::begin({"map","config","map_key_save"},parent);
@@ -148,8 +176,18 @@ esp_err_t save(const Key &key,uint32_t parent)
 esp_err_t save_course(bool enabled,uint32_t parent)
 {
     if (busy.exchange(true)) return ESP_ERR_INVALID_STATE;
+    field=Field::Course;
     orientation=enabled;
     op=trace::begin({"map","config",enabled?"map_course_up":"map_north_up"},parent);
+    return launch_write();
+}
+esp_err_t save_night(uint8_t mode,uint32_t parent)
+{
+    if (mode>2) return ESP_ERR_INVALID_ARG;
+    if (busy.exchange(true)) return ESP_ERR_INVALID_STATE;
+    field=Field::Night;
+    night_mode=mode;
+    op=trace::begin({"map","config",mode==1?"map_night_day":mode==2?"map_night_on":"map_night_auto"},parent);
     return launch_write();
 }
 }
