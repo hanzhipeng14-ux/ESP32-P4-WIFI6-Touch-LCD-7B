@@ -425,6 +425,9 @@ bool View::create(lv_event_cb_t retry,lv_event_cb_t locate,lv_event_cb_t select)
         auto *text=*labels[i]=lv_label_create(strip);
         if (!text) return false;
         lv_label_set_text_static(text,strips[i]);
+        // The eight compass names have no built-in subset, so every one of
+        // them is rasterised from the TF library.
+        if (!i) lv_obj_set_style_text_font(text,fonts::face(fonts::Role::Library,&settings_body),0);
         lv_obj_set_style_text_color(text,lv_color_hex(0x45ebca),0);
         lv_obj_center(text);
     }

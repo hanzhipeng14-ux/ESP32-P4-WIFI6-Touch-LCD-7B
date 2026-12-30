@@ -29,7 +29,9 @@ extern const FT_Renderer_Class_ ft_smooth_renderer_class;
 namespace v2::fonts {
 namespace {
 constexpr unsigned roles=unsigned(Role::Count);
-constexpr unsigned sizes[]={16,16,18,20,24,28,72,29,20,20,18,14,18};
+// Library mirrors Detail at 16 px but has no entries in first_frame.inc, so
+// every glyph is rasterised from the TF card.
+constexpr unsigned sizes[]={16,16,18,20,24,28,72,29,20,20,18,14,18,16};
 static_assert(sizeof(sizes)/sizeof(*sizes)==roles);
 lv_font_t faces[roles]{};
 struct Key { uint32_t cp; unsigned role; };
