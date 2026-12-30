@@ -29,9 +29,10 @@ extern const FT_Renderer_Class_ ft_smooth_renderer_class;
 namespace v2::fonts {
 namespace {
 constexpr unsigned roles=unsigned(Role::Count);
-// Library mirrors Detail at 16 px but has no entries in first_frame.inc, so
-// every glyph is rasterised from the TF card.
-constexpr unsigned sizes[]={16,16,18,20,24,28,72,29,20,20,18,14,18,16};
+// Library and LibraryNumber have no entries in first_frame.inc, so every glyph
+// is rasterised from the TF card. Library mirrors Detail at 16 px and
+// LibraryNumber mirrors Number at 29 px.
+constexpr unsigned sizes[]={16,16,18,20,24,28,72,29,20,20,18,14,18,16,29};
 static_assert(sizeof(sizes)/sizeof(*sizes)==roles);
 lv_font_t faces[roles]{};
 struct Key { uint32_t cp; unsigned role; };
@@ -197,7 +198,7 @@ void raster(FT_Face ft,Glyph &g)
 unsigned preferred(Key key)
 {
     auto role=Role(key.role);
-    if (role==Role::Clock || role==Role::Number) return 2;
+    if (role==Role::Clock || role==Role::Number || role==Role::LibraryNumber) return 2;
     if (role==Role::Menu || role==Role::Title || role==Role::Date ||
         role==Role::Section || role==Role::Selected) return 1;
     return key.cp<128 ? 3 : 0;

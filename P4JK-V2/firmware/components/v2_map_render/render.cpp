@@ -262,7 +262,9 @@ bool View::create(lv_event_cb_t retry,lv_event_cb_t locate,lv_event_cb_t select)
     if (!lv_obj_add_event_cb(page,draw_background,
             lv_event_code_t(LV_EVENT_DRAW_MAIN|LV_EVENT_PREPROCESS),this)) return false;
     // The whole page inherits this face, so every label follows the TF library.
-    lv_obj_set_style_text_font(page,fonts::face(fonts::Role::Detail,&settings_body),0);
+    // Library has no entry in first_frame.inc, so nothing falls back to a
+    // built-in glyph while the card is present.
+    lv_obj_set_style_text_font(page,fonts::face(fonts::Role::Library,&settings_body),0);
     lv_obj_set_style_text_color(page,lv_color_hex(0xf0fbff),0);
     waiting=lv_label_create(page);
     if (!waiting) return false;
@@ -402,7 +404,7 @@ bool View::create(lv_event_cb_t retry,lv_event_cb_t locate,lv_event_cb_t select)
     speed=lv_label_create(card);
     if (!speed) return false;
     lv_label_set_text_static(speed,"--");
-    lv_obj_set_style_text_font(speed,fonts::face(fonts::Role::Number,&settings_number),0);
+    lv_obj_set_style_text_font(speed,fonts::face(fonts::Role::LibraryNumber,&settings_number),0);
     lv_obj_set_style_text_color(speed,lv_color_hex(0xf5faff),0);
     lv_obj_align(speed,LV_ALIGN_TOP_MID,0,32);
     auto *unit=lv_label_create(card);
