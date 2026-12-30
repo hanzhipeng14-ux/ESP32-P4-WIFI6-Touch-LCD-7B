@@ -21,7 +21,20 @@ struct Preview {
     int64_t next_save{};
 };
 enum class Link { Idle, Downloading, Connecting, Offline, Clock, Retry, Low, Closed };
+// CPU1 owns the destination until published. LVGL alone patches late labels.
+struct Mosaic {
+    static constexpr int pitch=5*side*3;
+    static constexpr size_t bytes=pitch*4*side;
+    uint8_t *dst{};
+    int left{},top{},width{},height{},filled{};
+    std::atomic<bool> published{};
+    std::atomic<uint32_t> elapsed{};
+    void begin(const Slot *slots,int n);
+    bool copy(const Slot &slot);
+};
 struct Cache {
+    Mosaic mosaic;
+    int hits{};
     // Single LVGL producer, single cache worker consumer. Owned by the PSRAM session.
     road::Row *records{};
     std::atomic<unsigned> pushed{}, drained{};

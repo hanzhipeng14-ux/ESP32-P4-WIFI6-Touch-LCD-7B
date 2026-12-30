@@ -15,7 +15,45 @@
 #include <cstring>
 #include <cstdlib>
 namespace v2::maps {
+void Mosaic::begin(const Slot *slots,int n)
+{
+    published=false;
+    filled=left=top=width=height=0;
+    if (!dst || !n || n>20) { dst=nullptr; return; }
+    for (int i=0;i<n;i++) {
+        const auto &t=slots[i].tile;
+        if (t.left<left) left=t.left;
+        if (t.top<top) top=t.top;
+        if (t.left+side>width) width=t.left+side;
+        if (t.top+side>height) height=t.top+side;
+    }
+    width-=left;
+    height-=top;
+    if (width>5*side || height>4*side || width*height!=n*side*side) dst=nullptr;
+}
+
+bool Mosaic::copy(const Slot &s)
+{
+    if (!dst || !s.pixels) return false;
+    const int x=s.tile.left-left,y=s.tile.top-top;
+    if (x<0 || y<0 || x+side>width || y+side>height || x%side || y%side) return false;
+    auto start=esp_timer_get_time();
+    for (int row=0;row<side;++row)
+        memcpy(dst+(row+y)*pitch+x*3,s.pixels+row*side*3,side*3);
+    elapsed.fetch_add(uint32_t(esp_timer_get_time()-start));
+    return true;
+}
+
 namespace {
+void stage_base(Cache &c,const Slot &slot)
+{
+    auto &m=c.mosaic;
+    if (!m.dst || c.cancel || c.shutdown) return;
+    trace::Scope copy({"map","render","map_pack"},slot.parent);
+    if (!m.copy(slot)) { copy.result=ESP_ERR_INVALID_SIZE; return; }
+    if (++m.filled==c.count) m.published=true;
+}
+
 constexpr size_t bytes=side*side*3;
 constexpr size_t work=input_limit+scratch_size;
 static_assert(Preview::bytes<=work);
@@ -394,10 +432,12 @@ esp_err_t publish(Cache &c,Lane &l,Decoder &decoder,uint32_t parent,uint8_t *&sp
             int at=c.ready;
             if (local && at!=l.index) c.slots[l.index]=c.slots[at];
             c.slots[at]=out;
+            stage_base(c,c.slots[at]);
             c.ready=at+1;
             return ESP_OK;
         }
         out.complete=true;
+        if (!c.mosaic.published && c.mosaic.dst) c.mosaic.copy(out);
         c.replacement=out;
         c.handoff=l.index;
         while (c.handoff!=-1) {
@@ -731,6 +771,7 @@ void worker(void *arg)
             trace::Scope t({"map","cache","map_load"},c.parent);
             trace::Scope source({"map","cache",c.style==Style::Satellite?"map_load_img":
                                   c.style==Style::Terrain?"map_load_ter":"map_load_vec"},t.id());
+            for (int i=0;i<c.hits && !c.cancel;++i) stage_base(c,c.slots[i]);
             c.result=t.result=source.result=(c.step==Step::Complete ? ESP_OK : run(c,source.id(),pool));
             if (!build_preview(c)) c.memory.drop(c.prior.next,Preview::bytes);
             if (c.cancel) {
@@ -866,6 +907,8 @@ esp_err_t start(Cache &c,Camera camera,bool force)
     c.retained=keep;
     c.camera=camera;
     c.count=n;
+    c.hits=hits;
+    c.mosaic.begin(c.slots,n);
     c.ready=hits;
     if (c.prior.next && !c.memory.room((n-hits)*bytes+work))
         c.memory.drop(c.prior.next,Preview::bytes);
@@ -876,7 +919,7 @@ esp_err_t start(Cache &c,Camera camera,bool force)
     c.cancel=false;
     bool complete=hits==n;
     for (int i=0;i<hits;++i) complete=complete && c.slots[i].complete;
-    // Publish L1 hits immediately. Only the transition preview needs CPU1.
+    // Publish L1 hits immediately. CPU1 still builds the sheet and transition preview.
     c.step=complete && c.service ? Step::Complete : Step::Key;
     c.done=false;
     if (c.service.exchange(1)==2) return ESP_OK;

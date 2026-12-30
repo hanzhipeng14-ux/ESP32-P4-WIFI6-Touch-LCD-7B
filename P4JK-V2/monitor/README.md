@@ -183,7 +183,7 @@ net_ram、net_dma 低于 64、48 KiB 或 net_ram_block、net_dma_block 低于 32
 
 使用 python -X utf8 -B monitor/map_compare.py 810bca324a7b4895 新启动编号，分别汇总开机前 180 秒。旧镜像 85b7ae5ba6083bb9。尽量复现相同联网、预热、视野和手势，前 140 秒内结束地图再等待 30 秒。手势取与操作时间相交的整段采样窗，显示帧率含静止时间，数据可能有缺口，不等同输入延时。对照前检查设备、启动、采样模式、操作缺失和场景。最大连续块最低值是各次采样中最大可分配块的最小值，DMA 和内部 RAM 重叠。
 
-map_canvas 申请画布，map_pack 分片拼接，map_sheet 启用，map_sheet_hit 复用。map_peak、map_left 的 remaining 单位为 B，分别为本轮受管 PSRAM 缓冲申请峰值与清理后余额，在 map_free 期间发布，仅含瓦片、画布、过渡图和下载解码工作区，不含 LVGL、TLS、任务栈、会话或堆管理开销。未收到不能推断为零。退出核对 close_audit 和系统堆，挂起释放不等于实例结束。
+map_canvas 申请画布，map_back / map_back_free 申请及释放备用画布，map_pack 分片拼接（CPU1 或低内存回退），map_sheet 完整底图启用，map_sheet_hit 复用。map_label_show 包含已发布画布的局部修补。map_merge 按每批首次合并记一次，非取消次数。拼图耗时可与 LVGL 并行。map_peak、map_left 的 remaining 单位为 B，分别为本轮受管 PSRAM 缓冲申请峰值与清理后余额，在 map_free 期间发布，仅含瓦片、画布、过渡图和下载解码工作区，不含 LVGL、TLS、任务栈、会话或堆管理开销。未收到不能推断为零。退出核对 close_audit 和系统堆，挂起释放不等于实例结束。
 
 ### 地图内部 RAM、PPA 和 CPU1
 
