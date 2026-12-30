@@ -12,6 +12,9 @@ struct Slot { Tile tile; uint8_t *pixels; uint32_t parent; bool complete; unsign
 struct Preview {
     static constexpr int w=512,h=278,bytes=w*h*3;
     uint8_t *pixels{};
+    uint8_t *next{}; // Worker-owned until done publishes the batch.
+    bool fresh{};
+    std::atomic<uint32_t> build_us{};
     Camera camera{};
     std::atomic<bool> available{};
     bool tried{};
@@ -55,7 +58,7 @@ struct Cache {
 };
 esp_err_t start(Cache &cache,Camera camera,bool force);
 void clear(Cache &cache);
-bool capture(Cache &cache,uint8_t *pixels);
+bool build_preview(Cache &cache);
 void read_preview(Cache &cache);
 esp_err_t write_preview(Cache &cache,uint8_t *scratch);
 }

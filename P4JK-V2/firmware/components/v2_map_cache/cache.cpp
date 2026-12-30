@@ -731,7 +731,8 @@ void worker(void *arg)
             trace::Scope t({"map","cache","map_load"},c.parent);
             trace::Scope source({"map","cache",c.style==Style::Satellite?"map_load_img":
                                   c.style==Style::Terrain?"map_load_ter":"map_load_vec"},t.id());
-            c.result=t.result=source.result=run(c,source.id(),pool);
+            c.result=t.result=source.result=(c.step==Step::Complete ? ESP_OK : run(c,source.id(),pool));
+            if (!build_preview(c)) c.memory.drop(c.prior.next,Preview::bytes);
             if (c.cancel) {
                 c.step=Step::Cancelled;
                 trace::Scope stop({"map","cache","map_cancel"},t.id());
@@ -800,6 +801,7 @@ void worker(void *arg)
 esp_err_t start(Cache &c,Camera camera,bool force)
 {
     trace::Scope t({"map","core","map_plan"},c.parent);
+    c.prior.fresh=false;
     Tile tiles[limit];
     int n=plan(camera,tiles,c.rotate),hits=0;
     // Partition hits ahead of misses without copying pixel buffers.
@@ -865,6 +867,8 @@ esp_err_t start(Cache &c,Camera camera,bool force)
     c.camera=camera;
     c.count=n;
     c.ready=hits;
+    if (c.prior.next && !c.memory.room((n-hits)*bytes+work))
+        c.memory.drop(c.prior.next,Preview::bytes);
     while (c.retained && !c.memory.room((n-hits)*bytes+work)) evict(c);
     c.disk.hits=0;
     c.saved=0;
@@ -872,8 +876,8 @@ esp_err_t start(Cache &c,Camera camera,bool force)
     c.cancel=false;
     bool complete=hits==n;
     for (int i=0;i<hits;++i) complete=complete && c.slots[i].complete;
-    if (complete && c.service) { c.step=Step::Complete; return ESP_OK; }
-    c.step=Step::Key;
+    // Publish L1 hits immediately. Only the transition preview needs CPU1.
+    c.step=complete && c.service ? Step::Complete : Step::Key;
     c.done=false;
     if (c.service.exchange(1)==2) return ESP_OK;
     if (xTaskCreatePinnedToCoreWithCaps(worker,"map_load",12288,&c,2,nullptr,1,
@@ -890,6 +894,8 @@ void clear(Cache &c)
     c.prior.available=false;
     c.prior.tried=false;
     c.memory.drop(c.prior.pixels,Preview::bytes);
+    c.memory.drop(c.prior.next,Preview::bytes);
+    c.prior.fresh=false;
     c.disk.clear(c.parent);
     c.memory.report(c.parent);
 }

@@ -4,7 +4,7 @@
 namespace v2 {
 // First six fields partition software image calls. Preparation and flush waits
 // have separate clocks and must never be added to the inclusive frame time.
-enum class MapPart : unsigned { Tile, Sheet, Scale, Rotate, Both, Prior, Pack, Capture, Ppa, Wait, Count };
+enum class MapPart : unsigned { Tile, Sheet, Scale, Rotate, Both, Prior, Pack, Capture, Ppa, Wait, Fill, Alpha, Text, Layer, OtherImage, Decor, Count };
 void map_sources(const void *tiles, unsigned bytes, const void *sheet, const void *zoom, const void *prior);
 void map_prepare_time(MapPart part, uint32_t elapsed);
 struct DisplayStats {

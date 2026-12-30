@@ -1,4 +1,5 @@
 #include "map_cache.hpp"
+#include "esp_timer.h"
 #include "v2_storage.hpp"
 #include "v2_trace.hpp"
 #include "esp_rom_crc.h"
@@ -33,7 +34,7 @@ struct Access {
 }
 
 // Sample only the visible RGB888 tile area, excluding UI and live GPS.
-bool capture(Cache &c,uint8_t *pixels)
+static bool capture(Cache &c,uint8_t *pixels)
 {
     int ready=c.ready;
     if (!ready || ready!=c.count || !pixels) return false;
@@ -50,6 +51,22 @@ bool capture(Cache &c,uint8_t *pixels)
     }
     return true;
 }
+bool build_preview(Cache &c)
+{
+    auto &p=c.prior;
+    if (c.cancel || c.shutdown || !c.count || c.ready!=c.count.load()) return false;
+    if (p.fresh) return true;
+    trace::Scope op({"map","render","map_prev_copy"},c.parent);
+    if (!p.next) p.next=c.memory.take(Preview::bytes);
+    if (!p.next) { op.result=ESP_ERR_NO_MEM; return false; }
+    const auto start=esp_timer_get_time();
+    memset(p.next,0,Preview::bytes);
+    p.fresh=capture(c,p.next) && !c.cancel && !c.shutdown;
+    p.build_us.fetch_add(uint32_t(esp_timer_get_time()-start));
+    if (!p.fresh) op.result=ESP_ERR_INVALID_STATE;
+    return p.fresh;
+}
+
 void read_preview(Cache &c)
 {
     trace::Scope t({"map","storage","map_prev_read"},c.parent);
@@ -80,8 +97,12 @@ esp_err_t write_preview(Cache &c,uint8_t *scratch)
     trace::Scope t({"map","storage","map_prev_save"},c.parent);
     Access lock;
     if (!lock.held) { return t.result=ESP_ERR_INVALID_STATE; }
-    memset(scratch,0,Preview::bytes);
-    if (!capture(c,scratch) || c.cancel) { return t.result=ESP_ERR_INVALID_STATE; }
+    if (build_preview(c)) scratch=c.prior.next;
+    else {
+        if (c.cancel || c.shutdown) return t.result=ESP_ERR_INVALID_STATE;
+        memset(scratch,0,Preview::bytes);
+        if (!capture(c,scratch) || c.cancel) return t.result=ESP_ERR_INVALID_STATE;
+    }
     auto file=files[unsigned(c.style)],temp=temps[unsigned(c.style)];
     Header h{magic+unsigned(c.style),c.camera.z,c.camera.x,c.camera.y,0};
     h.crc=checksum(h,scratch);

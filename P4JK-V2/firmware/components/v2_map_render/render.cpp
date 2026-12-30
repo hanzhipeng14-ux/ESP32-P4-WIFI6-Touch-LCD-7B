@@ -109,6 +109,8 @@ void View::switch_layer(Cache &c,Style style)
     restore_sheet(c);
     reset();
     c.memory.drop(c.prior.pixels,Preview::bytes);
+    c.memory.drop(c.prior.next,Preview::bytes);
+    c.prior.fresh=false;
     c.prior.tried=false;
     c.prior.next_save=0;
     c.style=style;
@@ -196,6 +198,7 @@ bool View::create(lv_event_cb_t retry,lv_event_cb_t locate,lv_event_cb_t select)
 void View::update(Cache &c)
 {
     int ready=c.ready;
+    if (auto us=c.prior.build_us.exchange(0)) map_prepare_time(MapPart::Capture,us);
     if (!prior && c.prior.available && !shown) show_prior(c,c.camera);
     while (shown<ready && !failed) {
         const auto &slot=c.slots[shown];
@@ -354,14 +357,15 @@ void View::reserve_canvas(Cache &c)
 void View::release_canvas(Cache &c)
 {
     if (!buffer) return;
+    if (prior && history.data==buffer) hide_prior(c);
     trace::Scope free({"map","render","map_canvas_free"},c.parent);
     c.memory.drop(buffer,canvas_bytes);
 }
 
-// Copy one tile per idle tick. Never write an attached sheet.
+// Copy one tile per budget step. Never write an attached sheet.
 void View::pack(Cache &c)
 {
-    if (c.rotate || sheet || fallback || failed || !shown || !c.done || c.cancel ||
+    if (c.rotate || sheet || (prior && history.data==buffer) || fallback || failed || !shown || !c.done || c.cancel ||
         shown!=c.count || c.ready!=shown) return;
     if (!packed) {
         if (!buffer) {
@@ -460,6 +464,19 @@ void View::show_prior(Cache &c,Camera target)
 {
     auto &p=c.prior;
     if (!p.available) return;
+    if (prior && buffer && history.data==buffer) {
+        const double factor=double(world(target.z))/world(p.camera.z);
+        const int x=512+int(std::round(std::remainder(p.camera.x-target.x,1.0)*world(target.z)+(left-512)*factor));
+        const int y=278+int(std::round((p.camera.y-target.y)*world(target.z)+(top-278)*factor));
+        if (factor<0.125 || factor>8 || x>=1024 || y>=556 ||
+            x+history.header.w*factor<=0 || y+history.header.h*factor<=0) {
+            hide_prior(c);
+            return;
+        }
+        if (lv_image_get_scale_x(prior)!=int(factor*256)) lv_image_set_scale(prior,int(factor*256));
+        position(prior,x,y);
+        return;
+    }
     const double scale=double(world(target.z))/world(p.camera.z);
     int x=512+int(std::round(std::remainder(p.camera.x-target.x,1.0)*world(target.z)-512*scale));
     int y=278+int(std::round((p.camera.y-target.y)*world(target.z)-278*scale));
@@ -489,23 +506,33 @@ void View::show_prior(Cache &c,Camera target)
 }
 void View::prepare(Cache &c,Camera target)
 {
-    if (shown && shown==c.count) {
-        trace::Scope t({"map","render","map_prev_copy"},c.parent);
+    restore_sheet(c);
+    auto &p=c.prior;
+    if (sheet && !c.rotate && !c.bypass && c.camera.z==target.z &&
+        heap_caps_get_free_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)>=5*1024*1024) {
+        // Transfer the attached image to the background. No second canvas or pixel copy.
         hide_prior(c);
-        auto &p=c.prior;
-        if (!p.pixels) p.pixels=c.memory.take(Preview::bytes);
-        if (p.pixels) memset(p.pixels,0,Preview::bytes);
-        const auto started=esp_timer_get_time();
-        const bool copied=capture(c,p.pixels);
-        map_prepare_time(MapPart::Capture,esp_timer_get_time()-started);
-        if (copied) {
-            p.camera=c.camera;
-            p.available=true;
-        } else t.result=ESP_ERR_NO_MEM;
+        history=raster;
+        prior=sheet;
+        sheet=nullptr;
+        lv_image_set_src(prior,&history);
+#if LV_CACHE_DEF_SIZE || LV_IMAGE_HEADER_CACHE_DEF_CNT
+        lv_image_cache_drop(&raster);
+#endif
+        raster={};
+        p.camera=c.camera;
+        p.available=true;
+    } else if (p.fresh && p.next) {
+        hide_prior(c);
+        c.memory.drop(p.pixels,Preview::bytes);
+        p.pixels=p.next;
+        p.next=nullptr;
+        p.camera=c.camera;
+        p.available=true;
     }
+    p.fresh=false;
     show_prior(c,target);
     if (!prior) lv_obj_remove_flag(waiting,LV_OBJ_FLAG_HIDDEN);
-    restore_sheet(c);
     reset();
     // An existing buffer does not need a second buffer-sized contiguous hole.
     if (buffer && heap_caps_get_free_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)<5*1024*1024)

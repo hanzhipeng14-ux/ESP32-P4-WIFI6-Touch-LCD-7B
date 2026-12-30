@@ -416,7 +416,15 @@ void tick(lv_timer_t *timer)
     }
     const int before=s.view.shown;
     s.view.update(s.cache);
-    if (!s.nav.active && !s.dirty) s.view.pack(s.cache);
+    if (!s.dirty && !zooming && !s.view.sheet && c.done) {
+        const auto deadline=esp_timer_get_time()+1800;
+        for (int i=0;i<4;++i) {
+            const int previous=s.view.packed;
+            s.view.pack(c);
+            if (s.view.sheet) { s.nav.redraw=true; break; }
+            if (previous==s.view.packed || esp_timer_get_time()>=deadline) break;
+        }
+    }
     if (s.nav.redraw || before!=s.view.shown) {
         s.view.preview(s.cache,s.nav.active?s.nav.preview:s.target);
         s.nav.redraw=false;

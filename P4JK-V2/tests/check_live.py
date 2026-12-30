@@ -33,6 +33,10 @@ class MapDraw(unittest.TestCase):
         for word in ("瓦片 12.3","旋转缩放 0.4","生成预览 0.7","刷屏等待 0.9","其余绘制 1.2"):
             self.assertIn(word,text)
         self.assertEqual(live.map_draw_summary(sample()),"")
+        newer=dict(row,map_draw=row["map_draw"]+[100]*6)
+        live.check_sample(newer)
+        self.assertIn("其余绘制 0.6",live.map_draw_summary(newer))
+        self.assertIn("图层 0.1",live.map_draw_summary(newer))
         for bad in ([0]*9,[0]*11,[True]*10,[-1]*10,[2**32]*10,None):
             with self.assertRaises(ValueError):
                 live.check_sample(dict(row,map_draw=bad))

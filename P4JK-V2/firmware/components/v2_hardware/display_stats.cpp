@@ -26,7 +26,8 @@ struct Sources {
 };
 Sources sources{};
 struct Frame {
-    uint32_t image[6],wait;
+    uint32_t image[unsigned(v2::MapPart::Count)],wait;
+    bool nested;
     int64_t start, flush_start, wait_start;
     uint32_t flush, pixels;
 };
@@ -81,7 +82,7 @@ void observe(lv_event_t *e)
         portENTER_CRITICAL(&gate);
         if (sources.first) {
             totals.map_seen=true;
-            for (unsigned i=0;i<6;i++) totals.map_us[i]+=frame.image[i];
+            for (unsigned i=0;i<unsigned(v2::MapPart::Count);i++) totals.map_us[i]+=frame.image[i];
             totals.map_us[unsigned(v2::MapPart::Wait)]+=frame.wait;
         }
         ++totals.frames;
@@ -119,6 +120,50 @@ extern "C" esp_err_t __wrap_esp_lcd_dpi_panel_register_event_callbacks(
     return err;
 }
 
+template<class Draw>
+static void measure_sw(v2::MapPart part,Draw draw)
+{
+    if (!sources.first || !frame.start || frame.nested || !active.load(std::memory_order_relaxed)) {
+        draw();
+        return;
+    }
+    frame.nested=true;
+    const auto start=esp_timer_get_time();
+    draw();
+    frame.image[unsigned(part)]+=uint32_t(esp_timer_get_time()-start);
+    frame.nested=false;
+}
+
+extern "C" void __real_lv_draw_sw_fill(lv_draw_task_t *, lv_draw_fill_dsc_t *, const lv_area_t *);
+extern "C" void __wrap_lv_draw_sw_fill(lv_draw_task_t *t, lv_draw_fill_dsc_t *d, const lv_area_t *a)
+{
+    measure_sw(d->opa<LV_OPA_MAX?v2::MapPart::Alpha:v2::MapPart::Fill,[&]{ __real_lv_draw_sw_fill(t,d,a); });
+}
+
+extern "C" void __real_lv_draw_sw_label(lv_draw_task_t *, const lv_draw_label_dsc_t *, const lv_area_t *);
+extern "C" void __wrap_lv_draw_sw_label(lv_draw_task_t *t, const lv_draw_label_dsc_t *d, const lv_area_t *a)
+{
+    measure_sw(v2::MapPart::Text,[&]{ __real_lv_draw_sw_label(t,d,a); });
+}
+
+extern "C" void __real_lv_draw_sw_layer(lv_draw_task_t *, const lv_draw_image_dsc_t *, const lv_area_t *);
+extern "C" void __wrap_lv_draw_sw_layer(lv_draw_task_t *t, const lv_draw_image_dsc_t *d, const lv_area_t *a)
+{
+    measure_sw(v2::MapPart::Layer,[&]{ __real_lv_draw_sw_layer(t,d,a); });
+}
+
+extern "C" void __real_lv_draw_sw_border(lv_draw_task_t *, const lv_draw_border_dsc_t *, const lv_area_t *);
+extern "C" void __wrap_lv_draw_sw_border(lv_draw_task_t *t, const lv_draw_border_dsc_t *d, const lv_area_t *a)
+{
+    measure_sw(v2::MapPart::Decor,[&]{ __real_lv_draw_sw_border(t,d,a); });
+}
+
+extern "C" void __real_lv_draw_sw_box_shadow(lv_draw_task_t *, const lv_draw_box_shadow_dsc_t *, const lv_area_t *);
+extern "C" void __wrap_lv_draw_sw_box_shadow(lv_draw_task_t *t, const lv_draw_box_shadow_dsc_t *d, const lv_area_t *a)
+{
+    measure_sw(v2::MapPart::Decor,[&]{ __real_lv_draw_sw_box_shadow(t,d,a); });
+}
+
 extern "C" void __real_lv_draw_sw_image(lv_draw_task_t *, const lv_draw_image_dsc_t *, const lv_area_t *);
 extern "C" void __wrap_lv_draw_sw_image(lv_draw_task_t *task, const lv_draw_image_dsc_t *d, const lv_area_t *area)
 {
@@ -130,17 +175,12 @@ extern "C" void __wrap_lv_draw_sw_image(lv_draw_task_t *task, const lv_draw_imag
     const auto addr=reinterpret_cast<uintptr_t>(d->src);
     const bool tile=addr>=sources.first && addr<sources.end;
     const bool prior=d->src==sources.prior;
-    if (!tile && !prior && d->src!=sources.sheet && d->src!=sources.zoom) {
-        __real_lv_draw_sw_image(task,d,area);
-        return;
-    }
+    const bool other=!tile && !prior && d->src!=sources.sheet && d->src!=sources.zoom;
     const bool scaled=d->scale_x!=LV_SCALE_NONE || d->scale_y!=LV_SCALE_NONE;
-    const auto part=prior?MapPart::Prior:
+    const auto part=other?MapPart::OtherImage:prior?MapPart::Prior:
         d->rotation?(scaled?MapPart::Both:MapPart::Rotate):
         scaled?MapPart::Scale:tile?MapPart::Tile:MapPart::Sheet;
-    const auto start=esp_timer_get_time();
-    __real_lv_draw_sw_image(task,d,area);
-    frame.image[unsigned(part)]+=uint32_t(esp_timer_get_time()-start);
+    measure_sw(part,[&]{ __real_lv_draw_sw_image(task,d,area); });
 }
 
 // Inclusive wall time. Touch and render can be nested in the handler.

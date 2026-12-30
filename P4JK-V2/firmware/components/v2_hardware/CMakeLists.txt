@@ -5,6 +5,11 @@ idf_component_register(SRCS "diagnostics.cpp" "display_stats.cpp" "wifi_page.cpp
 target_link_options(${COMPONENT_LIB} INTERFACE
     "-Wl,--wrap=esp_lcd_dpi_panel_register_event_callbacks"
     "-Wl,--wrap=lv_timer_handler"
+    "-Wl,--wrap=lv_draw_sw_fill"
+    "-Wl,--wrap=lv_draw_sw_label"
+    "-Wl,--wrap=lv_draw_sw_layer"
+    "-Wl,--wrap=lv_draw_sw_border"
+    "-Wl,--wrap=lv_draw_sw_box_shadow"
     "-Wl,--wrap=lv_draw_sw_image"
     "-Wl,--wrap=esp_lv_adapter_init"
     "-Wl,--wrap=esp_lv_adapter_register_display"

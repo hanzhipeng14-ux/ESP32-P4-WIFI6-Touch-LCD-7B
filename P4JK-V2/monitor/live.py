@@ -56,7 +56,7 @@ def check_sample(s):
             raise ValueError("monitor")
     if "map_draw" in s:
         parts = s["map_draw"]
-        if ("display" not in s or type(parts) is not list or len(parts)!=10 or
+        if ("display" not in s or type(parts) is not list or len(parts) not in (10,16) or
                 any(type(x)!=int or not 0 <= x < 2**32 for x in parts)):
             raise ValueError("map_draw")
     if "timing" in s:
@@ -106,11 +106,12 @@ def map_draw_summary(sample):
     labels = ("瓦片","画布","缩放","旋转","旋转缩放","预览")
     duration = sample["display"][0]/1e6
     stages = "  ".join(f"{key} {value/1000:.1f}" for key,value in zip(labels,values))
-    other = sample["display"][3] - sum(values[:6])
+    other = sample["display"][3] - sum(values[:6]) - sum(values[10:])
     rest = f"{other/1000:.1f}" if other>=0 else "时段重叠"
-    pack,capture,ppa,wait = (value/1000 for value in values[6:])
+    pack,capture,ppa,wait = (value/1000 for value in values[6:10])
+    extra = "  ".join(f"{k} {v/1000:.1f}" for k,v in zip(("填充","透明","文字","图层","其它图片","边框阴影"),values[10:]))
     return (f"地图 {duration:.2f}s 内耗时 (ms)  {stages}  其余绘制 {rest}  ｜  拼图 {pack:.1f}  生成预览 {capture:.1f}"
-            f"  PPA缩放 {ppa:.1f}  ｜  刷屏等待 {wait:.1f}")
+            f"  PPA缩放 {ppa:.1f}  ｜  刷屏等待 {wait:.1f}" + ("\n"+extra if extra else ""))
 
 
 def display_summary(samples):

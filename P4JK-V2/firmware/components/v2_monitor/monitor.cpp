@@ -258,13 +258,14 @@ void tick()
         return;
     }
     if (perf.map_seen) {
-        static_assert(unsigned(MapPart::Count)==10);
+        static_assert(unsigned(MapPart::Count)==16);
         const auto *u=perf.map_us;
         const auto remaining=sizeof(line)-size_t(n-1);
         int added=snprintf(line+n-1,remaining,
-            ",\"map_draw\":[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u]}",
+            ",\"map_draw\":[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u]}",
             unsigned(u[0]),unsigned(u[1]),unsigned(u[2]),unsigned(u[3]),unsigned(u[4]),
-            unsigned(u[5]),unsigned(u[6]),unsigned(u[7]),unsigned(u[8]),unsigned(u[9]));
+            unsigned(u[5]),unsigned(u[6]),unsigned(u[7]),unsigned(u[8]),unsigned(u[9]),
+            unsigned(u[10]),unsigned(u[11]),unsigned(u[12]),unsigned(u[13]),unsigned(u[14]),unsigned(u[15]));
         if (added<=0 || size_t(added)>=remaining) {
             ESP_LOGE("monitor","Map sample too long");
             return;
