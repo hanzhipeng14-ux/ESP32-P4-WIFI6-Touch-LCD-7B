@@ -136,6 +136,26 @@ void View::beam_step()
     if (!beam_level && !beam_goal && !lv_obj_has_flag(beam,LV_OBJ_FLAG_HIDDEN))
         lv_obj_add_flag(beam,LV_OBJ_FLAG_HIDDEN);
 }
+void View::veil_set(int percent)
+{
+    const int goal=percent<0?0:percent>80?80:percent;
+    if (goal==veil_goal) return;
+    veil_goal=goal;
+    veil_from=veil_level;
+    veil_tick=lv_tick_get();
+    if (goal && veil && lv_obj_has_flag(veil,LV_OBJ_FLAG_HIDDEN))
+        lv_obj_remove_flag(veil,LV_OBJ_FLAG_HIDDEN);
+}
+void View::veil_step()
+{
+    if (!veil || veil_level==veil_goal) return;
+    // Shorter than the headlight fade so a mode switch reads as one movement.
+    const double p=lv_tick_elaps(veil_tick)/600.0;
+    veil_level=p>=1.0?veil_goal:veil_from+int((veil_goal-veil_from)*p);
+    lv_obj_set_style_bg_opa(veil,lv_opa_t(veil_level*255/100),0);
+    if (!veil_level && !veil_goal && !lv_obj_has_flag(veil,LV_OBJ_FLAG_HIDDEN))
+        lv_obj_add_flag(veil,LV_OBJ_FLAG_HIDDEN);
+}
 void View::telemetry(int kmh,int course,bool has_speed,bool has_course,bool has_alt,float alt)
 {
     if (!speed || !gauge || !direction || !altitude) return;
@@ -273,6 +293,17 @@ bool View::create(lv_event_cb_t retry,lv_event_cb_t locate,lv_event_cb_t select)
     // Headlight cone: created before the marker so it stays below the cab, and
     // the tiles are always moved to index 0/1 so they stay below the cone.
     if (!create_trail()) return false;
+    // Night veil: created after the trail and before the cone, and the tiles are
+    // always moved to index 0/1, so it stays above the map and below the beam.
+    veil=lv_obj_create(page);
+    if (!veil) return false;
+    lv_obj_remove_style_all(veil);
+    lv_obj_remove_flag(veil,lv_obj_flag_t(LV_OBJ_FLAG_CLICKABLE|LV_OBJ_FLAG_SCROLLABLE));
+    lv_obj_add_flag(veil,LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_pos(veil,0,0);
+    lv_obj_set_size(veil,1024,600-statusbar::height);
+    lv_obj_set_style_bg_color(veil,lv_color_hex(0x000000),0);
+    lv_obj_set_style_bg_opa(veil,LV_OPA_0,0);
     beam=lv_image_create(page);
     if (!beam) return false;
     lv_obj_remove_flag(beam,lv_obj_flag_t(LV_OBJ_FLAG_CLICKABLE|LV_OBJ_FLAG_SCROLLABLE));

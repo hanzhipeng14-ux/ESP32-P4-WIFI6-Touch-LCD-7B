@@ -15,6 +15,7 @@
 #include "v2_diagnostics.hpp"
 #include "v2_display_stats.hpp"
 #include "v2_fonts.hpp"
+#include "v2_theme.hpp"
 #include "esp_system.h"
 namespace v2::maps {
 namespace {
@@ -193,23 +194,8 @@ esp_err_t show(Session &s,uint32_t parent)
     s.changed=lv_tick_get();
     return t.result;
 }
-// Night decision: a forced setting wins, then the light sensor, then the clock.
-// An unsynchronised clock counts as daytime.
-bool is_night(const Session &s)
-{
-    // 0 = auto, 1 = day, 2 = night. A failed read stays at 0.
-    if (s.config.night==1) return false;
-    if (s.config.night==2) return true;
-    sensors::Snapshot light{};
-    if (sensors::read(sensors::light,esp_timer_get_time()/1000,light) &&
-        light.state==sensors::State::Valid && (light.valid&sensors::Lux) &&
-        std::isfinite(light.values.lux) && light.values.lux<30) return true;
-    const time_t now=time(nullptr);
-    if (now<1704067200) return false;
-    tm local{};
-    if (!localtime_r(&now,&local)) return false;
-    return local.tm_hour>=18 || local.tm_hour<6;
-}
+// Night decision now belongs to the global theme, which already applies the
+// forced setting, the light sensor and the clock in that order.
 void follow(Session &s)
 {
     if (!s.receiver && lv_tick_elaps(s.receiver_try)>=2000) {
@@ -289,7 +275,9 @@ void follow(Session &s)
         s.course_from=s.shown_course<0?double(s.heading):s.shown_course;
         s.course_tick=lv_tick_get();
     }
-    s.view.night(is_night(s));
+    const bool dark=theme::night();
+    s.view.night(dark);
+    s.view.veil_set(dark ? int(theme::dim()) : 0);
     // Altitude: prefer the barometer, fall back to GPS until the BMP390 is fitted.
     sensors::Snapshot baro{};
     const bool has_baro=sensors::read(sensors::pressure,esp_timer_get_time()/1000,baro) &&
@@ -408,8 +396,10 @@ void tick(lv_timer_t *timer)
     // The desktop timer that normally drives the font loader is paused while
     // the map is in front, so keep rasterising queued glyphs from here.
     fonts::poll();
+    theme::poll(s.cache.parent);
     if (lv_tick_elaps(s.poll)>=250) { s.poll=lv_tick_get(); follow(s); }
     s.view.beam_step();
+    s.view.veil_step();
     if (lv_tick_elaps(s.last_draw)>=55 || (s.follow && s.fix_state<0)) {
         s.last_draw=lv_tick_get();
         animate(s);

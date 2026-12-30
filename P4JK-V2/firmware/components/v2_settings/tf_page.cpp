@@ -2,6 +2,7 @@
 #include "v2_fonts.hpp"
 #include "map_config.hpp"
 #include "v2_track.hpp"
+#include "v2_theme.hpp"
 #endif
 #include "v2_settings.hpp"
 #include "v2_trace.hpp"
@@ -228,6 +229,7 @@ struct Painter {
 
 #include "sensor_page.inc"
 #include "map_page.inc"
+#include "theme_page.inc"
 
 void paint(lv_event_t *e)
 {
@@ -275,13 +277,14 @@ void paint(lv_event_t *e)
             }
             continue;
         }
-        const bool selected=i==(map_tab?0:sensor_view?2:3);
+        const bool selected=i==(map_tab?0:sensor_view?2:theme_view?6:3);
         if (selected) {
             p.rect(14,y,4,45,2,aqua);
             p.rect(25,y,194,45,10,0x184d72,0x48cfff,0x22608b);
         }
-        p.icon(38,y+11,icons[i],selected ? aqua : i<=4 ? white : dim);
-        p.action(74,y+8,tabs[i],selected || (i<=4) ? white : muted,selected);
+        const bool ready_tab=i<=4 || i==6;
+        p.icon(38,y+11,icons[i],selected ? aqua : ready_tab ? white : dim);
+        p.action(74,y+8,tabs[i],selected || ready_tab ? white : muted,selected);
     }
     p.rect(28,462,188,1,0,0x365077);
     p.icon(38,475,LV_SYMBOL_LIST);
@@ -292,6 +295,7 @@ void paint(lv_event_t *e)
     p.button(907,30,"返回桌面");
     if (map_tab) { paint_map(p); return; }
     if (sensor_view) { paint_sensor(p); return; }
+    if (theme_view) { paint_theme(p); return; }
     p.text(252,29,"TF 卡管理",white,&settings_title);
     p.rect(390,25,237,32,9,card ? 0x0a3435 : 0x213047);
     p.rect(400,37,8,8,4,card ? 0x44dd91 : muted);
@@ -401,6 +405,7 @@ void approve()
 void hold(lv_event_t *e)
 {
     if (map_tab) { map_touch(e); return; }
+    if (theme_view) { theme_touch(e); return; }
     if (!dialog || choice!=Action::Format) return;
     const auto code=lv_event_get_code(e);
     auto *in=lv_indev_active();
@@ -444,6 +449,9 @@ void click(lv_event_t *e)
     if (point.x>=nav_dx) {
         const int nx=point.x-nav_dx;
         if (nx<25 || nx>=219) return;
+        if (y>=407 && y<452) { enter_theme(); return; }
+        // Every other tab leaves the theme page first.
+        leave_theme();
         if ((y>=89 && y<134) || (y>=142 && y<187)) {
             travel=y<134?1:(nx-24)/65;
             enter_map();
@@ -464,6 +472,7 @@ void click(lv_event_t *e)
     if (y>=17 && y<64 && x>=869 && x<1008) { route(Route::Home); return; }
     if (map_tab) return;
     if (sensor_view) { sensor_click(x,y); return; }
+    if (theme_view) { theme_click(x,y); return; }
     if (y>=17 && y<64 && x>=735 && x<859) { route(Route::Wifi); return; }
     if (data.busy() || data.state==State::CleanupFailed) return;
     if (data.state==State::Ready && x>=815 && x<997 && y>=312 && y<364) {
@@ -527,6 +536,7 @@ void poll()
     if (!page) return;
     if (map_tab) { poll_map(); return; }
     if (sensor_view) { sensor_poll(); return; }
+    if (theme_view) { poll_theme(); return; }
     const auto current=storage::view();
     if (current.revision==data.revision) {
         if (current.state==State::Formatting && current.elapsed_s!=data.elapsed_s) {
@@ -554,6 +564,7 @@ void close()
 {
     leave_map();
     if (sensor_view) sensor_leave();
+    leave_theme();
     dismiss();
     if (page) lv_obj_delete(page);
     page=nullptr;

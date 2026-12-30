@@ -31,6 +31,14 @@ struct View {
     void refresh_vehicle();
     void night(bool on);
     void beam_step();
+    // Night veil over the tiles and the trail, below the headlight cone so the
+    // beam still lights the map. Independent of the fix, so an unlocated map
+    // still dims. percent: 0..80, 0 hides the object completely.
+    lv_obj_t *veil{};
+    int veil_level{},veil_goal{},veil_from{};
+    uint32_t veil_tick{};
+    void veil_set(int percent);
+    void veil_step();
     // V1 cruise widgets: speed gauge, bearing and altitude strips.
     lv_obj_t *gauge{},*speed{},*direction{},*altitude{};
     // Last drawn values, so unchanged telemetry costs no redraw.

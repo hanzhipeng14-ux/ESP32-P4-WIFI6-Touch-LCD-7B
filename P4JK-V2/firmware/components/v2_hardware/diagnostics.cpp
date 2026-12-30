@@ -10,6 +10,7 @@
 #include "launcher.hpp"
 #include "v2_statusbar.hpp"
 #ifndef P4_SIM
+#include "v2_theme.hpp"
 #include "bsp/esp32_p4_wifi6_touch_lcd_7b.h"
 #include "bsp/display.h"
 #include "lvgl.h"
@@ -188,10 +189,21 @@ void refresh_bar()
     statusbar::draw(channel.read(),wifi::view(0),display_hz_tenths(),&local);
 }
 
+#ifndef P4_SIM
+// The theme module owns the day/night decision and the brightness value; the
+// board support routine only drives the PWM. It logs on every call, so the
+// theme module calls it only when the value actually changes.
+void apply_backlight(int percent)
+{
+    bsp_display_brightness_set(percent);
+}
+#endif
+
 void draw(lv_timer_t *)
 {
 #ifndef P4_SIM
     fonts::poll();
+    theme::poll(0);
 #endif
     const auto s=channel.read();
     const auto radio=wifi::view(0);
@@ -457,7 +469,14 @@ esp_err_t start_diagnostics(Resources &owner, const Desktop &hooks)
         refresh = nullptr;
         return err;
     }
+#ifndef P4_SIM
+    // Brightness is initialised by bsp_display_new_with_handles(), so the theme
+    // module can take over the backlight as soon as the panel is running.
+    theme::init(&apply_backlight, 0);
+    return ESP_OK;
+#else
     return bsp_display_backlight_on();
+#endif
 }
 
 esp_err_t pause_page()

@@ -48,6 +48,8 @@ NAMES = dict(net_connect="地图建立连接", net_retry1="地图重新连接 1"
              map_north_up="保存北向上", map_dir_low="内存不足回退北向上", map_turn="按航向旋转地图",
              map_night="设置昼夜模式", map_night_read="读取昼夜模式", map_night_auto="保存自动昼夜",
              map_night_day="保存白天模式", map_night_on="保存黑天模式",
+             theme_read="读取主题设置", theme_mode_save="保存昼夜模式", theme_bright_save="保存屏幕亮度",
+             theme_dim_save="保存夜间地图压暗", theme_open="打开主题设置", theme_close="关闭主题设置",
              map_browse="手势暂停跟随", map_auto_follow="移动自动回位", map_course_plan="航向预取规划",
              map_marker="更新定位标记", map_hit="复用地图瓦片", map_pan="拖动地图", map_pinch="双指缩放", map_follow="回到定位",
              gps_restore="恢复上次位置", gps_save="保存定位", gps_status="定位状态变化",
