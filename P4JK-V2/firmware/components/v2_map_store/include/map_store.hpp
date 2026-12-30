@@ -42,7 +42,7 @@ struct Stop {
 struct Store {
     Item *head{},*tail{};
     std::atomic<unsigned> used{},count{},hits{};
-    std::atomic<int> state{}; // 1 reading, 2 writing, -1 unavailable, -2 bad record, -3 pressure
+    std::atomic<int> state{}; // 1 reading, 2 writing, -1 unavailable, -2 bad record, -3 pressure, -4 held by another owner
     unsigned peak{};
     bool flushing{},small_batch{};
     std::atomic<bool> driving{}; // Includes short stops. Unknown speed uses idle policy.

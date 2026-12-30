@@ -591,6 +591,7 @@ void View::update(Cache &c)
                   active && c.decoding?"   解码中":"");
     if (done && !issue && disk!=2 && disk!=1) {
         if (disk==-1) state="TF 暂不可用";
+        if (disk==-4) state="TF 暂被占用";
         if (disk==-2) state="TF 数据异常";
         if (disk==-3) state="缓存受限";
         unsigned pending=c.disk.used.load();
@@ -610,7 +611,8 @@ void View::update(Cache &c)
     if (strcmp(detail,last_activity)) {
         strcpy(last_activity,detail);
         lv_label_set_text(activity,last_activity);
-        lv_obj_set_style_text_color(activity,lv_color_hex(issue || disk<0?0xff9078:done?0x6cf5ae:0x64dcff),0);
+        // A refused claim is a normal wait, not a fault: amber instead of the alarm red.
+        lv_obj_set_style_text_color(activity,lv_color_hex(issue || (disk<0 && disk!=-4)?0xff9078:disk==-4?0xffc46b:done?0x6cf5ae:0x64dcff),0);
     }
     if (strcmp(text,line)) {
         strcpy(line,text);

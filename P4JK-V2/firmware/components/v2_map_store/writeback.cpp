@@ -104,7 +104,8 @@ bool Store::lookup(Window &window,Key k,uint8_t *dst,size_t &size,uint32_t paren
     size=0;
     auto result=read_pack(window,k,dst,size,op.id);
     bool miss=result==ESP_ERR_NOT_FOUND;
-    state=result==ESP_ERR_INVALID_STATE?-1:result && !miss?-2:0;
+    // A refused claim with the card still ready means another holder (font load) owns the files.
+    state=result==ESP_ERR_INVALID_STATE?(storage::view().state==storage::State::Ready?-4:-1):result && !miss?-2:0;
     trace::finish(op,miss?ESP_OK:result,int(size));
     if (!result) ++hits;
     return result==ESP_OK;
@@ -137,7 +138,7 @@ void Store::flush(const Stop &stop,uint32_t parent)
     const bool bad=result==ESP_ERR_INVALID_CRC || result==ESP_ERR_INVALID_SIZE;
     const auto group=head->key;
     unsigned skipped=0;
-    state=!result || yield?0:bad?-2:-1;
+    state=!result || yield?0:bad?-2:result==ESP_ERR_INVALID_STATE && storage::view().state==storage::State::Ready?-4:-1;
     Item **link=&head;
     tail=nullptr;
     while (*link) {
