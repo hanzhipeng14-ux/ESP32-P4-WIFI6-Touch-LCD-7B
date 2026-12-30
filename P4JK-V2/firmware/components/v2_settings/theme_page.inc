@@ -1,13 +1,14 @@
 // Theme settings: global day/night mode, panel brightness and night map veil.
-// Every control sits on the right half or the middle so the broken left side of
-// the touch panel is never required.
+// Every control starts at content x 734 (screen x 500). The left side of the
+// touch panel is dead, and the first layout put the automatic mode button
+// inside that dead area, so it could never be pressed.
 bool theme_view=false;
 #ifndef P4_SIM
 // Content coordinates, the same space the map page uses.
-constexpr int theme_bar_x=277, theme_bar_w=520, theme_bar_h=18;
-constexpr int theme_mode_y=130, theme_mode_h=56, theme_mode_w=224, theme_mode_gap=16;
+constexpr int theme_bar_x=734, theme_bar_w=170, theme_bar_h=18;
+constexpr int theme_mode_y=130, theme_mode_h=56, theme_mode_w=86, theme_mode_gap=8;
 constexpr int theme_bright_y=248, theme_dim_y=334;
-constexpr int theme_step_w=80, theme_minus_x=817, theme_plus_x=907;
+constexpr int theme_step_w=45, theme_minus_x=910, theme_plus_x=960;
 constexpr int theme_step_h=46;
 int theme_down=-1;
 bool theme_dragging=false;
@@ -81,7 +82,7 @@ void paint_theme(Painter &p)
 {
     p.section(266,27,"主题设置");
     p.rect(250,78,758,427,18,0x112442,0x35516e);
-    p.text(277,101,"昼夜模式",muted);
+    p.text(theme_bar_x,101,"昼夜模式",muted);
     const char *const names[]={"自动","白天","黑天"};
     const uint8_t mode=theme::mode();
     for (int i=0;i<3;++i) {
@@ -89,7 +90,7 @@ void paint_theme(Painter &p)
         const bool on=mode==uint8_t(i);
         p.rect(x,theme_mode_y,theme_mode_w,theme_mode_h,12,theme_down==i ? 0x02839b :
                on ? 0x116081 : 0x203553,on ? aqua : 0x4177a0);
-        p.text(x+96,theme_mode_y+18,names[i],on ? white : muted);
+        p.text(x+23,theme_mode_y+18,names[i],on ? white : muted);
     }
     char value[16];
     const int tops[2]={theme_bright_y,theme_dim_y};
@@ -98,19 +99,19 @@ void paint_theme(Painter &p)
     const int full[2]={100,80};
     const uint32_t fills[2]={0x38c8ff,0x7c8cff};
     for (int i=0;i<2;++i) {
-        p.text(277,tops[i]-34,labels[i],muted);
+        p.text(theme_bar_x,tops[i]-34,labels[i],muted);
         std::snprintf(value,sizeof(value),"%d%%",current[i]);
-        p.text(277+150,tops[i]-34,value,white);
+        p.text(theme_bar_x+150,tops[i]-34,value,white);
         p.rect(theme_bar_x,tops[i],theme_bar_w,theme_bar_h,9,0x35435b);
         const int span=current[i]*theme_bar_w/full[i];
         if (span>0) p.rect(theme_bar_x,tops[i],span,theme_bar_h,9,fills[i]);
         const int y=tops[i]-14;
         p.rect(theme_minus_x,y,theme_step_w,theme_step_h,12,
                theme_down==10+i*2 ? 0x02839b : 0x203553,0x4177a0);
-        p.text(theme_minus_x+34,y+12,"-",white,&settings_title);
+        p.text(theme_minus_x+16,y+12,"-",white,&settings_title);
         p.rect(theme_plus_x,y,theme_step_w,theme_step_h,12,
                theme_down==11+i*2 ? 0x02839b : 0x203553,0x4177a0);
-        p.text(theme_plus_x+34,y+12,"+",white,&settings_title);
+        p.text(theme_plus_x+16,y+12,"+",white,&settings_title);
     }
     const char *why="读取中";
     switch (theme::source()) {

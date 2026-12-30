@@ -75,7 +75,32 @@ def main():
     for token in ("theme_mode_at", "theme_bar_at", "theme_step_at", "enter_theme",
                   "leave_theme", "paint_theme", "theme_touch", "theme_click", "poll_theme"):
         assert token in page, token
-    assert "theme_bar_x=277" in page and "theme_minus_x=817" in page
+    assert "theme_bar_x=734" in page and "theme_minus_x=910" in page
+    # The left side of the touch panel is dead. Screen x = content x - 234, so
+    # every clickable control must land at screen x >= 484 and stay left of the
+    # navigation column at 780. The first layout put the automatic mode button
+    # at screen x 43..267 and could never be pressed.
+    import re
+    layout = dict(re.findall(r"(theme_(?:bar_x|bar_w|mode_w|mode_gap|minus_x|plus_x|step_w))=(\d+)", page))
+    bar_x, bar_w = int(layout["theme_bar_x"]), int(layout["theme_bar_w"])
+    mode_w, mode_gap = int(layout["theme_mode_w"]), int(layout["theme_mode_gap"])
+    minus_x, plus_x, step_w = int(layout["theme_minus_x"]), int(layout["theme_plus_x"]), int(layout["theme_step_w"])
+    content_dx, nav_dx = -234, 780
+    controls = {
+        "auto": bar_x,
+        "day": bar_x + mode_w + mode_gap,
+        "night": bar_x + 2 * (mode_w + mode_gap),
+        "bar_end": bar_x + bar_w,
+        "minus": minus_x,
+        "plus_end": plus_x + step_w,
+    }
+    for name, content in controls.items():
+        screen = content + content_dx
+        assert screen >= 484, f"{name} at screen x {screen} is inside the dead touch area"
+        assert screen < nav_dx, f"{name} at screen x {screen} overlaps the navigation column"
+    # The step buttons must not overlap the bar, or a drag would also fire a step.
+    assert bar_x + bar_w <= minus_x, "bar overlaps the minus button"
+    assert minus_x + step_w <= plus_x, "minus overlaps the plus button"
 
     # Settings centre wiring: include, dispatch, navigation, close.
     assert '#include "v2_theme.hpp"' in tf

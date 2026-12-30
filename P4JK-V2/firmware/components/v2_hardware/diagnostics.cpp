@@ -140,6 +140,70 @@ void show_heap(Row &r, const HeapStats &h)
 }
 
 #ifndef P4_SIM
+// The broken area of the panel keeps reporting one contact that never lifts.
+// The adapter hands the primary pointer to the first contact it saw and keeps
+// it until that contact disappears, so a real finger never becomes the primary
+// pointer and the page receives no press or click at all. Drop a contact that
+// outlasts every deliberate gesture; the longest one here is the three second
+// hold on the format button, so six seconds of stillness leaves ample margin.
+constexpr int64_t stuck_still_us = 6000000;  // stayed inside one small spot
+constexpr int64_t stuck_any_us = 30000000;   // present whatever it does
+constexpr int stuck_px = 8;
+struct Contact {
+    bool used;
+    bool dead;
+    uint8_t id;
+    uint16_t x, y;
+    int64_t since, moved;
+};
+constexpr int contact_slots = CONFIG_ESP_LCD_TOUCH_MAX_POINTS;
+Contact contacts[contact_slots]{};
+
+int touch_gap(int a, int b)
+{
+    return a > b ? a - b : b - a;
+}
+
+void forget_contacts()
+{
+    for (auto &c : contacts) c = {};
+}
+
+// Compacts points[] in place and returns how many are still worth reporting.
+int drop_stuck_points(esp_lcd_touch_point_data_t *points, int count)
+{
+    const int64_t now = esp_timer_get_time();
+    Contact next[contact_slots]{};
+    int kept = 0;
+    for (int i = 0; i < count; ++i) {
+        const auto &p = points[i];
+        int slot = -1;
+        for (int j = 0; j < contact_slots; ++j)
+            if (contacts[j].used && contacts[j].id == p.track_id) { slot = j; break; }
+        if (slot < 0)
+            for (int j = 0; j < contact_slots; ++j)
+                if (contacts[j].used && !contacts[j].dead && touch_gap(p.x, contacts[j].x) <= stuck_px &&
+                    touch_gap(p.y, contacts[j].y) <= stuck_px) { slot = j; break; }
+        Contact c{true, false, p.track_id, p.x, p.y, now, now};
+        if (slot >= 0) {
+            c.since = contacts[slot].since;
+            c.moved = contacts[slot].moved;
+            if (touch_gap(p.x, contacts[slot].x) > stuck_px || touch_gap(p.y, contacts[slot].y) > stuck_px)
+                c.moved = now;
+        }
+        for (int j = 0; j < contact_slots; ++j)
+            if (!next[j].used) { next[j] = c; break; }
+        if (now - c.moved >= stuck_still_us || now - c.since >= stuck_any_us) {
+            for (auto &n : next)
+                if (n.used && n.id == c.id) n.dead = true;
+            continue;
+        }
+        points[kept++] = p;
+    }
+    for (int j = 0; j < contact_slots; ++j) contacts[j] = next[j];
+    return kept;
+}
+
 // Same read sequence as the official adapter. No extra bus polling or task.
 esp_err_t read_touch(esp_lcd_touch_handle_t tp, esp_lcd_touch_point_data_t *points,
                      uint8_t *count, uint8_t capacity, void *)
@@ -148,6 +212,8 @@ esp_err_t read_touch(esp_lcd_touch_handle_t tp, esp_lcd_touch_point_data_t *poin
     *count = 0;
     auto err = esp_lcd_touch_read_data(tp);
     if (err == ESP_OK) err = esp_lcd_touch_get_data(tp, points, count, capacity);
+    if (err == ESP_OK) *count = uint8_t(drop_stuck_points(points, int(*count)));
+    else forget_contacts();
     if (start) record_touch(uint32_t(esp_timer_get_time() - start));
     if (err != ESP_OK) *count = 0;
     gesture::contact(*count, err != ESP_OK);
