@@ -1,11 +1,13 @@
 #ifndef P4_SIM
 #include "v2_fonts.hpp"
 #include "map_config.hpp"
+#include "v2_track.hpp"
 #endif
 #include "v2_settings.hpp"
 #include "v2_trace.hpp"
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include "v2_storage.hpp"
 #include "v2_file_server.hpp"
 #include "../v2_sensors/include/Detection.hpp"
@@ -259,18 +261,27 @@ void paint(lv_event_t *e)
     p.icon(35,31,LV_SYMBOL_SETTINGS);
     p.text(70,29,"设置中心",white,&settings_title);
     p.rect(15,75,214,1,0,0x354869);
-    const char *const tabs[]={"天气设置","地图设置","传感器检测","TF 卡管理","WiFi 设置","OTA 升级","主题设置"};
+    const char *const tabs[]={"出行设置","","传感器检测","TF 卡管理","WiFi 设置","OTA 升级","主题设置"};
     const char *const icons[]={LV_SYMBOL_TINT,LV_SYMBOL_GPS,LV_SYMBOL_EYE_OPEN,LV_SYMBOL_SD_CARD,
                                LV_SYMBOL_WIFI,LV_SYMBOL_UPLOAD,LV_SYMBOL_IMAGE};
     for (int i=0;i<7;++i) {
         const int y=89+i*53;
-        const bool selected=i==(map_tab?1:sensor_view?2:3);
+        if (i==1) {
+            const char *names[]={"天气","地图","轨迹"};
+            for (int j=0;j<3;j++) {
+                bool on=map_tab && travel==j;
+                p.rect(24+65*j,y,63,44,9,on?0x046d80:0x223858,on?aqua:0x344965);
+                p.text(31+65*j,y+9,names[j],on?aqua:white);
+            }
+            continue;
+        }
+        const bool selected=i==(map_tab?0:sensor_view?2:3);
         if (selected) {
             p.rect(14,y,4,45,2,aqua);
             p.rect(25,y,194,45,10,0x184d72,0x48cfff,0x22608b);
         }
-        p.icon(38,y+11,icons[i],selected ? aqua : i>=1 && i<=4 ? white : dim);
-        p.action(74,y+8,tabs[i],selected || (i>=1 && i<=4) ? white : muted,selected);
+        p.icon(38,y+11,icons[i],selected ? aqua : i<=4 ? white : dim);
+        p.action(74,y+8,tabs[i],selected || (i<=4) ? white : muted,selected);
     }
     p.rect(28,462,188,1,0,0x365077);
     p.icon(38,475,LV_SYMBOL_LIST);
@@ -433,7 +444,12 @@ void click(lv_event_t *e)
     if (point.x>=nav_dx) {
         const int nx=point.x-nav_dx;
         if (nx<25 || nx>=219) return;
-        if (y>=142 && y<187) { enter_map(); return; }
+        if ((y>=89 && y<134) || (y>=142 && y<187)) {
+            travel=y<134?1:(nx-24)/65;
+            enter_map();
+            lv_obj_invalidate(page);
+            return;
+        }
         if ((y>=195 && y<240) || (y>=248 && y<293) || (y>=301 && y<346)) leave_map();
         if (y>=195 && y<240) sensor_enter();
         else if (y>=248 && y<293) {

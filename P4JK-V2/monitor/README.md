@@ -216,3 +216,7 @@ map_ppa、map_ppa_free 是独立 SRM 客户端注册和注销。map_pack 记录�
 - map_tf_queue 为入队后字节占用，map_tf_count 为首张和每 32 张采样，map_tf_peak 是队列分段峰值。队列和索引不包含在 map_peak/map_left 内，不直接相加估算物理峰值。map_tf_skip、map_tf_drop 表示跳过及丢弃可再下载数据，单独显示告警。
 - map_tf_small、map_tf_road、map_tf_idle 分别记录行车小批、行车大批、长停或无有效速度的调度触发。实际写入结果以 map_tf_batch 为准。
 - map_tf_batch 记录提交的图片字节与整批耗时，包含同步开销，map_tf_sync 为子操作，不重复相加。map_tf_pause 表示暂停，零字节批次不计入写速率。map_tf_khz 是实际协商频率。统计平均、P95、最长、有效 KiB/s；对照显示慢帧和最大连续块，不把有效速度当总线带宽。操作缺号不验收。
+
+## 轨迹服务
+
+按 APP track 筛选。trk_start、trk_stop 是独立服务的启动和停服。trk_point 的 remaining 是队列深度，trk_gap 是缓冲满累计丢点数。trk_save、trk_crc 为分批写卡及损坏告警。trk_action、trk_options、trk_config 分别记录设置操作、持久化和配置读取。trk_post、trk_check、trk_repair、trk_conflict、trk_sync、trk_sync_fail 记录上报、核对、补传、冲突和对账结果。trk_post 和 trk_repair 的 remaining 是该批点数，trk_sync 是已核对点数。trk_layer、trk_read、trk_draw、trk_release 分别为显示快照、历史加载、每秒累计绘制提交微秒、历史缓存释放。禁止记录密钥和坐标。退出地图保留已开启的采集服务，进行同条件对比。

@@ -479,6 +479,7 @@ void tick(lv_timer_t *timer)
             s.nav.redraw=true;
         }
     }
+    s.view.refresh_trail(s.nav.active?s.nav.preview:s.target,moving);
     const int before=s.view.shown;
     s.view.update(s.cache);
     if (c.done && !s.nav.active && lv_tick_elaps(s.planned)>1500) s.view.trim(c);

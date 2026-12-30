@@ -1,11 +1,19 @@
 #pragma once
 #include "map_cache.hpp"
 #include "lvgl.h"
+namespace v2::track { struct Dot; }
 namespace v2::maps {
 struct View {
     lv_obj_t *page{},*info{};
     lv_image_dsc_t images[limit]{};
-    lv_obj_t *marker{};
+    lv_obj_t *marker{},*trail{};
+    track::Dot *dots{};
+    Camera trail_center{};
+    unsigned dot_count{};
+    uint32_t trail_revision{};
+    bool create_trail();
+    void refresh_trail(Camera,bool);
+    void release_trail();
     // Pre-baked truck cab frames, 22.5 degree steps. No runtime rotation.
     lv_image_dsc_t truck[16]{};
     lv_obj_t *cab{},*beam{};

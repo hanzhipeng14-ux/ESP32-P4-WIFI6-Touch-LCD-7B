@@ -272,6 +272,7 @@ bool View::create(lv_event_cb_t retry,lv_event_cb_t locate,lv_event_cb_t select)
     lv_obj_center(waiting);
     // Headlight cone: created before the marker so it stays below the cab, and
     // the tiles are always moved to index 0/1 so they stay below the cone.
+    if (!create_trail()) return false;
     beam=lv_image_create(page);
     if (!beam) return false;
     lv_obj_remove_flag(beam,lv_obj_flag_t(LV_OBJ_FLAG_CLICKABLE|LV_OBJ_FLAG_SCROLLABLE));
@@ -968,6 +969,7 @@ void View::destroy(Cache &c)
         trace::Scope stop({"map","render","map_ppa_free"},c.parent);
         stop.result=ppa_unregister_client(static_cast<ppa_client_handle_t>(accelerator));
     }
+    release_trail();
     if (page) lv_obj_delete(page);
     release_canvas(c);
     *this={};

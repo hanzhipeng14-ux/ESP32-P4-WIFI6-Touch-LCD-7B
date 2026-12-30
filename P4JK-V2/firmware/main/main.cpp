@@ -9,6 +9,7 @@
 #include "v2_clock.hpp"
 #include "v2_storage.hpp"
 #include "v2_file_server.hpp"
+#include "v2_track.hpp"
 
 namespace {
 using namespace v2;
@@ -40,6 +41,7 @@ Module panel{"panel", start_panel, ready};
 Module metrics{"memory", start_metrics, ready};
 Module telemetry{"monitor", monitor::start, monitor::stop};
 Module file_server{"files", files::start, files::stop};
+Module tracks{"tracks",track::start,track::stop};
 Module tf{"storage", storage::start, storage::stop};
 Module radio{"wifi", wifi::start, wifi::stop};
 Module diagnostics{"diagnostics", start_page, pause_page};
@@ -47,6 +49,8 @@ Module diagnostics{"diagnostics", start_page, pause_page};
 esp_err_t boot()
 {
     v2::clock::init();
+    tracks.tick=track::sample;
+    tracks.period_us=1000000;
     metrics.tick = sample;
     metrics.period_us = 1000000;
     monitor::bind(events());
@@ -60,6 +64,7 @@ esp_err_t boot()
     if (err == ESP_OK) err = runtime.add(radio, &diagnostics);
     if (err == ESP_OK) err = runtime.add(tf, &radio);
     if (err == ESP_OK) err = runtime.add(file_server, &tf);
+    if (err == ESP_OK) err = runtime.add(tracks, &tf);
     return err == ESP_OK ? runtime.start() : err;
 }
 } // namespace

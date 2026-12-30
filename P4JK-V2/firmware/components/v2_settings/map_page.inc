@@ -1,4 +1,5 @@
 bool map_tab=false;
+int travel=1;
 #ifndef P4_SIM
 struct MapEditor {
     maps::Key key{};
@@ -88,7 +89,36 @@ void enter_map()
 }
 void paint_map(Painter &p)
 {
-    p.section(266,27,"地图设置");
+    if (travel!=1) {
+        p.section(266,27,travel?"出行设置  /  轨迹":"出行设置  /  天气");
+        if (!travel) {p.text(276,124,"天气服务待接入",muted);return;}
+        auto s=track::status();
+        static char lines[6][128],options[8][48];
+        p.rect(250,78,758,172,18,0x112442,0x35516e);
+        snprintf(lines[0],128,"服务器  %s",!s.configured?"检查 TF 配置":!s.upload?"已停用":s.online?"已连接":"等待联网或重试");
+        snprintf(lines[1],128,"跟踪  %s",s.live?"实时  2 s":"普通  5 s");
+        snprintf(lines[2],128,"待写 %u 点   缺口 %u 点",s.pending,s.lost);
+        snprintf(lines[3],128,"%s  核对 %u  补传 %u / %u",s.busy?"同步中":"同步",s.checked,s.repaired,s.missing);
+        snprintf(lines[4],128,"%s",files::view().active()?"文件服务占用 TF，等候写卡":s.error?"轨迹异常，请检查 TF 卡":"/config/track.json");
+        unsigned local=s.last+28800;
+        if (s.last) snprintf(lines[5],128,"上次确认  %02u:%02u:%02u",local/3600%24,local/60%60,local%60);
+        else strcpy(lines[5],"尚无上报确认");
+        for (int i=0;i<6;i++) p.text(270+i%2*355,96+i/2*47,lines[i],i==4 && s.error?0xff9977:i<2?aqua:white);
+        snprintf(options[0],48,"记录  %s",s.record?"开":"关");
+        snprintf(options[1],48,"上报  %s",s.upload?"开":"关");
+        snprintf(options[2],48,"显示  %s",s.show?"开":"关");
+        snprintf(options[3],48,"最近 %u 天",s.days);
+        snprintf(options[4],48,"颜色  %s",s.color==0?"绿色":s.color==1?"黄色":"紫色");
+        snprintf(options[5],48,"线宽  %u px",s.width);
+        strcpy(options[6],"重读配置");strcpy(options[7],"立即同步");
+        for (int i=0;i<8;i++) {
+            int x=252+189*(i%4),y=277+100*(i/4);
+            p.rect(x,y,178,78,14,pad.down==30+i?0x047880:0x1b3555,0x365b82);
+            p.text(x+18,y+25,options[i],i>=6?aqua:white);
+        }
+        return;
+    }
+    p.section(266,27,"出行设置  /  地图");
     p.rect(626,17,228,47,12,pad.down==20?0x02839b:0x203553,0x4177a0);
     p.text(642,29,editor.reading?"...":editor.course?"方向  行驶方向向上":"方向  北向上",aqua);
     // Day/night switch, right of the direction switch so it stays reachable
@@ -167,18 +197,30 @@ void map_touch(lv_event_t *event)
     auto *input=lv_indev_active();
     lv_point_t point{};
     if (input) lv_indev_get_point(input,&point);
-    const int key=input && !editor.reading && !editor.waiting && code!=LV_EVENT_PRESS_LOST ?
-        MapPad::hit(point.x-content_dx,point.y-top):-1;
+    int key=-1;
+    if (input && !editor.reading && !editor.waiting && code!=LV_EVENT_PRESS_LOST) {
+        if (travel==1) key=MapPad::hit(point.x-content_dx,point.y-top);
+        if (travel==2) {
+            int x=point.x-content_dx-252,y=point.y-top-277;
+            if (x>=0 && x<756 && y>=0 && y<200 && x%189<178 && y%100<78)
+                key=30+x/189+4*(y/100);
+        }
+    }
     const int old=pad.down;
     if (code==LV_EVENT_PRESSED) pad.press(key,lv_tick_get());
     else if (code==LV_EVENT_PRESSING) pad.move(key);
     else {
         const int accepted=pad.finish(key,lv_tick_get());
+        if (accepted>=30) {
+            track::command(static_cast<track::Action>(accepted-30));
+            lv_obj_invalidate(page);
+            return;
+        }
         if (accepted>=0) { map_commit(accepted); return; }
     }
     if (old!=pad.down) {
         const int i=old>=0?old:pad.down;
-        if (i==20 || i==21) { lv_obj_invalidate(page); return; }
+        if (i>=20) { lv_obj_invalidate(page); return; }
         const int x=MapPad::left+i%4*MapPad::pitch+content_dx,y=MapPad::row_y(i)+top;
         lv_area_t area{x,y,x+MapPad::width-1,y+MapPad::height-1};
         lv_obj_invalidate_area(page,&area);
@@ -187,6 +229,8 @@ void map_touch(lv_event_t *event)
 bool map_captured() { return pad.captured; }
 void poll_map()
 {
+    static uint32_t last;
+    if (travel==2 && lv_tick_elaps(last)>=1000) {last=lv_tick_get();lv_obj_invalidate(page);}
     if (editor.reading) {
         if (!editor.config.poll(editor.parent,true)) return;
         editor.reading=false;

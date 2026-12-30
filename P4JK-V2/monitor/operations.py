@@ -120,6 +120,11 @@ WIFI_REASONS = {1:"未指定", 2:"认证过期", 3:"离开认证", 4:"关联超�
                 200:"信标超时", 201:"未找到热点", 202:"认证失败", 203:"关联失败",
                 204:"握手超时", 205:"连接失败", 208:"关联等待过长", 210:"安全模式不兼容",
                 211:"认证模式不达标", 212:"信号低于阈值"}
+NAMES.update(trk_start="轨迹服务启动",trk_stop="轨迹服务停止",trk_point="轨迹采集",trk_options="保存轨迹选项",
+             trk_action="轨迹设置操作",trk_config="读取上报配置",trk_post="轨迹上报",trk_repair="补传缺失点",
+             trk_conflict="轨迹冲突",trk_check="核对轨迹编号",trk_crc="轨迹损坏",trk_save="批量保存轨迹",
+             trk_layer="申请轨迹图层",trk_release="释放历史轨迹",trk_read="装入历史轨迹",
+             trk_gap="轨迹缓冲已满",trk_draw="轨迹绘制",trk_sync="对账完成",trk_sync_fail="对账未完成")
 NAMES.update(map_merge="合并相邻地图请求",map_back="申请地图后台画布",map_back_free="释放地图后台画布")
 NAMES.update(map_canvas_free="释放地图画布",map_canvas_retry="重试申请地图画布")
 NAMES.update(road_alloc="申请行车记录缓冲",road_reset="上次地图复位", road_cpu="复位前双核", road_z="复位前地图层级",

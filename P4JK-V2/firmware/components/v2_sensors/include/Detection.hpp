@@ -29,7 +29,8 @@ struct Position {
     int64_t elapsed{},first{-1};
 };
 Position position();
-// Used exclusively by settings or the map. Drivers live on the temporary worker.
+// One foreground consumer plus an independent recording lease.
+bool track_gps(bool enable);
 bool detect_open(uint32_t parent,bool gps_only=false);
 void detect_close();
 void detect_read(Detection &out);

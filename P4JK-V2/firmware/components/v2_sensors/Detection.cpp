@@ -15,6 +15,7 @@
 #include <atomic>
 
 namespace v2::sensors {
+static bool ensure_worker(uint32_t parent);
 namespace {
 constexpr uart_port_t port=UART_NUM_1;
 constexpr int rates[]={115200,9600,38400,57600,19200,230400,460800,921600};
@@ -25,7 +26,7 @@ std::atomic<bool> running{}, wanted{};
 // Only the worker touches these handles. Keep failed cleanup retryable.
 Battery meter;
 bool installed;
-bool gps_only;
+std::atomic<bool> gps_only{true},recording{};
 
 esp_err_t start_uart(int baud)
 {
@@ -98,7 +99,7 @@ void worker(void *context)
     bool active=false;
     auto prior=cleanup();
     if (prior==ESP_OK) {
-        if (!gps_only) bind(battery,local[battery-1],bat);
+        if (wanted && !gps_only) bind(battery,local[battery-1],bat);
         bind(gps,local[gps-1],nav);
     }
     d.power_error=bat.generation?ESP_OK:ESP_ERR_INVALID_STATE;
@@ -117,7 +118,16 @@ void worker(void *context)
     InaStage previous_stage=InaStage::None;
     int last_status=-1;
     unsigned seen=0, retry=0;
-    while (wanted.load()) {
+    while (wanted.load() || recording.load()) {
+        if (wanted && !gps_only && !bat.generation) {
+            bind(battery,local[battery-1],bat);
+            retry=0;
+        } else if ((!wanted || gps_only) && bat.generation) {
+            stop(bat);
+            bat={};
+            meter.close();
+            retry=0;
+        }
         auto ms=now();
         if (due(bat,ms)) {
             Values v{};
@@ -263,6 +273,8 @@ void worker(void *context)
     heap_caps_free(finished);
     trace::finish(session,end);
     running.store(false);
+    // An owner may have joined while the previous UART was shutting down.
+    if (wanted || recording) ensure_worker(0);
     vTaskDelete(nullptr);
 }
 }
@@ -275,24 +287,39 @@ Position position()
     return result;
 }
 
-bool detect_open(uint32_t parent,bool only_position)
+static bool ensure_worker(uint32_t parent)
 {
-    if (running.exchange(true)) return false;
-    gps_only=only_position;
-    wanted.store(true);
+    if (running.exchange(true)) return true;
     void *mem=heap_caps_malloc(sizeof(Detection),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
     if (mem) {
-        latest=new(mem) Detection{};
+        auto *fresh=new(mem) Detection{};
+        portENTER_CRITICAL(&mux);
+        latest=fresh;
+        portEXIT_CRITICAL(&mux);
         if (xTaskCreatePinnedToCore(worker,"v2_detect",6144,reinterpret_cast<void *>(uintptr_t(parent)),2,nullptr,0)==pdPASS) return true;
-        latest->~Detection();
-        heap_caps_free(latest);
+        portENTER_CRITICAL(&mux);
         latest=nullptr;
+        portEXIT_CRITICAL(&mux);
+        fresh->~Detection();
+        heap_caps_free(fresh);
     }
-    wanted.store(false);
     running.store(false);
     return false;
 }
 
+bool detect_open(uint32_t parent,bool only_position)
+{
+    gps_only=only_position;
+    wanted=true;
+    if (ensure_worker(parent)) return true;
+    wanted=false;
+    return false;
+}
+bool track_gps(bool enable)
+{
+    recording=enable;
+    return !enable || ensure_worker(0);
+}
 void detect_close() { wanted.store(false); }
 
 void detect_read(Detection &out)

@@ -326,6 +326,13 @@ bool dispatch(Session &s,trace::Operation &op)
         if (!strncmp(url,"/tf/",4) && !strcmp(url+4,entry)) op.tag.name=entry;
     const bool listing=get && !strcmp(url,"/tf/list");
     if (!resolve(path,s.path,listing)) return reply(s,400,"文件名或路径无效，名称限 255 字节");
+#ifndef P4_SIM
+    // The configuration directory also contains upload temp/backup names.
+    const char *relative=s.path+strlen(base);
+    if (!strncasecmp(relative,"config",6) && (!relative[6] || relative[6]=='/') &&
+        (!strcmp(url,"/tf/get") || !strcmp(url,"/tf/rename")))
+        return reply(s,403,"配置目录禁止下载和改名");
+#endif
     if (get && token && !strcmp(url,"/tf/exists"))
         return reply(s,200,kind(s.path)==0 ? "new" : "exists");
     if (listing && token) return list(s);
