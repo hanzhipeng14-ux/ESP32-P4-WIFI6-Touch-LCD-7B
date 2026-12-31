@@ -64,6 +64,8 @@ struct Cache {
     std::atomic<bool> decoding{},reading{},writing{},predicting{},waiting_labels{};
     std::atomic<uint32_t> labels_after{};
     int ahead_x{},ahead_y{};
+    int look_pixels{};
+    bool cruise{};
     Camera camera{};
     Memory memory;
     static constexpr int capacity=48;

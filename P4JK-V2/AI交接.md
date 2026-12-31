@@ -1,5 +1,7 @@
 # P4JK-V2 开发交接
 
+2026-12-31 18:41 · 巡航 P0～P8 本轮代码已写入，实机待验，未勾选。低速弹性跟随、120px 安全回位、速度方向前缘缓存、北向 CPU1 轨迹及夜间预合成、PPA 裁剪和 PC 操作时间线统计。复用大画布及约 3.05 MiB 的 Pan 像素缓冲，临时注记副本 192 KiB，内存不足降级。航向旋转沿用原路径，仍由 LVGL 最终显示。source、operations、map_canvas、map_store、track、app、gesture、theme、live、memory_details 及独立裁剪几何算例通过；check_psram 受既有 WiFi 调用数断言阻断。未编译刷机。下次对照 output/COM6-CPU-1743/raw.log，核对同路段 Z18 回位、命中率、两核和退出最大连续块。
+
 2026-12-31 16:45 · 修复构建 7672 的截断告警，statusbar.cpp update_power 局部 info 从 108 扩至 192 字节。check_source 通过，按字体字宽估算放电样例 633/748 像素。待用户增量编译及实机检查，未刷写，验收计数不变。
 
 2026-12-31 14:11 · 电池 P1～P4 代码完成，待实机验收，进度不勾选。Gauge.cpp 由原采集任务积分，正放负充，NVS 分批保存，传感器电池详情增加校准和可用容量学习，状态栏同步。source、operations、gesture、app、theme、track 离线检查通过，独立算例核对 70% 插拔及长断采跳过。未编译、刷机或采集实机日志。下一步核对插拔、校准重启、完整放电学习及页面退出内存。

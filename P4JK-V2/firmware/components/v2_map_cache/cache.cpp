@@ -11,6 +11,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/idf_additions.h"
+#include <algorithm>
 #include <ctime>
 #include <cmath>
 #include <cstring>
@@ -557,11 +558,13 @@ void prefetch(Cache &c,Lane *jobs,int n,Decoder &decoder,uint32_t parent)
     if (c.cancel || !count || count!=c.ready) return;
     const int dx=c.ahead_x,dy=c.ahead_y;
     const bool forward=dx || dy;
+    if (c.cruise && (!forward || !c.look_pixels)) return;
     // Rotated coverage is circular. Select the exposed boundary of each
     // row/column instead of requiring it to touch the bounding square.
     int active=0;
     store::Window window;
     bool local[3]{};
+    int predicted[3]={-1,-1,-1};
     for (int i=0;i<count && active<n && !c.cancel;++i) {
         if (!c.memory.room((active+1)*bytes)) break;
         Tile tile=c.slots[i].tile;
@@ -612,12 +615,45 @@ void prefetch(Cache &c,Lane *jobs,int n,Decoder &decoder,uint32_t parent)
                 if (!err) {
                     trace::Scope put({"map","cache","map_ahead_put"},parent);
                     s.predicted=true;
+                    predicted[i]=count+c.retained;
                     c.slots[count+c.retained++]=s;
                 }
                 else c.memory.drop(s.pixels,bytes);
             }
         }
         l.state=0;
+    }
+    // Finish visible labels first. Only composite into private L1 tiles;
+    // a malformed/aborted label must not leave a partially painted base.
+    if (!c.cruise || delay_labels(c) || c.cancel || c.shutdown) return;
+    for (int i=0;i<count;++i) if (!c.slots[i].complete) return;
+    for (int i=0;i<active && !c.cancel && !c.shutdown;++i) {
+        if (predicted[i]<0 || c.touching || !c.memory.room(bytes)) continue;
+        auto &l=jobs[i];
+        l.label=true;
+        local[i]=c.disk.lookup(window,store::key(c.style,true,l.tile),l.tmp,l.size,parent);
+        if (local[i]) { l.result=ESP_OK; l.state=2; }
+        else if (l.net->handle && !c.cancel) l.submit();
+    }
+    for (int i=0;i<active;++i) {
+        auto &l=jobs[i];
+        if (!l.state) continue;
+        while (l.state!=2) vTaskDelay(1);
+        l.state=0;
+        if (c.cancel || c.shutdown || l.result || predicted[i]<0) continue;
+        auto &base=c.slots[predicted[i]];
+        Slot overlay=base;
+        overlay.pixels=c.memory.take(bytes);
+        if (!overlay.pixels) continue;
+        memcpy(overlay.pixels,base.pixels,bytes);
+        auto *raw=local[i]?nullptr:c.disk.stage(store::key(c.style,true,l.tile),l.tmp,l.size,parent);
+        auto err=decoder.run(overlay,l.tmp,l.size,true);
+        c.disk.accept(raw,!err,parent);
+        if (!err && !c.cancel && !c.shutdown) {
+            c.memory.drop(base.pixels,bytes);
+            overlay.complete=true;
+            base=overlay;
+        } else c.memory.drop(overlay.pixels,bytes);
     }
 }
 
@@ -909,6 +945,33 @@ esp_err_t start(Cache &c,Camera camera,bool force)
     c.prior.fresh=false;
     Tile tiles[limit];
     int n=plan(camera,tiles,c.rotate),hits=0;
+    // Only fill unused space in the existing 5x4 sheet. Append after visible
+    // tiles, never extend a rotated grid or exceed its memory reservation.
+    if (!c.rotate && c.cruise && c.look_pixels>0 && n &&
+        heap_caps_get_free_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)>10u*1024*1024) {
+        int l=tiles[0].left,r=l,u=tiles[0].top,b=u;
+        for (int i=1;i<n;++i) {
+            l=std::min(l,tiles[i].left); r=std::max(r,tiles[i].left);
+            u=std::min(u,tiles[i].top); b=std::max(b,tiles[i].top);
+        }
+        const int dx=c.ahead_x,dy=c.ahead_y,cols=(r-l)/side+1,rows=(b-u)/side+1;
+        const bool extra=(dx && cols<5 && (dx>0?r+side-1024:-l)<c.look_pixels) ||
+                         (dy && rows<4 && (dy>0?b+side-556:-u)<c.look_pixels);
+        const int width=1<<camera.z;
+        if (extra && width>=8) {
+            const int visible=n;
+            for (int i=0;i<visible && n<20;++i) {
+                auto t=tiles[i];
+                if (dx && t.left!=(dx>0?r:l)) continue;
+                if (dy && t.top!=(dy>0?b:u)) continue;
+                t.y+=dy;
+                if (t.y<0 || t.y>=width) continue;
+                t.x=(t.x+dx+width)%width;
+                t.left+=dx*side; t.top+=dy*side;
+                tiles[n++]=t;
+            }
+        }
+    }
     // Partition hits ahead of misses without copying pixel buffers.
     for (int i=0;i<n;++i) {
         int found=-1;
@@ -936,9 +999,12 @@ esp_err_t start(Cache &c,Camera camera,bool force)
     if ((c.ahead_x || c.ahead_y) && n>hits+1) {
         auto rank=[&](const Tile &tile) {
             int x=tile.left+128-512,y=tile.top+128-278;
+            if (!c.rotate && (tile.left>=1024 || tile.left+side<=0 ||
+                              tile.top>=556 || tile.top+side<=0)) return 10000000;
             if (std::abs(x)<=128 && std::abs(y)<=128) return -1;
-            x-=c.ahead_x*160;
-            y-=c.ahead_y*160;
+            const int bias=c.cruise?std::min(192,c.look_pixels):160;
+            x-=c.ahead_x*bias;
+            y-=c.ahead_y*bias;
             return x*x+y*y;
         };
         for (int i=hits+1;i<n;++i) {

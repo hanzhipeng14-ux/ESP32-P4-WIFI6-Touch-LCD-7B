@@ -7,7 +7,11 @@ struct View {
     struct Pan;
     Pan *pan{};
     uint32_t pan_retry{},pan_used{};
-    void pan_frame(Cache &,Camera,bool);
+    void pan_frame(Cache &,Camera,bool,bool,int);
+    static esp_err_t copy_crop(void *,const uint8_t *,int,uint8_t *,int,int,int);
+    uint32_t cruise_tick{},cruise_base{},cruise_hits{},cruise_moves{},cruise_wait{},cruise_cpu{};
+    Camera cruise_last{};
+    void report_cruise(Cache &);
     void drop_pan(Cache &);
     struct Parallel;
     Parallel *parallel{};

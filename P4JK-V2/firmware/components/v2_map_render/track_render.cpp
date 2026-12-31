@@ -120,8 +120,13 @@ struct View::Pan {
     const uint8_t *source{};
     lv_image_dsc_t image{};
     lv_obj_t *layer{};
-    TaskHandle_t tasks[2]{};
-    std::atomic<int> row{},busy{};
+    TaskHandle_t worker{};
+    std::atomic<int> busy{};
+    void *client{};
+    int crop{},dim{};
+    int64_t started{};
+    uint32_t work_us{};
+    bool reported{},ppa_failed{};
     std::atomic<bool> cancel{};
     void stroke(int x,int y,int u,int v,int width,uint32_t rgb)
     {
@@ -167,50 +172,63 @@ struct View::Pan {
             }
         }
     }
-    std::atomic<int> copied{};
     static void work(void *arg)
     {
         auto &p=*static_cast<Pan *>(arg);
         for (;;) {
             ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
-            while (!p.cancel) {
-                int first=p.row.fetch_add(8);
-                if (first>=p.h) break;
-                for (int y=first;y<first+8 && y<p.h;++y)
-                    memcpy(p.pixels+3*y*pitch,p.source+Mosaic::pitch*y,p.w*3);
+            const auto begin_us=esp_timer_get_time();
+            bool copied=false;
+            if (!p.cancel && p.client) {
+                copied=View::copy_crop(p.client,p.source,p.crop,p.pixels,p.w,p.h,max_h)==ESP_OK;
+                p.ppa_failed=!copied;
             }
-            // Both copies must be complete before the last worker draws lines.
-            if (++p.copied==2 && !p.cancel) p.paint_lines();
-            --p.busy;
+            if (!copied) {
+                for (int y=0;y<p.h && !p.cancel;++y)
+                    memcpy(p.pixels+3*y*pitch,p.source+Mosaic::pitch*(p.crop+y),p.w*3);
+            }
+            if (!p.cancel && p.count>=2) p.paint_lines();
+            // Black veil goes above the trail but below live truck lights.
+            if (!p.cancel && p.dim) {
+                uint8_t lut[256];
+                const int gain=255-p.dim*255/100;
+                for (int i=0;i<256;++i) lut[i]=uint8_t((i*gain+127)/255);
+                for (int y=0;y<p.h && !p.cancel;++y) {
+                    auto *line=p.pixels+3*y*pitch;
+                    for (int i=0;i<3*p.w;++i) line[i]=lut[line[i]];
+                }
+            }
+            p.work_us=uint32_t(esp_timer_get_time()-begin_us);
+            p.busy.store(0);
         }
     }
-    bool begin(Cache &c,const View &v)
+    bool begin(Cache &c,const View &v,int direction)
     {
         w=int(v.raster.header.w);
         h=int(v.raster.header.h);
         if (w<1024 || w>pitch || h<556 || v.raster.header.stride!=Mosaic::pitch) return false;
-        int crop=0;
+        crop=0;
         if (h>max_h) {
-            crop=-v.top-(max_h-556)/2;
+            crop=-v.top-(max_h-556)/2+direction*100;
             if (crop<0) crop=0;
             if (crop>h-max_h) crop=h-max_h;
             h=max_h;
         }
         left=v.left; top=v.top+crop; camera=c.camera;
-        source=v.buffer+crop*Mosaic::pitch;
+        source=v.buffer;
+        client=v.software?nullptr:v.accelerator;
+        dim=v.veil_level;
         count=v.dot_count; revision=v.trail_revision;
         const auto options=track::status();
         color=options.color; weight=options.width;
         if (count>capacity || color>=3) return false;
-        memcpy(points,v.dots,count*sizeof(*points));
-        pixels=c.memory.take(bytes);
+        if (count) memcpy(points,v.dots,count*sizeof(*points));
+        if (!pixels) pixels=c.memory.take(bytes);
         if (!pixels) return false;
-        for (int i=0;i<2;++i) {
-            if (xTaskCreatePinnedToCoreWithCaps(work,"rgb_pan",4096,this,1,&tasks[i],
-                    i==0?1:tskNO_AFFINITY,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)!=pdPASS) {
-                tasks[i]=nullptr;
-                return false;
-            }
+        if (!worker && xTaskCreatePinnedToCoreWithCaps(work,"rgb_pan",4096,this,1,&worker,
+                1,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)!=pdPASS) {
+            worker=nullptr;
+            return false;
         }
         image.header.magic=LV_IMAGE_HEADER_MAGIC;
         image.header.cf=LV_COLOR_FORMAT_RGB888;
@@ -218,8 +236,11 @@ struct View::Pan {
         image.header.stride=pitch*3;
         image.data_size=bytes;
         image.data=pixels;
-        busy=2;
-        for (auto task:tasks) xTaskNotifyGive(task);
+        reported=false;
+        ppa_failed=false;
+        started=esp_timer_get_time();
+        busy=1;
+        xTaskNotifyGive(worker);
         return true;
     }
     void hide(View &v)
@@ -228,6 +249,7 @@ struct View::Pan {
         lv_obj_add_flag(layer,LV_OBJ_FLAG_HIDDEN);
         if (v.sheet) lv_obj_remove_flag(v.sheet,LV_OBJ_FLAG_HIDDEN);
         if (v.trail) lv_obj_remove_flag(v.trail,LV_OBJ_FLAG_HIDDEN);
+        if (v.veil && (v.veil_level || v.veil_goal)) lv_obj_remove_flag(v.veil,LV_OBJ_FLAG_HIDDEN);
     }
 };
 
@@ -237,7 +259,7 @@ void View::drop_pan(Cache &c)
     auto &p=*pan;
     p.cancel=true;
     while (p.busy.load()) vTaskDelay(1);
-    for (auto task:p.tasks) if (task) vTaskDeleteWithCaps(task);
+    if (p.worker) vTaskDeleteWithCaps(p.worker);
     p.hide(*this);
     if (p.layer) {
         lv_obj_delete(p.layer);
@@ -252,14 +274,36 @@ void View::drop_pan(Cache &c)
     c.memory.drop(block,sizeof(Pan));
 }
 
-void View::pan_frame(Cache &c,Camera goal,bool dragging)
+void View::report_cruise(Cache &c)
+{
+    if (!cruise_moves) return;
+    const auto now=esp_timer_get_time();
+    trace::point({"map","render","cruise_moves"},now,c.parent,ESP_OK,int(cruise_moves));
+    trace::point({"map","render","cruise_base"},now,c.parent,ESP_OK,int(1000*cruise_base/cruise_moves));
+    trace::point({"map","render","cruise_hit"},now,c.parent,ESP_OK,int(1000*cruise_hits/cruise_moves));
+    trace::point({"map","render","cruise_ready"},now,c.parent,ESP_OK,int(cruise_wait));
+    trace::point({"map","render","cruise_work"},now,c.parent,ESP_OK,int(cruise_cpu));
+    cruise_tick=lv_tick_get();
+    cruise_moves=cruise_base=cruise_hits=cruise_wait=cruise_cpu=0;
+}
+
+void View::pan_frame(Cache &c,Camera goal,bool dragging,bool cruise,int direction)
 {
     const bool eligible=!c.rotate && !bearing && sheet && !using_zoom && c.done && !c.cancel &&
         c.step==Step::Complete && !c.shutdown && c.handoff<0 && c.camera.z==goal.z &&
-        raster.data==buffer && buffer && dots && dot_count>=2;
-    if (pan && (!eligible || pan->revision!=trail_revision ||
+        raster.data==buffer && buffer && veil_level==veil_goal &&
+        (veil_level || (dots && dot_count>=2));
+    const bool moved=cruise && (goal.x!=cruise_last.x || goal.y!=cruise_last.y || goal.z!=cruise_last.z);
+    cruise_last=goal;
+    if (cruise_moves && (!cruise || lv_tick_elaps(cruise_tick)>=5000)) report_cruise(c);
+    if (moved && !c.rotate) {
+        if (!cruise_moves) cruise_tick=lv_tick_get();
+        ++cruise_moves;
+        if (covers(c,goal)) ++cruise_base;
+    }
+    if (pan && (!eligible || pan->dim!=veil_level ||
         heap_caps_get_free_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)<5*1024*1024)) drop_pan(c);
-    if (!eligible || !dragging) {
+    if (!eligible || (!dragging && !cruise)) {
         if (pan && lv_tick_elaps(pan_used)>=500) drop_pan(c);
         else if (pan) pan->hide(*this);
         return;
@@ -272,11 +316,32 @@ void View::pan_frame(Cache &c,Camera goal,bool dragging)
         auto *block=c.memory.take(sizeof(Pan));
         if (!block) return;
         pan=new(block) Pan{};
-        if (!pan->begin(c,*this)) { drop_pan(c); return; }
+        if (!pan->begin(c,*this,cruise?direction:0)) { drop_pan(c); return; }
         pan_retry=0;
     }
     auto &p=*pan;
     if (p.busy.load()) return;
+    if (!p.reported) {
+        p.reported=true;
+        if (cruise) {
+            cruise_cpu+=p.work_us;
+            cruise_wait+=uint32_t(esp_timer_get_time()-p.started);
+        }
+        if (p.ppa_failed) {
+            software=true;
+            trace::point({"map","render","pan_ppa_fail"},esp_timer_get_time(),c.parent,ESP_FAIL,-1);
+        }
+    }
+    if (p.revision!=trail_revision) {
+        // Retire the layer on the LVGL thread before handing its storage back
+        // to CPU1. The live sheet and current trail stay visible while it works.
+        p.hide(*this);
+#if LV_CACHE_DEF_SIZE || LV_IMAGE_HEADER_CACHE_DEF_CNT
+        lv_image_cache_drop(&p.image);
+#endif
+        if (!p.begin(c,*this,cruise?direction:0)) drop_pan(c);
+        return;
+    }
     const int x=p.left+int(std::round(std::remainder(p.camera.x-goal.x,1.)*world(goal.z)));
     const int y=p.top+int(std::round((p.camera.y-goal.y)*world(goal.z)));
     if (x>0 || y>0 || x+p.w<1024 || y+p.h<556) { p.hide(*this); return; }
@@ -289,8 +354,10 @@ void View::pan_frame(Cache &c,Camera goal,bool dragging)
     if (!lv_obj_has_flag(sheet,LV_OBJ_FLAG_HIDDEN)) {
         lv_obj_add_flag(sheet,LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(trail,LV_OBJ_FLAG_HIDDEN);
+        if (p.dim) lv_obj_add_flag(veil,LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(p.layer,LV_OBJ_FLAG_HIDDEN);
     }
+    if (moved) ++cruise_hits;
     lv_obj_set_pos(p.layer,x,y);
 }
 }

@@ -12,6 +12,7 @@
 #include "v2_gesture.hpp"
 #include "navigation.hpp"
 #include "motion.hpp"
+#include "cruise.hpp"
 #include "v2_diagnostics.hpp"
 #include "v2_display_stats.hpp"
 #include "v2_fonts.hpp"
@@ -43,6 +44,8 @@ struct Session {
     Motion motion{};
     uint32_t last_draw{};
     double lead{};
+    uint32_t last_pan{},turn_since{};
+    unsigned easing{};
     float speed{};
     int mode{},heading{-1};
     // Displayed heading eases towards the filtered course over 200 ms.
@@ -180,6 +183,7 @@ esp_err_t show(Session &s,uint32_t parent)
     s.tracking=s.moving=false;
     s.motion={};
     s.lead=0;
+    s.easing=s.last_pan=s.turn_since=0;
     s.mode=0;
     s.heading=-1;
     s.speed=0;
@@ -315,9 +319,14 @@ void animate(Session &s)
         s.fix_state=-1;
     }
     if (s.nav.active || (mode==s.fix_state && !live)) return;
+    const double kmh=speed*3.6;
+    if (!s.moving || heading<0) s.turn_since=0;
     if (s.cache.rotate && s.moving && heading>=0) {
         int delta=(heading-s.view.bearing+540)%360-180;
-        if (std::abs(delta)>=4) {
+        if (std::abs(delta)<4) s.turn_since=0;
+        else if (!s.turn_since) s.turn_since=lv_tick_get();
+        if (std::abs(delta)>=4 && (kmh>=20 || lv_tick_elaps(s.turn_since)>=650)) {
+            s.turn_since=0;
             trace::Scope turn({"map","gps","map_turn"},s.cache.parent);
             s.view.orient(heading%360);
             s.nav.redraw=true;
@@ -345,8 +354,10 @@ void animate(Session &s)
         s.view.mode=live?(s.cache.rotate?"航向跟随":"GPS 跟随"):mode?"上次位置":"北京示例区";
         s.fix_state=mode;
     }
-    const double shift=Motion::distance(next,s.target)*world(next.z);
-    if (changed || shift>=0.9) {
+    next=cruise::follow(s.target,next,fix,s.view.cs,s.view.sn,kmh,changed,live,
+                        s.moving,s.easing,s.last_pan);
+    if (changed || Motion::distance(next,s.target)*world(next.z)>=.9) {
+        s.last_pan=lv_tick_get();
         s.target=next;
         s.nav.redraw=true;
     }
@@ -355,9 +366,11 @@ void animate(Session &s)
     auto &c=s.cache;
     if (s.dirty || !c.count || c.camera.z!=next.z) return;
     const double drift=Motion::distance(s.target,c.camera)*world(next.z);
-    if (drift<1 || s.view.covers(c,s.target)) return;
+    if (s.view.covers(c,s.target)) return;
+    if (drift<1) return;
     if (!c.done && drift<360 && !changed) return;
-    if (!changed && (drift<(s.moving?36:8) || lv_tick_elaps(s.planned)<450)) return;
+    // Once a completed sheet runs out, even a small pan can expose an edge.
+    if (!changed && ((!s.view.sheet && drift<(s.moving?36:8)) || lv_tick_elaps(s.planned)<450)) return;
     refresh(s);
 }
 void tick(lv_timer_t *timer)
@@ -457,6 +470,8 @@ void tick(lv_timer_t *timer)
         } else {
             auto op=trace::begin({"map","cache",early?(zooming?"map_early_zoom":"map_early_pan"):"map_settle"},c.parent);
             c.ahead_x=c.ahead_y=0;
+            c.cruise=!s.nav.active && s.follow && s.mode==2;
+            c.look_pixels=c.cruise && s.moving?cruise::horizon(s.speed*3.6,s.motion.scale,goal.z):0;
             if (!moving && s.follow && (s.forward_x || s.forward_y)) {
                 trace::Scope ahead({"map","gps","map_course_plan"},op.id);
                 c.ahead_x=s.forward_x;
@@ -497,7 +512,8 @@ void tick(lv_timer_t *timer)
         s.nav.redraw=false;
     }
     if (c.rotate && c.done) s.view.compose(c,goal);
-    s.view.pan_frame(c,goal,s.nav.active && s.nav.drag && !s.nav.pinch);
+    const bool cruising=s.follow && !s.nav.active && s.mode==2 && s.moving;
+    s.view.pan_frame(c,goal,s.nav.active && s.nav.drag && !s.nav.pinch,cruising,s.forward_y);
 }
 void retry(lv_event_t *)
 {

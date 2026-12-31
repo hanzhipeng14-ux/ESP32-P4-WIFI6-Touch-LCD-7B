@@ -676,6 +676,12 @@ esp_err_t transfer(void *client,const uint8_t *src,int sw,int sh,int sx,int sy,i
 }
 }
 
+esp_err_t View::copy_crop(void *client,const uint8_t *src,int crop,uint8_t *dst,int w,int h,int rows)
+{
+    return transfer(client,src,Mosaic::pitch/3,4*side,0,crop,w,h,
+                    dst,Mosaic::pitch/3,rows,0,0,1.f);
+}
+
 void View::reserve_canvas(Cache &c)
 {
     if (buffer || c.rotate) return;
@@ -828,8 +834,14 @@ void View::pack(Cache &c)
     }
     raster.header.magic=LV_IMAGE_HEADER_MAGIC;
     raster.header.cf=LV_COLOR_FORMAT_RGB888;
-    raster.header.w=staged?m.width:(left<0?5*side:4*side);
-    raster.header.h=staged?m.height:(top+3*side<556?4*side:3*side);
+    int width=0,height=0;
+    for (int i=0;i<shown;++i) {
+        const auto &t=c.slots[i].tile;
+        if (t.left-left+side>width) width=t.left-left+side;
+        if (t.top-top+side>height) height=t.top-top+side;
+    }
+    raster.header.w=staged?m.width:width;
+    raster.header.h=staged?m.height:height;
     raster.header.stride=stride;
     raster.data_size=canvas_bytes;
     raster.data=buffer;
@@ -1016,6 +1028,7 @@ void View::preview(Cache &c,Camera target)
     const int dy=int(std::round((c.camera.y-target.y)*world(target.z)));
     if (sheet) {
         int x=512+dx+int((left-512)*scale),y=278+dy+int((top-278)*scale);
+        if (scale!=1 && pan) drop_pan(c);
         if (scale_sheet(c,int(scale*256),x,y)) return;
         restore_sheet(c);
         if (lv_image_get_scale_x(sheet)!=int(scale*256)) lv_image_set_scale(sheet,int(scale*256));
@@ -1056,6 +1069,7 @@ void View::reset()
 }
 void View::destroy(Cache &c)
 {
+    report_cruise(c);
     drop_pan(c);
     stop_frames(c);
     map_sources(nullptr,0,nullptr,nullptr,nullptr);

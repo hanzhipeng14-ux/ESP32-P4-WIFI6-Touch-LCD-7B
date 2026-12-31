@@ -43,6 +43,8 @@ NAMES = dict(net_connect="地图建立连接", net_retry1="地图重新连接 1"
              map_tf_sync="同步文件", map_tf_queue="待写占用", map_tf_count="队列数量采样",
              map_tf_peak="待写峰值", map_tf_khz="TF 协商频率", map_tf_pause="写卡让出",
              map_tf_drop="清退未写缓存", map_tf_skip="内存保护跳过",
+             cruise_moves="北向巡航视口移动次数", cruise_base="底图画布覆盖率", cruise_hit="预绘合成层命中率",
+             cruise_ready="预绘提交至可用累计", cruise_work="CPU1 预绘累计耗时", pan_ppa_fail="预绘硬件裁剪回退",
              map_peak="地图缓冲峰值", map_left="地图缓冲未归还",
              map_direction="设置地图方向", map_cfg_read="异步读取地图配置", map_dir_read="读取地图方向", map_course_up="保存航向向上",
              map_north_up="保存北向上", map_dir_low="内存不足回退北向上", map_turn="按航向旋转地图",
@@ -138,7 +140,7 @@ NAMES.update(wifi_auto="自动连接已保存网络", wifi_saved="手动连接�
              trk_retry="上传退避", trk_alloc="同步缓冲申请失败")
 TRACK_COUNTS = ("trk_pending","trk_checked","trk_missing","trk_online","trk_post","trk_repair",
                 "trk_point","trk_gap","trk_read","trk_sync","trk_sync_fail")
-MEASURED = TRACK_COUNTS + ("trk_draw","trk_retry","trk_alloc","road_reset","road_cpu","road_z","road_dsi","wifi_candidate","sta_leave","phase_lost","sta_no_ap","sta_other","sta_down","sta_ip_err","sta_no_ip","net_pool","net_available","cva_blend","map_peak","net_lane1","net_lane2","net_lane3",
+MEASURED = TRACK_COUNTS + ("cruise_moves","cruise_base","cruise_hit","cruise_ready","cruise_work","trk_draw","trk_retry","trk_alloc","road_reset","road_cpu","road_z","road_dsi","wifi_candidate","sta_leave","phase_lost","sta_no_ap","sta_other","sta_down","sta_ip_err","sta_no_ip","net_pool","net_available","cva_blend","map_peak","net_lane1","net_lane2","net_lane3",
             "map_l1","map_needed","map_l2_hit","map_tf_read","map_tf_batch","map_tf_khz",
             "map_tf_queue","map_tf_count","map_tf_peak")
 
@@ -220,6 +222,12 @@ class History:
 
 def result_label(row):
     action=row["action"]
+    if action in ("cruise_base","cruise_hit"):
+        return f"{row['remaining']/10:.1f}%"
+    if action in ("cruise_ready","cruise_work"):
+        return f"{row['remaining']/1000:.1f} ms"
+    if action=="cruise_moves":
+        return f"{row['remaining']} 次"
     if action=="wifi_candidate":
         return f"信号排名第 {row['remaining']} 个"
     if action=="trk_draw" and not row["result"]:
