@@ -38,7 +38,17 @@ bool Mosaic::copy(const Slot &s)
     const int x=s.tile.left-left,y=s.tile.top-top;
     if (x<0 || y<0 || x+side>width || y+side>height || x%side || y%side) return false;
     auto start=esp_timer_get_time();
-    for (int row=0;row<side;++row)
+    bool copied=false;
+    if (client && blit && !published) {
+        const auto err=blit(client,s.pixels,dst,x,y);
+        copied=err==ESP_OK;
+        if (!copied) {
+            client=nullptr;
+            trace::Scope fail({"map","render","map_ppa_fail"},s.parent);
+            fail.result=err;
+        }
+    }
+    if (!copied) for (int row=0;row<side;++row)
         memcpy(dst+(row+y)*pitch+x*3,s.pixels+row*side*3,side*3);
     elapsed.fetch_add(uint32_t(esp_timer_get_time()-start));
     return true;

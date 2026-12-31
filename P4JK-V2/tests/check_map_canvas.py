@@ -35,6 +35,46 @@ class Canvas(unittest.TestCase):
                 strips = 1024*(top+556-bottom)+(bottom-top)*(left+1024-right)
                 self.assertEqual(strips+(right-left)*(bottom-top),1024*556)
 
+    def test_pinch_range_and_hysteresis(self):
+        def level(base, z, ratio):
+            while z < 18 and ratio >= 1.4 * 1.55**(z-base):
+                z += 1
+            while z > 3 and ratio <= .71 * 1.55**(z-base):
+                z -= 1
+            return z
+        self.assertEqual(level(13,13,8.2),18)
+        self.assertEqual(level(18,18,.12),13)
+        self.assertEqual(level(13,14,1.38),14)
+        self.assertEqual(level(13,18,1),13)
+        self.assertEqual(level(4,4,.05),3)
+        nav=(ROOT/'v2_map_app/navigation.hpp').read_text('utf8')
+        self.assertIn("while (z<18 && ratio>=1.40",nav)
+        self.assertIn("while (z>3 && ratio<=0.71",nav)
+
+    def test_rotated_rgb_stripes(self):
+        import math
+        rows=[y for start in range(0,604,8) for y in range(start,min(start+8,604))]
+        self.assertEqual(rows,list(range(604)))
+        for deg in range(360):
+            cs,sn=math.cos(math.radians(deg)),math.sin(math.radians(deg))
+            a,b=round(cs*65536),round(sn*65536)
+            for x in [-536,0,535]:
+                for y in [-302,0,301]:
+                    u,v=(x*a-y*b)/65536,(y*a+x*b)/65536
+                    self.assertLess(abs(u-(x*cs-y*sn)),.007)
+                    self.assertLess(abs(v-(y*cs+x*sn)),.007)
+                    self.assertLess(math.hypot(u,v)+1,620)
+
+    def test_parallel_lifetime(self):
+        source=(ROOT/'v2_map_render/parallel.cpp').read_text('utf8')
+        worker=source.split("void paint(",1)[1].split("bool begin(",1)[0]
+        self.assertNotIn("lv_",worker)
+        self.assertIn("row.fetch_add(8)",worker)
+        self.assertLess(source.index("while (p.busy.load())"),source.index("vTaskDeleteWithCaps(task)"))
+        self.assertLess(source.index("vTaskDeleteWithCaps(task)"),source.index("drop(p.front"))
+        self.assertIn("drop(p.back",source)
+        self.assertIn("tskNO_AFFINITY",source)
+
     def test_handoff(self):
         cache = (ROOT/"v2_map_cache/cache.cpp").read_text("utf8")
         render = (ROOT/"v2_map_render/render.cpp").read_text("utf8")

@@ -255,6 +255,7 @@ void View::highlight(Style style)
 }
 void View::switch_layer(Cache &c,Style style)
 {
+    stop_frames(c);
     // Coordinator is idle. Detach all LVGL descriptors before force-dropping the old tiles.
     hide_prior(c);
     restore_sheet(c);
@@ -664,13 +665,33 @@ void View::trim(Cache &c)
     c.memory.drop(spare,canvas_bytes);
 }
 
+void View::init_accelerator(Cache &c)
+{
+    if (!accelerator && !software) {
+        trace::Scope t({"map","render","map_ppa"},c.parent);
+        ppa_client_config_t cfg{};
+        cfg.oper_type=PPA_OPERATION_SRM;
+        cfg.data_burst_length=PPA_DATA_BURST_LENGTH_64;
+        ppa_client_handle_t client{};
+        t.result=ppa_register_client(&cfg,&client);
+        accelerator=client;
+        software=t.result!=ESP_OK;
+    }
+}
+
 void View::stage(Cache &c)
 {
     auto &m=c.mosaic;
     m.dst=nullptr;
+    m.client=nullptr;
     if (c.rotate || !c.done) return;
     if (!buffer) reserve_canvas(c);
     if (!buffer) return;
+    init_accelerator(c);
+    m.client=software?nullptr:accelerator;
+    m.blit=[](void *client,const uint8_t *src,uint8_t *dst,int x,int y) {
+        return transfer(client,src,side,side,0,0,side,side,dst,stride/3,4*side,x,y,1.f);
+    };
     if (!prior || history.data!=buffer) {
         trim(c);
         m.dst=buffer;
@@ -712,16 +733,7 @@ void View::pack(Cache &c)
             buffer=c.memory.take(canvas_bytes);
             if (!buffer) { fallback=true; retry.result=ESP_ERR_NO_MEM; return; }
         }
-        if (!accelerator && !software) {
-            trace::Scope t({"map","render","map_ppa"},c.parent);
-            ppa_client_config_t cfg{};
-            cfg.oper_type=PPA_OPERATION_SRM;
-            cfg.data_burst_length=PPA_DATA_BURST_LENGTH_64;
-            ppa_client_handle_t client{};
-            t.result=ppa_register_client(&cfg,&client);
-            accelerator=client;
-            software=t.result!=ESP_OK;
-        }
+        init_accelerator(c);
         left=top=0;
         for (int i=0;i<shown;++i) {
             auto &t=c.slots[i].tile;
@@ -860,6 +872,8 @@ void View::show_prior(Cache &c,Camera target)
 }
 void View::prepare(Cache &c,Camera target)
 {
+    if (parallel && heap_caps_get_free_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)<9*1024*1024)
+        stop_frames(c);
     restore_sheet(c);
     auto &p=c.prior;
     if (sheet && !c.rotate && !c.bypass && c.camera.z==target.z &&
@@ -905,13 +919,14 @@ void View::restore_sheet(Cache &c)
 }
 bool View::scale_sheet(Cache &c,int scale,int x,int y)
 {
-    if (!c.done || !accelerator || software || (scale!=128 && scale!=512)) return false;
+    if (!c.done || !accelerator || software || (scale!=64 && scale!=128 && scale!=512 && scale!=1024)) return false;
     int sx=0,sy=0,w=raster.header.w,h=raster.header.h;
-    if (scale==512) {
-        // Crop before 2x scaling. Never allocate a 2x copy of the full sheet.
-        sx=x<0?-x/2:0;
-        sy=y<0?-y/2:0;
-        w=512; h=278;
+    if (scale>=512) {
+        // Crop before DMA scaling. Both 2x and 4x fit one viewport.
+        const int factor=scale/256;
+        sx=x<0?-x/factor:0;
+        sy=y<0?-y/factor:0;
+        w=1024/factor; h=556/factor;
         if (x>0 || y>0 || sx+w>int(raster.header.w) || sy+h>int(raster.header.h)) return false;
         x=y=0;
     }
@@ -951,6 +966,8 @@ void View::preview(Cache &c,Camera target)
     place(target);
     if (prior) show_prior(c,target);
     const double scale=double(world(target.z))/world(c.camera.z);
+    // Retain the last safe preview instead of overflowing LVGL transforms.
+    if (scale>8 || scale<0.125) return;
     const int dx=int(std::round(std::remainder(c.camera.x-target.x,1.0)*world(target.z)));
     const int dy=int(std::round((c.camera.y-target.y)*world(target.z)));
     if (sheet) {
@@ -980,6 +997,7 @@ void View::remove_tiles()
 }
 void View::reset()
 {
+    detach_frame();
     remove_tiles();
     if (sheet) {
         lv_obj_delete(sheet);
@@ -994,10 +1012,12 @@ void View::reset()
 }
 void View::destroy(Cache &c)
 {
+    stop_frames(c);
     map_sources(nullptr,0,nullptr,nullptr,nullptr);
     hide_prior(c);
     restore_sheet(c);
     reset();
+    c.mosaic.client=nullptr;
     if (accelerator) {
         trace::Scope stop({"map","render","map_ppa_free"},c.parent);
         stop.result=ppa_unregister_client(static_cast<ppa_client_handle_t>(accelerator));

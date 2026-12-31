@@ -2,10 +2,12 @@
 #include "map_core.hpp"
 #include "v2_trace.hpp"
 #include <cmath>
+#include "esp_timer.h"
 
 namespace v2::maps {
 struct Navigation {
     Camera preview{};
+    uint32_t zoom_changed{};
     trace::Operation action{};
     int ax{},ay{},distance{};
     bool active{},blocked{},pinch{},drag{},redraw{},lifting{};
@@ -64,9 +66,12 @@ struct Navigation {
                 return false;
             }
             int z=preview.z;
-            if (span*100>=distance*140 && target.z<18) z=target.z+1;
-            else if (span*100<=distance*71 && target.z>3) z=target.z-1;
-            else if (span*100>=distance*85 && span*100<=distance*118) z=target.z;
+            // Measure against the original span, even if several thresholds
+            // were crossed between touch samples. Add hysteresis at each step.
+            double ratio=double(span>0?span:1)/distance;
+            while (z<18 && ratio>=1.40*std::pow(1.55,z-target.z)) ++z;
+            while (z>3 && ratio<=0.71*std::pow(1.55,z-target.z)) --z;
+            if (z!=preview.z) zoom_changed=uint32_t(esp_timer_get_time()/1000);
             preview=move(target,ax,ay,x,y,z);
         } else {
             if (pinch) { lifting=true; return false; }

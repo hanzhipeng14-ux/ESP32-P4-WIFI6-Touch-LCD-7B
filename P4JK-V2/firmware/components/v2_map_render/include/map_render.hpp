@@ -4,6 +4,12 @@
 namespace v2::track { struct Dot; }
 namespace v2::maps {
 struct View {
+    struct Parallel;
+    Parallel *parallel{};
+    bool parallel_failed{};
+    void compose(Cache &,Camera);
+    void detach_frame();
+    void stop_frames(Cache &);
     lv_obj_t *page{},*info{};
     lv_image_dsc_t images[limit]{};
     lv_obj_t *marker{},*trail{};
@@ -69,6 +75,7 @@ struct View {
     void restore_sheet(Cache &);
     lv_image_dsc_t raster{};
     uint8_t *buffer{},*spare{};
+    void init_accelerator(Cache &);
     void stage(Cache &);
     void trim(Cache &);
     int packed{},left{},top{};

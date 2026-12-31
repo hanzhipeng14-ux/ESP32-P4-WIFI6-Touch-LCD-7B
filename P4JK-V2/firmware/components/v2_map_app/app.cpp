@@ -386,6 +386,7 @@ void tick(lv_timer_t *timer)
         (s.cache.step==Step::Memory || s.view.failed)) {
         trace::Scope low({"map","render","map_dir_low"},s.cache.parent);
         low.result=ESP_ERR_NO_MEM;
+        s.view.stop_frames(s.cache);
         s.cache.rotate=false;
         s.view.reserve_canvas(s.cache);
         s.view.orient(0);
@@ -413,6 +414,12 @@ void tick(lv_timer_t *timer)
     bool zooming=goal.z!=from.z;
     bool early=moving && (zooming || ((std::abs(dx)>=64 || std::abs(dy)>=64) &&
                                       lv_tick_elaps(s.planned)>=150));
+    if (s.nav.pinch && zooming) {
+        // Stop scheduling old tiles immediately, but let a continuous pinch
+        // settle before spending bandwidth on an intermediate level.
+        if (!c.done) { c.cancel=true; s.dirty=true; }
+        if (uint32_t(esp_timer_get_time()/1000)-s.nav.zoom_changed<160) early=false;
+    }
     bool settle=!s.nav.active && s.dirty && lv_tick_elaps(s.changed)>=120;
     // One latest goal, no queue. Preserve an overlapping download for a bounded
     // interval. Identical north-up grids can complete without any replacement.
@@ -486,6 +493,7 @@ void tick(lv_timer_t *timer)
         s.view.preview(s.cache,s.nav.active?s.nav.preview:s.target);
         s.nav.redraw=false;
     }
+    if (c.rotate && c.done) s.view.compose(c,goal);
 }
 void retry(lv_event_t *)
 {

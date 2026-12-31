@@ -25,6 +25,9 @@ enum class Link { Idle, Downloading, Connecting, Offline, Clock, Retry, Low, Clo
 struct Mosaic {
     static constexpr int pitch=5*side*3;
     static constexpr size_t bytes=pitch*4*side;
+    // Blocking hardware copy, borrowed only for this batch.
+    void *client{};
+    esp_err_t (*blit)(void *,const uint8_t *,uint8_t *,int,int){};
     uint8_t *dst{};
     int left{},top{},width{},height{},filled{};
     std::atomic<bool> published{};
