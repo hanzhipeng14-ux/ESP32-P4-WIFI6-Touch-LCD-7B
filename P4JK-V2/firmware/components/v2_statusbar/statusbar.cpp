@@ -124,8 +124,12 @@ void update_power(uint32_t now)
             const int mv=power.millivolts,ma=power.milliamps;
             const int mw=int((int64_t(mv)*(ma<0?-ma:ma)+500)/1000);
             const char *state=flow<0?LV_SYMBOL_CHARGE " IN":flow>0?"OUT":"IDLE";
-            std::snprintf(info,sizeof info,"INA226    %s    %d%%    |    %d.%03d V    |    %+d mA    |    %d.%03d W",
-                          state,level,mv/1000,mv%1000,ma,mw/1000,mw%1000);
+            char health[16]="--",eta[20]="--";
+            if (power.health>=0) std::snprintf(health,sizeof health,"%d.%d%%",power.health/10,power.health%10);
+            if (power.minutes>=0) std::snprintf(eta,sizeof eta,"%dh%02dm",power.minutes/60,power.minutes%60);
+            std::snprintf(info,sizeof info,"%s  %d%%  %d mAh   |   %d.%03d V   %+d mA   %d.%03d W   |   %s   SOH %s   %d.%d cyc",
+                          state,level,power.remaining,mv/1000,mv%1000,ma,mw/1000,mw%1000,eta,health,
+                          power.cycles10/10,power.cycles10%10);
         }
 #endif
         set(ui.details,info);

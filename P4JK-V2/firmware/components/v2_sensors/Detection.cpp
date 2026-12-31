@@ -17,6 +17,7 @@
 #include <atomic>
 
 namespace v2::sensors {
+void integrate(const Values &,int64_t);
 static bool ensure_worker(uint32_t parent);
 namespace {
 constexpr uart_port_t port=UART_NUM_1;
@@ -28,39 +29,9 @@ std::atomic<bool> running{}, wanted{};
 // Only the worker touches these handles. Keep failed cleanup retryable.
 Battery meter;
 std::atomic<bool> watching{};
-Gauge reading{};
-float charge=-1;
-// Positive shunt current assumed from battery to load. Verify polarity on board.
-constexpr int discharge_sign=1;
-float estimate(float volts)
-{
-    constexpr float curve[]={3.20f,3.55f,3.65f,3.70f,3.74f,3.78f,3.82f,3.88f,3.96f,4.08f,4.20f};
-    if (volts<=curve[0]) return 0;
-    for (int i=1;i<=10;++i) if (volts<=curve[i])
-        return 10*(i-1)+10*(volts-curve[i-1])/(curve[i]-curve[i-1]);
-    return 100;
-}
-void integrate(const Values &v,int64_t ms)
-{
-    Gauge next{};
-    if (v.volts>=2.5f && v.volts<=4.35f && std::isfinite(v.amps)) {
-        const float a=v.amps*discharge_sign;
-        const float voltage_soc=estimate(v.volts);
-        const auto elapsed=ms-reading.stamp;
-        if (charge<0 || !reading.stamp || elapsed>60000) charge=voltage_soc;
-        else if (elapsed>0 && elapsed<=3000) {
-            charge-=a*float(elapsed)/(2.55f*36000.f);
-            if (std::abs(a)<0.03f) charge+=(voltage_soc-charge)*float(elapsed)/120000.f;
-        }
-        charge=std::fmax(0.f,std::fmin(100.f,charge));
-        next={int(charge+0.5f),int(std::lround(v.volts*1000)),int(std::lround(a*1000)),ms};
-    }
-    portENTER_CRITICAL(&mux);
-    reading=next;
-    portEXIT_CRITICAL(&mux);
-}
 bool installed;
 std::atomic<bool> gps_only{true},recording{};
+
 
 esp_err_t start_uart(int baud)
 {
@@ -386,14 +357,6 @@ bool watch_power(bool enable)
 {
     watching=enable;
     return !enable || running.load() || ensure_worker(0);
-}
-Gauge gauge()
-{
-    portENTER_CRITICAL(&mux);
-    auto value=reading;
-    portEXIT_CRITICAL(&mux);
-    if (now()-value.stamp>3000) value.percent=-1;
-    return value;
 }
 bool track_gps(bool enable)
 {

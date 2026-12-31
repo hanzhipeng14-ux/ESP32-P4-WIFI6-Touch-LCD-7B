@@ -1,10 +1,15 @@
 // Shared settings navigation and Painter live in tf_page.cpp.
 namespace sense=sensors;
 constexpr uint32_t mint=0x72ffc0, sky=0x70d4ff;
-enum class Panel { Both, Power, GPS, Signals };
+enum class Panel { Both, Power, GPS, Signals, Gauge };
 struct SensorView {
     sense::Detection d{};
     Panel panel{};
+    sense::Gauge gauge{};
+    int target=50;
+    sense::Calibration confirm{};
+    uint32_t confirm_at{};
+    bool queued{},rejected{};
     uint32_t tick{}, last_sample{};
     uint16_t mv[32]{};
     unsigned used{}, group{};
@@ -67,6 +72,10 @@ void sensor_poll()
     v.tick=lv_tick_get();
 #ifndef P4_SIM
     sense::detect_read(v.d);
+    v.gauge=sense::gauge();
+    if (v.gauge.result || v.gauge.save_error) v.queued=false;
+    if (v.confirm!=sense::Calibration::None && lv_tick_elaps(v.confirm_at)>8000)
+        v.confirm=sense::Calibration::None;
     if (v.d.power.state!=sense::State::Valid) { if (!recent_power(v.d)) v.used=0; }
     else if (v.last_sample!=v.d.samples) {
         v.last_sample=v.d.samples;
@@ -77,13 +86,45 @@ void sensor_poll()
         v.mv[v.used++]=uint16_t(v.d.power.values.volts*1000+0.5f);
     }
 #endif
-    lv_area_t area{247+content_dx,top+16,1010+content_dx,top+444};
+    lv_area_t area{247+content_dx,top+16,1010+content_dx,top+int(v.panel==Panel::Gauge?500:444)};
     lv_obj_invalidate_area(page,&area);
 }
 void sensor_click(int x,int y)
 {
     auto &v=*sensor_view;
-    if (x>=250 && x<1008 && y>=76 && y<438 && v.panel==Panel::Both) {
+    using Action=sense::Calibration;
+    if (v.panel==Panel::Power && x>=745 && x<859 && y>=17 && y<64) {
+        v.panel=Panel::Gauge;
+        v.target=v.gauge.percent>=0?v.gauge.percent:50;
+        v.confirm=Action::None;
+        v.rejected=false;
+    } else if (v.panel==Panel::Gauge) {
+        trace::Scope op({"system","sensors","sensor_tab"});
+        if (x>=875 && x<1008 && y>=450 && y<510) v.panel=Panel::Power;
+        else if (x>=740 && x<1000 && y>=134 && y<182) {
+            constexpr int steps[]={-10,-1,1,10};
+            v.target+=steps[(x-740)/65];
+            if (v.target<0) v.target=0;
+            if (v.target>100) v.target=100;
+            v.confirm=Action::None;
+        } else if (x>=740 && x<1000 && y>=190 && y<402 && (y-190)%53<46) {
+            constexpr Action actions[]={Action::Percent,Action::Full,Action::Zero,Action::Defaults};
+            const auto which=actions[(y-190)/53];
+            v.rejected=false;
+            if (v.confirm!=which || lv_tick_elaps(v.confirm_at)>8000) {
+                v.confirm=which; v.confirm_at=lv_tick_get();
+            } else {
+#ifndef P4_SIM
+                v.queued=sense::calibrate(which,v.target);
+                v.rejected=!v.queued;
+                if (v.queued) v.gauge.result=0;
+#else
+                v.rejected=true;
+#endif
+                v.confirm=Action::None;
+            }
+        } else return;
+    } else if (x>=250 && x<1008 && y>=76 && y<438 && v.panel==Panel::Both) {
         trace::Scope op({"system","sensors","sensor_info"});
         v.panel=x<629 ? Panel::Power : Panel::GPS;
     } else if (v.panel==Panel::Signals && x>=870 && x<1008 && y>=138 && y<185 && v.d.fix.points>7) {
@@ -190,6 +231,46 @@ void paint_sensor(Painter &p)
     if (v.panel==Panel::GPS || v.panel==Panel::Signals) {
         p.rect(745,17,114,47,12,0x172b49,0x365071);
         p.button(766,30,v.panel==Panel::Signals?"定位详情":"卫星信号",sky);
+    }
+    if (v.panel==Panel::Power) {
+        p.rect(745,17,114,47,12,0x172b49,0x365071);
+        p.button(762,30,"电量校准",mint);
+    }
+    if (v.panel==Panel::Gauge) {
+        const auto &b=v.gauge;
+        const bool valid=b.percent>=0;
+        p.rect(250,76,758,362,16,0x0d403b,0x385676,0x0c1c34);
+        p.section(270,92,"电池管理");
+        p.text(412,96,valid?v.fmt("%d%%   %d mAh",b.percent,b.remaining):"等待采集",mint);
+        row(p,272,143,"设计容量","2550 mAh");
+        row(p,272,178,"满充容量",b.full?v.fmt("%d mAh",b.full):"学习中");
+        row(p,272,213,"健康度",b.health>=0?v.fmt("%d.%d%%",b.health/10,b.health%10):"学习中");
+        row(p,272,248,"等效循环",v.fmt("%d.%d",b.cycles10/10,b.cycles10%10));
+        row(p,272,283,"预计续航",valid && b.minutes>=0?v.fmt("%d h %02d min",b.minutes/60,b.minutes%60):"--");
+        row(p,272,318,"校准电流",valid?v.fmt("%+d mA",b.milliamps):"--");
+        row(p,272,353,"零点偏移",valid?v.fmt("%+d mA",b.zero):"--");
+        p.text(272,393,b.learning?"正在学习放电容量":"正数放电，负数充电",muted);
+        p.text(754,96,v.fmt("设定电量   %d%%",v.target),mint);
+        const char *steps[]={"-10","-1","+1","+10"};
+        const char *actions[]={"设定电量","满电校准","电流零点校准","恢复默认参数"};
+        for (int i=0;i<4;++i) {
+            p.rect(740+65*i,134,61,48,10,0x234664,0x4177a0);
+            p.button(751+65*i,147,steps[i]);
+            const bool pending=int(v.confirm)==i+1;
+            p.rect(740,190+i*53,260,46,10,pending?0x82421c:0x183655,0x4177a0);
+            p.button(773,202+i*53,pending?"再次点击确认":actions[i],pending?0xffdc94:white);
+        }
+        using A=sense::Calibration;
+        const char *hint=v.confirm==A::Zero?"确认电池支路无电流，稳定至少 5 秒":
+            v.confirm==A::Full?"仅在确认已充满时操作":
+            v.confirm==A::Defaults?"清除校准和学习容量，保留累计循环":
+            v.confirm==A::Percent?"请核对设定的百分比":
+            b.save_error?"存储异常，请检查 NVS":v.rejected?"请求未提交，请重试":
+            v.queued?"等待采样":b.result==-2?"零点不稳定或电流过大":
+            b.result<0?"采样异常，未校准":b.result>0?"校准已保存":"校准仅影响电量估算";
+        p.text(258,466,hint,b.save_error?0xffab65:mint);
+        p.button(894,466,"返回详情",aqua);
+        return;
     }
     const char *volt=v.value(display,d.last_volts,"%.3f V");
     const char *amp=v.value(display,d.last_amps*1000.0,"%+.2f mA");
@@ -312,7 +393,7 @@ void paint_sensor(Painter &p)
         row(p,655,349,"报文 / 丢弃",v.fmt("%u / %u",d.frames,d.rejected));
         row(p,655,388,"错误码",v.fmt("0x%X",unsigned(d.gps_error)));
     }
-    p.hint(265,469,power ? (d.recovered?v.fmt("重试恢复 %u 次",d.recovered):"电流正负方向待校准") : "仅接收，TX 30 未启用");
+    p.hint(265,469,power ? (d.recovered?v.fmt("重试恢复 %u 次",d.recovered):"正数放电，负数充电") : "仅接收，TX 30 未启用");
     if (power && (ok || d.stage==sense::InaStage::Mode))
         p.text(504,467,v.fmt("配置寄存器 0x%04X",unsigned(d.config)),muted);
     p.button(766,467,power?"卫星定位":"供电电池",accent);

@@ -32,9 +32,14 @@ Position position();
 Position navigation(Snapshot &out,int64_t &segment);
 // One foreground consumer plus an independent recording lease.
 bool track_gps(bool enable);
+enum class Calibration { None, Percent, Full, Zero, Defaults };
+bool calibrate(Calibration,int percent);
 struct Gauge {
     int percent=-1, millivolts{}, milliamps{};
     int64_t stamp{};
+    int remaining{}, full{}, minutes=-1, health=-1, cycles10{}, zero{};
+    bool learning{}, save_error{};
+    int result{};
 };
 bool watch_power(bool enable);
 Gauge gauge();
