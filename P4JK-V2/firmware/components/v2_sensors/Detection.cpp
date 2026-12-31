@@ -11,6 +11,7 @@
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
 #include <new>
+#include <cmath>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <atomic>
@@ -26,6 +27,38 @@ Detection *latest;
 std::atomic<bool> running{}, wanted{};
 // Only the worker touches these handles. Keep failed cleanup retryable.
 Battery meter;
+std::atomic<bool> watching{};
+Gauge reading{};
+float charge=-1;
+// Positive shunt current assumed from battery to load. Verify polarity on board.
+constexpr int discharge_sign=1;
+float estimate(float volts)
+{
+    constexpr float curve[]={3.20f,3.55f,3.65f,3.70f,3.74f,3.78f,3.82f,3.88f,3.96f,4.08f,4.20f};
+    if (volts<=curve[0]) return 0;
+    for (int i=1;i<=10;++i) if (volts<=curve[i])
+        return 10*(i-1)+10*(volts-curve[i-1])/(curve[i]-curve[i-1]);
+    return 100;
+}
+void integrate(const Values &v,int64_t ms)
+{
+    Gauge next{};
+    if (v.volts>=2.5f && v.volts<=4.35f && std::isfinite(v.amps)) {
+        const float a=v.amps*discharge_sign;
+        const float voltage_soc=estimate(v.volts);
+        const auto elapsed=ms-reading.stamp;
+        if (charge<0 || !reading.stamp || elapsed>60000) charge=voltage_soc;
+        else if (elapsed>0 && elapsed<=3000) {
+            charge-=a*float(elapsed)/(2.55f*36000.f);
+            if (std::abs(a)<0.03f) charge+=(voltage_soc-charge)*float(elapsed)/120000.f;
+        }
+        charge=std::fmax(0.f,std::fmin(100.f,charge));
+        next={int(charge+0.5f),int(std::lround(v.volts*1000)),int(std::lround(a*1000)),ms};
+    }
+    portENTER_CRITICAL(&mux);
+    reading=next;
+    portEXIT_CRITICAL(&mux);
+}
 bool installed;
 std::atomic<bool> gps_only{true},recording{};
 
@@ -90,9 +123,10 @@ bool persist(Coordinates &point,bool write,uint32_t parent)
 void worker(void *context)
 {
     auto session=trace::begin({"system","sensors","sensor_session"},uint32_t(reinterpret_cast<uintptr_t>(context)));
+    const bool gps_session=wanted || recording;
     Navigation filter{};
     Position pos=position();
-    if (!pos.known) pos.known=persist(pos.last,false,session.id);
+    if (gps_session && !pos.known) pos.known=persist(pos.last,false,session.id);
     Coordinates saved=pos.last;
     bool stored=pos.known;
     int64_t attempt=-60000;
@@ -103,8 +137,8 @@ void worker(void *context)
     bool active=false;
     auto prior=cleanup();
     if (prior==ESP_OK) {
-        if (wanted && !gps_only) bind(battery,local[battery-1],bat);
-        bind(gps,local[gps-1],nav);
+        if (watching || (wanted && !gps_only)) bind(battery,local[battery-1],bat);
+        if (gps_session) bind(gps,local[gps-1],nav);
     }
     d.power_error=bat.generation?ESP_OK:ESP_ERR_INVALID_STATE;
     d.baud=rates[rate];
@@ -122,11 +156,12 @@ void worker(void *context)
     InaStage previous_stage=InaStage::None;
     int last_status=-1;
     unsigned seen=0, retry=0;
-    while (wanted.load() || recording.load()) {
-        if (wanted && !gps_only && !bat.generation) {
+    while (wanted.load() || recording.load() || watching.load()) {
+        if (gps_session!=bool(wanted || recording)) break;
+        if ((watching || (wanted && !gps_only)) && !bat.generation) {
             bind(battery,local[battery-1],bat);
             retry=0;
-        } else if ((!wanted || gps_only) && bat.generation) {
+        } else if (!watching && (!wanted || gps_only) && bat.generation) {
             stop(bat);
             bat={};
             meter.close();
@@ -148,6 +183,7 @@ void worker(void *context)
                 retry=0;
                 d.failed_cycles=0;
                 d.power_error=ESP_OK;
+                integrate(v,ms);
                 publish(bat,ms,Volts|Amps|Watts,v);
             } else {
                 ++d.failed_attempts;
@@ -158,6 +194,7 @@ void worker(void *context)
                     retry=0;
                     if (d.failed_cycles<2) ++d.failed_cycles;
                     d.power_error=error;
+                    integrate(Values{},ms);
                     fail(bat,ms,State::Fault);
                 }
             }
@@ -182,6 +219,7 @@ void worker(void *context)
                 }
             }
         }
+        if (!gps_session) { vTaskDelay(pdMS_TO_TICKS(retry?10:100)); continue; }
         ms=now();
         if (active) {
             uint8_t bytes[256];
@@ -289,7 +327,7 @@ void worker(void *context)
     trace::finish(session,end);
     running.store(false);
     // An owner may have joined while the previous UART was shutting down.
-    if (wanted || recording) ensure_worker(0);
+    if (wanted || recording || watching) ensure_worker(0);
     vTaskDelete(nullptr);
 }
 }
@@ -343,6 +381,19 @@ bool detect_open(uint32_t parent,bool only_position)
     if (ensure_worker(parent)) return true;
     wanted=false;
     return false;
+}
+bool watch_power(bool enable)
+{
+    watching=enable;
+    return !enable || running.load() || ensure_worker(0);
+}
+Gauge gauge()
+{
+    portENTER_CRITICAL(&mux);
+    auto value=reading;
+    portEXIT_CRITICAL(&mux);
+    if (now()-value.stamp>3000) value.percent=-1;
+    return value;
 }
 bool track_gps(bool enable)
 {

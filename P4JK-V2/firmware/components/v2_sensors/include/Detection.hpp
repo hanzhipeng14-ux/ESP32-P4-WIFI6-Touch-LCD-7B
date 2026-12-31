@@ -32,6 +32,12 @@ Position position();
 Position navigation(Snapshot &out,int64_t &segment);
 // One foreground consumer plus an independent recording lease.
 bool track_gps(bool enable);
+struct Gauge {
+    int percent=-1, millivolts{}, milliamps{};
+    int64_t stamp{};
+};
+bool watch_power(bool enable);
+Gauge gauge();
 bool detect_open(uint32_t parent,bool gps_only=false);
 void detect_close();
 void detect_read(Detection &out);

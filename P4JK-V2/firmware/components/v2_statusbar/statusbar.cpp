@@ -1,5 +1,8 @@
 #include "v2_statusbar.hpp"
 #include "v2_storage.hpp"
+#ifndef P4_SIM
+#include "Detection.hpp"
+#endif
 #include <cstdio>
 #include <cstring>
 
@@ -10,6 +13,11 @@ struct Bar {
     lv_obj_t *root, *small, *value[5], *bar[5], *hz, *pulse[6];
     lv_obj_t *com, *com_text, *signal[4], *tf, *slash;
     lv_timer_t *lamp;
+    lv_obj_t *cell,*fill,*tip,*percent,*bolt,*glow;
+    lv_obj_t *details{};
+    uint32_t opened{},power_tick{},power_retry{};
+    int level=-2,flow=-2;
+    uint32_t accent{};
     uint32_t last_read{},last_write{},last_error{},phase{},tint{};
     unsigned light{};
     bool reading{},writing{},error{};
@@ -88,8 +96,91 @@ static_assert(indicator(CardState::Formatting,true,true,false)==Format);
 static_assert(indicator(CardState::Ready,true,false,true)==Error);
 static_assert(indicator(CardState::Offline,true,true,false)==Offline);
 
+void close_details()
+{
+    if (ui.details) lv_obj_delete(ui.details);
+    ui.details=nullptr;
+}
+
+void update_power(uint32_t now)
+{
+    if (ui.level!=-2 && lv_tick_elaps(ui.power_tick)<150) return;
+    ui.power_tick=now;
+    int level=-1,flow=0;
+#ifndef P4_SIM
+    if (ui.level==-2 || lv_tick_elaps(ui.power_retry)>=5000) {
+        ui.power_retry=now;
+        if (!sensors::watch_power(true)) ui.level=-2;
+    }
+    const auto power=sensors::gauge();
+    level=power.percent;
+    if (level>=0) flow=power.milliamps<-30?-1:power.milliamps>30?1:0;
+#endif
+    if (ui.details && lv_tick_elaps(ui.opened)>=8000) close_details();
+    if (ui.details) {
+        char info[108]="INA226    --%    |    -- V    |    -- mA    |    -- W";
+#ifndef P4_SIM
+        if (level>=0) {
+            const int mv=power.millivolts,ma=power.milliamps;
+            const int mw=int((int64_t(mv)*(ma<0?-ma:ma)+500)/1000);
+            const char *state=flow<0?LV_SYMBOL_CHARGE " IN":flow>0?"OUT":"IDLE";
+            std::snprintf(info,sizeof info,"INA226    %s    %d%%    |    %d.%03d V    |    %+d mA    |    %d.%03d W",
+                          state,level,mv/1000,mv%1000,ma,mw/1000,mw%1000);
+        }
+#endif
+        set(ui.details,info);
+    }
+    const bool charging=flow<0;
+    const uint32_t accent=level<0?0x8693aa:charging?0x28ebcf:
+        level<15?((now/750)%2?0xff5367:0xb83045):level<30?0xffa839:0x44e79e;
+    if (ui.accent!=accent) {
+        ui.accent=accent;
+        lv_obj_set_style_border_color(ui.cell,lv_color_hex(accent),0);
+        lv_obj_set_style_bg_color(ui.tip,lv_color_hex(accent),0);
+        lv_obj_set_style_bg_color(ui.fill,lv_color_hex(accent),0);
+    }
+    if (level!=ui.level || flow!=ui.flow) {
+        ui.level=level; ui.flow=flow;
+        char text[12]="--%";
+        if (level>=0) std::snprintf(text,sizeof text,"%d%%",level);
+        set(ui.percent,text);
+        lv_obj_align_to(ui.percent,ui.cell,LV_ALIGN_CENTER,charging?4:0,0);
+        lv_obj_set_width(ui.fill,level>0?(46*level+99)/100:0);
+        if (charging) {
+            lv_obj_remove_flag(ui.bolt,LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(ui.glow,LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(ui.bolt,LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(ui.glow,LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    if (charging) lv_obj_set_x(ui.glow,833+int(now/150%14)*3);
+}
+
+void toggle_details(lv_event_t *)
+{
+    if (ui.details) { close_details(); return; }
+    // Overlay the metrics only. No separate screen or input-blocking panel.
+    ui.details=label(ui.root,0,0,"INA226",&lv_font_montserrat_14);
+    if (!ui.details) return;
+    lv_obj_set_size(ui.details,748,height-1);
+    lv_obj_set_style_bg_color(ui.details,lv_color_hex(0x091829),0);
+    lv_obj_set_style_bg_opa(ui.details,LV_OPA_COVER,0);
+    lv_obj_set_style_text_align(ui.details,LV_TEXT_ALIGN_CENTER,0);
+    lv_obj_set_style_pad_top(ui.details,13,0);
+    lv_obj_add_flag(ui.details,LV_OBJ_FLAG_CLICKABLE);
+    if (!lv_obj_add_event_cb(ui.details,toggle_details,LV_EVENT_CLICKED,nullptr)) {
+        close_details();
+        return;
+    }
+    ui.opened=lv_tick_get();
+    ui.power_tick=ui.opened-150;
+    update_power(ui.opened);
+}
+
 void update_lamp(lv_timer_t *)
 {
+    if (visible()) update_power(lv_tick_get());
     const auto a=storage::take_activity();
     const auto now=lv_tick_get();
     const auto hold=[now](bool event,bool &lit,uint32_t &last,uint32_t duration) {
@@ -124,19 +215,19 @@ bool build()
     ui.small=label(strip,961,11,"--:--",ui.font);
     ui.com=box(strip,899,17,8,8,0x64748b,4);
     ui.com_text=label(strip,913,13,"COM",&lv_font_montserrat_14);
-    ui.tf=label(strip,868,13,LV_SYMBOL_SD_CARD,&lv_font_montserrat_14,0x8693aa);
+    ui.tf=label(strip,802,13,LV_SYMBOL_SD_CARD,&lv_font_montserrat_14,0x8693aa);
     if (!ui.small || !ui.com || !ui.com_text || !ui.tf ||
         !box(strip,0,height-1,1024,1,0x172034,0)) return false;
     lv_obj_add_flag(ui.com,LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(ui.com_text,LV_OBJ_FLAG_HIDDEN);
     auto *slash=ui.slash=lv_line_create(strip);
     if (!slash) return false;
-    static const lv_point_precise_t points[]={{867,29},{882,13}};
+    static const lv_point_precise_t points[]={{801,29},{816,13}};
     lv_line_set_points(slash,points,2);
     lv_obj_set_style_line_color(slash,lv_color_hex(0x9eacc3),0);
     lv_obj_set_style_line_width(slash,2,0);
-    constexpr int left[] = {10,132,254,392,530,694,814};
-    constexpr const char *titles[] = {"C0","C1","RAM","DMA","PSRAM"};
+    constexpr int left[] = {4,119,234,362,490,605,749};
+    constexpr const char *titles[] = {"C0","C1","RAM","DMA","PS"};
     for (int i=0;i<6;++i) {
         const int w=left[i+1]-left[i]-8;
         const int x=left[i]+1;
@@ -151,15 +242,15 @@ bool build()
         }
         auto *name=label(strip,x+8,13,titles[i],ui.font,colors[i]);
         ui.value[i]=label(strip,x+w-48,11,"--",ui.font);
-        auto *track=box(strip,x+w-82,19,34,5,0x26344e,3);
-        ui.bar[i]=box(strip,x+w-82,19,1,5,colors[i],3);
+        auto *track=box(strip,x+w-74,19,26,5,0x26344e,3);
+        ui.bar[i]=box(strip,x+w-74,19,1,5,colors[i],3);
         if (!name || !ui.value[i] || !track || !ui.bar[i]) return false;
         lv_obj_set_style_text_font(name,&lv_font_montserrat_14,0);
         lv_obj_set_width(ui.value[i],39);
         lv_obj_set_style_text_align(ui.value[i],LV_TEXT_ALIGN_RIGHT,0);
         lv_obj_add_flag(ui.bar[i],LV_OBJ_FLAG_HIDDEN);
     }
-    ui.signal[0]=box(strip,839,27,5,5,0xffffff,3);
+    ui.signal[0]=box(strip,771,27,5,5,0xffffff,3);
     if (!ui.signal[0]) return false;
     for (int i=1;i<=3;++i) {
         const int r=4+i*4;
@@ -167,14 +258,29 @@ bool build()
         if (!arc) return false;
         lv_obj_remove_style_all(arc);
         lv_obj_remove_flag(arc,LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_set_pos(arc,841-r,29-r);
+        lv_obj_set_pos(arc,773-r,29-r);
         lv_obj_set_size(arc,2*r,2*r);
         lv_arc_set_bg_angles(arc,225,315);
         lv_obj_set_style_arc_width(arc,2,LV_PART_MAIN);
         lv_obj_set_style_arc_width(arc,0,LV_PART_INDICATOR);
         lv_obj_set_style_arc_rounded(arc,true,LV_PART_MAIN);
     }
-    return target(4,809,false) && target(818,42,true);
+    ui.cell=box(strip,831,10,50,24,0x0e2034,5);
+    ui.tip=box(strip,882,17,3,10,0x8693aa,1);
+    ui.fill=box(strip,833,12,0,20,0x44e79e,3);
+    ui.glow=box(strip,833,12,3,20,0x9cfff1,1);
+    ui.bolt=label(strip,833,13,LV_SYMBOL_CHARGE,&lv_font_montserrat_14,0xbaffec);
+    ui.percent=label(strip,0,0,"--%",&lv_font_montserrat_14);
+    if (!ui.cell || !ui.tip || !ui.fill || !ui.glow || !ui.bolt || !ui.percent) return false;
+    lv_obj_set_style_border_width(ui.cell,2,0);
+    lv_obj_set_style_bg_opa(ui.fill,LV_OPA_50,0);
+    lv_obj_set_style_bg_opa(ui.glow,LV_OPA_40,0);
+    auto *hit=box(strip,821,0,73,height,0,0);
+    if (!hit) return false;
+    lv_obj_set_style_bg_opa(hit,LV_OPA_TRANSP,0);
+    lv_obj_add_flag(hit,LV_OBJ_FLAG_CLICKABLE);
+    if (!lv_obj_add_event_cb(hit,toggle_details,LV_EVENT_CLICKED,nullptr)) return false;
+    return target(4,745,false) && target(750,44,true);
 }
 }
 
@@ -190,6 +296,7 @@ bool mount(lv_display_t *display,const lv_font_t *font,Navigate go,Refresh updat
     ui.root=box(lv_display_get_layer_top(display),0,0,1024,height,0x050a19,0);
     if (ui.root && build()) {
         ui.lamp=lv_timer_create(update_lamp,50,nullptr);
+        if (!ui.lamp) { detach(); return false; }
         update_lamp(nullptr);
         refresh();
         lv_mem_monitor_t after{};
@@ -206,13 +313,16 @@ bool mount(lv_display_t *display,const lv_font_t *font,Navigate go,Refresh updat
 
 void detach()
 {
+#ifndef P4_SIM
+    sensors::watch_power(false);
+#endif
     if (ui.lamp) lv_timer_delete(ui.lamp);
     if (ui.root) lv_obj_delete(ui.root);
     ui={};
 }
 bool visible() { return ui.root && !lv_obj_has_flag(ui.root,LV_OBJ_FLAG_HIDDEN); }
 void refresh() { if (visible()) ui.update(); }
-void hide() { if (ui.root) lv_obj_add_flag(ui.root,LV_OBJ_FLAG_HIDDEN); }
+void hide() { close_details(); if (ui.root) lv_obj_add_flag(ui.root,LV_OBJ_FLAG_HIDDEN); }
 void show()
 {
     if (!ui.root || visible()) return;
@@ -246,7 +356,7 @@ void draw(const Sample &sample,const wifi::View &radio,int hz_tenths,const std::
         set(ui.value[i],buf);
         if (v) lv_obj_remove_flag(ui.bar[i],LV_OBJ_FLAG_HIDDEN);
         else lv_obj_add_flag(ui.bar[i],LV_OBJ_FLAG_HIDDEN);
-        if (v) lv_obj_set_width(ui.bar[i],(34*v+999)/1000);
+        if (v) lv_obj_set_width(ui.bar[i],(26*v+999)/1000);
         const auto color=lv_color_hex(v>950 ? 0xff5661 : v>800 ? 0xff913d : colors[i]);
         lv_obj_set_style_bg_color(ui.bar[i],color,0);
         lv_obj_set_style_text_color(ui.value[i],color,0);

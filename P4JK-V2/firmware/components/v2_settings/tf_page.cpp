@@ -402,8 +402,59 @@ void approve()
     lv_obj_invalidate(page);
 }
 
+bool menu_press=false;
+int menu_x{},menu_y{};
+int menu_row(int y)
+{
+    if (y>=463 && y<510) return 7;
+    if (y<89 || y>=452 || (y-89)%53>=45) return -1;
+    return (y-89)/53;
+}
+void menu_release(int nx,int y)
+{
+    if (!route || dialog || menu_row(y)<0 || menu_row(y)==5) return;
+    if (y>=407 && y<452) { enter_theme(); return; }
+    // Every other tab leaves the theme page first.
+    leave_theme();
+    if ((y>=89 && y<134) || (y>=142 && y<187)) {
+        travel=y<134?1:(nx-24)/65;
+        enter_map();
+        lv_obj_invalidate(page);
+        return;
+    }
+    if ((y>=195 && y<240) || (y>=248 && y<293) || (y>=301 && y<346)) leave_map();
+    if (y>=195 && y<240) sensor_enter();
+    else if (y>=248 && y<293) {
+        if (sensor_view) sensor_leave();
+        update(); lv_obj_invalidate(page);
+    } else if (y>=301 && y<346) {
+        if (sensor_view) { sensor_leave(); update(); lv_obj_invalidate(page); }
+        route(Route::Wifi);
+    } else if (y>=463 && y<510) route(Route::Monitor);
+}
+
 void hold(lv_event_t *e)
 {
+    const auto event=lv_event_get_code(e);
+    auto *input=lv_indev_active();
+    lv_point_t pos{};
+    if (input) lv_indev_get_point(input,&pos);
+    if (event==LV_EVENT_PRESSED) {
+        menu_press=!dialog && input && pos.x>=nav_dx;
+        menu_x=pos.x-nav_dx;
+        menu_y=pos.y-top;
+    }
+    if (menu_press) {
+        if (event==LV_EVENT_PRESS_LOST) menu_press=false;
+        if (event==LV_EVENT_RELEASED) {
+            menu_press=false;
+            const int dx=pos.x-nav_dx-menu_x,dy=pos.y-top-menu_y;
+            if (input && menu_x>=24 && menu_x<219 && dx>=-32 && dx<=32 &&
+                dy>=-22 && dy<=22 && (menu_row(pos.y-top)<0 || menu_row(pos.y-top)==menu_row(menu_y)))
+                menu_release(menu_x,menu_y);
+        }
+        return;
+    }
     if (map_tab) { map_touch(e); return; }
     if (theme_view) { theme_touch(e); return; }
     if (!dialog || choice!=Action::Format) return;
@@ -446,29 +497,7 @@ void click(lv_event_t *e)
         return;
     }
     const int x=point.x-content_dx;
-    if (point.x>=nav_dx) {
-        const int nx=point.x-nav_dx;
-        if (nx<25 || nx>=219) return;
-        if (y>=407 && y<452) { enter_theme(); return; }
-        // Every other tab leaves the theme page first.
-        leave_theme();
-        if ((y>=89 && y<134) || (y>=142 && y<187)) {
-            travel=y<134?1:(nx-24)/65;
-            enter_map();
-            lv_obj_invalidate(page);
-            return;
-        }
-        if ((y>=195 && y<240) || (y>=248 && y<293) || (y>=301 && y<346)) leave_map();
-        if (y>=195 && y<240) sensor_enter();
-        else if (y>=248 && y<293) {
-            if (sensor_view) sensor_leave();
-            update(); lv_obj_invalidate(page);
-        } else if (y>=301 && y<346) {
-            if (sensor_view) { sensor_leave(); update(); lv_obj_invalidate(page); }
-            route(Route::Wifi);
-        } else if (y>=463 && y<510) route(Route::Monitor);
-        return;
-    }
+    if (point.x>=nav_dx || menu_press) return;
     if (y>=17 && y<64 && x>=869 && x<1008) { route(Route::Home); return; }
     if (map_tab) return;
     if (sensor_view) { sensor_click(x,y); return; }
@@ -568,6 +597,7 @@ void close()
     dismiss();
     if (page) lv_obj_delete(page);
     page=nullptr;
+    menu_press=false;
     route=nullptr;
     refreshed=false;
 }
