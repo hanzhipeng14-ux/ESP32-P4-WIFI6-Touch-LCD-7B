@@ -15,7 +15,8 @@ lv_obj_t *panel, *networks, *link, *password, *notice, *keys;
 lv_timer_t *timer;
 char digits[65];
 unsigned index_ap, generation;
-bool first_scan;
+bool first_scan, off, turn_on;
+unsigned scan_ticks;
 unsigned reopen_ticks;
 // Browsing networks alone must not override a persisted OFF switch.
 wifi::Demand settings{wifi::Demand::Mode::scan_only};
@@ -39,7 +40,7 @@ const char *const map[] = {
     "Prev", "Next", "Scan", "\n",
     "1", "2", "3", "\n", "4", "5", "6", "\n", "7", "8", "9", "\n",
     "Clear", "0", "Del", "\n",
-    "Connect", "Retry", "Drop", "\n", "Forget", "Off", "Back", ""
+    "Connect", "Retry", "Drop", "\n", "Forget", "On", "Off", "Back", ""
 };
 
 void clear_digits()
@@ -51,22 +52,78 @@ void clear_digits()
 
 void message(const char *text) { lv_label_set_text_static(notice, text); }
 
+const char *local(const char *cn, const char *en)
+{
+    lv_font_glyph_dsc_t glyph{};
+    const auto *font = lv_obj_get_style_text_font(panel, LV_PART_MAIN);
+    return lv_font_get_glyph_dsc(font, &glyph, 0x8fde, 0) && !glyph.is_placeholder ? cn : en;
+}
+
+const char *status_text(const char *s)
+{
+    if (!s) return local("正在启动", "Starting...");
+    static const struct { const char *en, *cn; } messages[] = {
+        {"Starting C6...", "正在启动无线模块"}, {"WiFi ON", "已开启，等待连接"},
+        {"WiFi OFF - Retry to connect", "待连接，可选择已保存网络"},
+        {"Connecting...", "正在连接"}, {"Online", "已连接"},
+        {"Profiles full", "已存满8个，请先忘记一个"},
+        {"No saved network in range", "附近没有已保存网络"},
+        {"Online - not saved", "已连接，保存失败"},
+        {"Check password / signal", "连接失败，检查密码或信号"},
+        {"Connect failed - retrying", "连接失败，正在重试"},
+        {"Link lost - retrying", "连接中断，正在重试"},
+        {"Disconnected", "已断开"}, {"Disconnect failed", "断开失败"},
+        {"No saved network", "没有已保存网络"}, {"Forgotten", "已忘记网络"},
+        {"Saved network changed - rescan", "保存的网络已变更，请重新扫描"},
+        {"WiFi OFF", "已关闭"}, {"Scanning...", "正在扫描"},
+        {"Scan queued", "等待扫描"}, {"No networks", "未发现网络"},
+        {"Scan failed - retry", "扫描失败，请重试"}, {"Low memory", "可用内存不足"},
+        {"WiFi init failed - retry", "初始化失败，请重新扫描"},
+        {"WiFi stop failed - reset required", "关闭失败，请重启"},
+        {"WiFi switch not saved", "无线开关保存失败"},
+        {"WiFi ON - no storage", "已开启，存储不可用"},
+        {"WiFi task unavailable", "无线任务启动失败"},
+        {"Forget failed", "忘记网络失败"}, {"Stopping WiFi...", "正在关闭"}
+    };
+    for (const auto &m : messages) if (!strcmp(s,m.en)) return local(m.cn,s);
+    return s;
+}
+
 void refresh(lv_timer_t *)
 {
+    if (off) {
+        const auto v = wifi::view(0);
+        lv_label_set_text_static(networks, local("按 On 开启，或按 Scan 扫描", "On to enable / Scan to browse"));
+        lv_label_set_text_static(link, v.shared ? local("其他服务正在使用 WiFi", "In use by another service") :
+                                 status_text(v.state));
+        return;
+    }
     if (reopen_ticks) {
         const auto rc=wifi::acquire(settings);
-        if (rc==ESP_OK) {
-            reopen_ticks=0;
-            first_scan=true;
-            message("");
-        } else {
+        if (rc!=ESP_OK) {
             if (--reopen_ticks && rc==ESP_ERR_INVALID_STATE) return;
             reopen_ticks=0;
-            message("WiFi unavailable - go back and retry");
+            off=true;
+            turn_on=false;
+            message(local("启动失败，请按 Scan 重试", "WiFi unavailable - tap Scan"));
             return;
         }
+        reopen_ticks=0;
+        message("");
     }
-    if (first_scan && wifi::request(Action::scan, {}, "", scan_parent)) first_scan = false;
+    if (first_scan) {
+        if (wifi::request(Action::scan, {}, "", scan_parent)) {
+            first_scan=false;
+        } else if (scan_ticks && !--scan_ticks) {
+            first_scan=turn_on=false;
+            message(local("未能启动扫描，请重试", "Scan not started - retry"));
+        }
+    }
+    if (turn_on && !first_scan) {
+        turn_on=false;
+        if (wifi::set_manual(true)!=ESP_OK)
+            message(local("开启失败，请重试", "Cannot turn WiFi on"));
+    }
     auto v = wifi::view(index_ap);
     if (generation != v.generation || index_ap >= v.count) {
         if (generation != v.generation) clear_digits();
@@ -76,13 +133,16 @@ void refresh(lv_timer_t *)
     }
     selected = v.selected;
     saved_match = v.saved_match;
-    if (v.count)
+    if (v.count && selected.signal==-127)
+        lv_label_set_text_fmt(networks,"%u / %u    %s    %s\n%s",index_ap+1,v.count,
+                              wifi::security(selected.auth),saved_match ? local("已保存，未搜到","Saved, offline") : local("已忘记，请重扫","Forgotten, rescan"),selected.name);
+    else if (v.count)
         lv_label_set_text_fmt(networks, "%u / %u    %s    %d dBm%s\n%s", index_ap + 1,
-                              v.count, wifi::security(selected.auth), int(selected.signal), saved_match ? " [Saved]" : "", selected.name);
-    else lv_label_set_text_static(networks, v.scan_status ? v.scan_status : "Waiting for WiFi");
+                              v.count, wifi::security(selected.auth), int(selected.signal), saved_match ? local(" [已保存]", " [Saved]") : "", selected.name);
+    else lv_label_set_text_static(networks, v.scan_status ? status_text(v.scan_status) : local("等待扫描", "Waiting for WiFi"));
     if (v.ip[0])
-        lv_label_set_text_fmt(link, "%s   %d dBm\n%s\n%s", v.state, v.signal, v.connected, v.ip);
-    else lv_label_set_text_static(link, v.state ? v.state : "Starting...");
+        lv_label_set_text_fmt(link, "%s   %d dBm\n%s\n%s", status_text(v.state), v.signal, v.connected, v.ip);
+    else lv_label_set_text_static(link, status_text(v.state));
 }
 
 void key(lv_event_t *)
@@ -95,7 +155,7 @@ void key(lv_event_t *)
     static const char *const actions[] = {
         "prev", "next", "rescan", "input", "input", "input",
         "input", "input", "input", "input", "input", "input",
-        "clear", "input", "delete", "join", "retry", "drop", "forget", "wifi_off", "back"
+        "clear", "input", "delete", "join", "retry", "drop", "forget", "wifi_on", "wifi_off", "back"
     };
     if (id >= sizeof(actions) / sizeof(actions[0])) return;
     trace::Scope event({"wifi", "ui", actions[id]}, instance);
@@ -103,29 +163,47 @@ void key(lv_event_t *)
         event.result = ESP_ERR_INVALID_ARG;
         message(reason);
     };
-    if (!strcmp(text, "Off")) {
-        event.result = wifi::set_manual(false);
-        if (event.result != ESP_OK) return message("WiFi busy - retry");
-        event.result = close_wifi(event.id());
-        return;
-    }
     if (!strcmp(text, "Back")) {
         event.result = close_wifi(event.id());
         return;
     }
     message("");
-    if (!strcmp(text, "Scan")) {
+    if (!strcmp(text, "Off")) {
+        if (!off) {
+            event.result = wifi::set_manual(false);
+            if (event.result != ESP_OK && wifi::view(0).manual)
+                return message(local("关闭失败，请重试", "WiFi busy - retry"));
+        }
+        first_scan=turn_on=false;
+        reopen_ticks=scan_ticks=0;
+        off=true;
         wifi::close_list();
-        first_scan = true;
-        scan_parent = event.id();
-        index_ap = 0;
+        wifi::release(settings);
+        selected={};
+        saved_match=false;
         clear_digits();
         refresh(nullptr);
         return;
     }
+    if (!strcmp(text, "Scan") || !strcmp(text, "On")) {
+        turn_on = !strcmp(text, "On");
+        off=false;
+        wifi::close_list();
+        first_scan=true;
+        reopen_ticks=10;
+        scan_ticks=20;
+        scan_parent=event.id();
+        index_ap=0;
+        selected={};
+        saved_match=false;
+        clear_digits();
+        refresh(nullptr);
+        return;
+    }
+    if (off || reopen_ticks) return reject(local("请先按 On 或 Scan", "Tap On or Scan first"));
     if (!strcmp(text, "Next") || !strcmp(text, "Prev")) {
         const unsigned n = wifi::view(0).count;
-        if (!n) return reject("No networks");
+        if (!n) return reject(local("未发现网络", "No networks"));
         index_ap = (index_ap + (text[0] == 'N' ? 1 : n - 1)) % n;
         clear_digits();
         refresh(nullptr);
@@ -133,8 +211,8 @@ void key(lv_event_t *)
     }
     const size_t n = strlen(digits);
     if (text[0] >= '0' && text[0] <= '9') {
-        if (!selected.name[0]) return reject("Select a network first");
-        if (n == 64) return reject("Maximum 64 digits");
+        if (!selected.name[0]) return reject(local("请先选择网络", "Select a network first"));
+        if (n == 64) return reject(local("最多输入64位数字", "Maximum 64 digits"));
         digits[n] = text[0];
         digits[n + 1] = 0;
         lv_label_set_text_static(password, digits);
@@ -146,29 +224,34 @@ void key(lv_event_t *)
     } else {
         Action action;
         if (!strcmp(text, "Connect")) {
-            if (!selected.name[0]) return reject("Select a network first");
-            if (!strcmp(wifi::security(selected.auth), "Unsupported")) return reject("Unsupported security");
-            if (!selected.auth && n) return reject("Open network - clear password");
-            if (selected.auth && !(saved_match && !n) && n < 8) return reject("Enter at least 8 digits");
+            if (!saved_match && wifi::view(index_ap).profiles_full)
+                return reject(local("已存满8个，请先忘记一个","8 saved. Forget one first"));
+            if (!selected.name[0]) return reject(local("请先选择网络", "Select a network first"));
+            if (!strcmp(wifi::security(selected.auth), "Unsupported")) return reject(local("不支持此加密方式", "Unsupported security"));
+            if (!selected.auth && n) return reject(local("开放网络请清空密码", "Open network - clear password"));
+            if (selected.auth && !(saved_match && !n) && n < 8) return reject(local("新网络请输入至少8位数字", "Enter at least 8 digits"));
             if (n == 64 && !strcmp(wifi::security(selected.auth), "WPA3"))
-                return reject("WPA3 maximum 63 digits");
+                return reject(local("WPA3最多63位", "WPA3 maximum 63 digits"));
             action = saved_match && !n ? Action::reconnect : Action::join;
         } else if (!strcmp(text, "Retry")) action = Action::reconnect;
         else if (!strcmp(text, "Drop")) action = Action::disconnect;
-        else if (!strcmp(text, "Forget")) action = Action::forget;
+        else if (!strcmp(text, "Forget")) {
+            if (!saved_match) return reject(local("请选择已保存网络","Select a saved network"));
+            action = Action::forget;
+        }
         else return;
         const bool retry_saved = !strcmp(text, "Retry");
         if (!wifi::request(action, retry_saved ? wifi::Network{} : selected, digits, event.id())) {
             event.result = ESP_ERR_INVALID_STATE;
-            return message("WiFi busy or unavailable");
+            return message(local("无线忙，请稍后重试", "WiFi busy or unavailable"));
         }
         clear_digits();
         // An explicit Connect/Retry keeps the association after leaving settings.
         if (action == Action::join || action == Action::reconnect) {
             event.result = wifi::set_manual(true);
-            if (event.result != ESP_OK) return message("Cannot keep WiFi on");
+            if (event.result != ESP_OK) return message(local("无法保持连接", "Cannot keep WiFi on"));
         }
-        message("Request sent");
+        message(local("已提交请求", "Request sent"));
     }
 }
 
@@ -195,7 +278,7 @@ esp_err_t close_wifi(uint32_t parent)
     wifi::close_list();
     close.result = trace::release_all("wifi", owner, close.id());
     if (close.result != ESP_OK) {
-        if (notice) message("Close failed - retry");
+        if (notice) message(local("关闭失败，请重试", "Close failed - retry"));
         return close.result;
     }
     timer = nullptr;
@@ -235,13 +318,13 @@ void open_wifi(lv_event_t *)
 #endif
     lv_obj_set_style_text_font(panel, wifi_font, 0);
     networks = label(68, "");
-    link = label(405, "");
+    link = label(391, "");
     password = label(212, digits);
-    notice = label(480, "");
+    notice = label(466, "");
     keys = lv_buttonmatrix_create(panel);
     if (!keys || !networks || !link || !password || !notice ||
-        !label(20, "WiFi / [Saved] Connect without input") || !label(172, "Password   /   digits") ||
-        !label(360, "Connection")) {
+        !label(20, local("已保存网络可直接按 Connect", "WiFi / [Saved] Connect without input")) || !label(172, local("密码 / 仅数字", "Password   /   digits")) ||
+        !label(360, local("连接状态", "Connection"))) {
         open.result = ESP_ERR_NO_MEM;
         close_wifi();
         return;
@@ -267,16 +350,18 @@ void open_wifi(lv_event_t *)
         close_wifi();
         return;
     }
+    off=turn_on=false;
+    scan_ticks=20;
     reopen_ticks=0;
     open.result = wifi::acquire(settings);
     if (open.result != ESP_OK) {
-        first_scan = false;
         if (open.result==ESP_ERR_INVALID_STATE) {
             reopen_ticks=10;
-            message("Waiting for WiFi shutdown...");
+            message(local("正在等待无线模块关闭", "Waiting for WiFi shutdown..."));
             return;
         }
-        message("WiFi unavailable - go back and retry");
+        off=true;
+        message(local("启动失败，请按 Scan 重试", "WiFi unavailable - tap Scan"));
     }
     refresh(nullptr);
 }

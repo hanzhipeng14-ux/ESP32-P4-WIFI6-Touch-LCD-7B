@@ -16,13 +16,13 @@ struct View {
     int signal;
     unsigned count, generation;
     Network selected;
-    bool manual, shared, saved_match;
+    bool manual, shared, saved_match, profiles_full;
     Baseline baseline;
 };
 // One non-copyable token per APP/OTA client. Acquire schedules startup;
 // wait for view().ip before network I/O. Release only after closing sockets.
 struct Demand {
-    enum class Mode { network, scan_only };
+    enum class Mode { network, scan_only, map };
     explicit Demand(Mode mode = Mode::network) : mode_(mode) {}
     Demand(const Demand &) = delete;
     Demand &operator=(const Demand &) = delete;

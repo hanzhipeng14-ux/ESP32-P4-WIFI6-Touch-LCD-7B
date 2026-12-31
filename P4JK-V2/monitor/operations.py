@@ -132,12 +132,13 @@ NAMES.update(map_canvas_free="释放地图画布",map_canvas_retry="重试申请
 NAMES.update(road_alloc="申请行车记录缓冲",road_reset="上次地图复位", road_cpu="复位前双核", road_z="复位前地图层级",
              road_dsi="复位前供数不足累计",road_save="写入行车诊断",map_jump="暂缓采用定位跳点")
 NAMES.update(wifi_auto="自动连接已保存网络", wifi_saved="手动连接已保存网络", wifi_switch="切换网络",
-             wifi_join="手动输入连接", wifi_off="关闭手动联网", trk_online="联网触发同步",
+             wifi_best="地图按信号选网", wifi_candidate="尝试已保存网络",
+             wifi_join="手动输入连接", wifi_on="开启手动联网", wifi_off="关闭手动联网", trk_online="联网触发同步",
              trk_pending="内存待上传", trk_checked="本轮已核对", trk_missing="已知待补传",
              trk_retry="上传退避", trk_alloc="同步缓冲申请失败")
 TRACK_COUNTS = ("trk_pending","trk_checked","trk_missing","trk_online","trk_post","trk_repair",
                 "trk_point","trk_gap","trk_read","trk_sync","trk_sync_fail")
-MEASURED = TRACK_COUNTS + ("trk_draw","trk_retry","trk_alloc","road_reset","road_cpu","road_z","road_dsi","sta_leave","phase_lost","sta_no_ap","sta_other","sta_down","sta_ip_err","sta_no_ip","net_pool","net_available","cva_blend","map_peak","net_lane1","net_lane2","net_lane3",
+MEASURED = TRACK_COUNTS + ("trk_draw","trk_retry","trk_alloc","road_reset","road_cpu","road_z","road_dsi","wifi_candidate","sta_leave","phase_lost","sta_no_ap","sta_other","sta_down","sta_ip_err","sta_no_ip","net_pool","net_available","cva_blend","map_peak","net_lane1","net_lane2","net_lane3",
             "map_l1","map_needed","map_l2_hit","map_tf_read","map_tf_batch","map_tf_khz",
             "map_tf_queue","map_tf_count","map_tf_peak")
 
@@ -219,6 +220,8 @@ class History:
 
 def result_label(row):
     action=row["action"]
+    if action=="wifi_candidate":
+        return f"信号排名第 {row['remaining']} 个"
     if action=="trk_draw" and not row["result"]:
         return f"{row['remaining']} µs"
     if action in TRACK_COUNTS or action in ("trk_retry","trk_alloc"):

@@ -225,3 +225,7 @@ map_ppa、map_ppa_free 是独立 SRM 客户端注册和注销。map_pack 记录�
 按同一设备和启动筛选。wifi_auto、wifi_saved、wifi_join、wifi_switch 为自动、使用已保存凭据、手动输入、切换请求，最终以 connect、sta_ip 和 save_profile 为准。wifi_off 取消手动持有，其他服务可继续用网。
 trk_online 表示检测到 IP 并触发上报。trk_pending 仅统计内存未发点，trk_checked、trk_missing 为本轮 TF 已核对和已知未补点数。两类计数不可相加。trk_post 的 0 点为心跳或实时定位，trk_repair 为补传批次，耗时看操作列。上报成功不等于全量对账完成，完整对账以 trk_sync 为准。trk_alloc、trk_retry 分别记录缓冲申请失败及失败原因和退避秒数。
 实机待验收已保存网络空密码重连、新网络失败后旧凭据保留、地图退出时当前请求结束后释放、手动关网、离线落卡再联网补传、服务器不可达及同条件内存回收。不得记录凭据和坐标。
+
+### 地图离线选网与 WiFi 设置验收
+
+核对 map_acquire、wifi_best、scan、connect 下的 wifi_candidate（信号排名）与 sta_ip。两处已保存热点下，确认同名同认证只尝试一次，强网失败切换次强，已联网不切换。无热点时检查离线显示和退避。核对 wifi_on、wifi_off 留页，Scan 可重开，Back 退出。测试旧配置、满 8 项提示、忘记离线项、拿到 IP 才保存、轨迹触发同步。退出检查 map_release 和最后持有者释放后的 power_down，同镜像同预热状态比较稳定内存与最大连续块。禁止记录凭据。

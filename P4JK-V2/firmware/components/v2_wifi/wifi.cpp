@@ -43,12 +43,14 @@ Demand manual;
 int pending_power = -1;
 uint32_t power_parent;
 bool power_failed;
-unsigned network_users;
+unsigned network_users, map_users;
+bool choose_map;
 uint32_t session = 1;
 unsigned users;
 void invalidate_clients()
 {
-    network_users = users = 0;
+    choose_map = false;
+    map_users = network_users = users = 0;
     if (!++session) ++session;
 }
 unsigned epoch;
@@ -57,16 +59,24 @@ bool initialized, started;
 nvs_handle_t storage;
 Profile saved{}, target{};
 // Only publish identity under mux. Credentials stay on the WiFi worker.
-Network saved_id{};
-void publish_saved()
+constexpr unsigned limit = 8;
+constexpr const char *keys[limit] = {"profile","profile1","profile2","profile3",
+                                     "profile4","profile5","profile6","profile7"};
+Network *known; // Worker stack, published only while ready.
+unsigned slot_for(const char *name, uint8_t auth)
 {
-    Guard guard;
-    memcpy(saved_id.name, saved.name, sizeof saved_id.name);
-    saved_id.auth = saved.auth;
+    if (known && name[0]) for (unsigned i=0;i<limit;++i)
+        if (known[i].auth == auth && !strcmp(name,known[i].name)) return i;
+    return limit;
+}
+unsigned vacancy()
+{
+    for (unsigned i=0;i<limit;++i) if (!known[i].name[0]) return i;
+    return limit;
 }
 bool matches_saved(const Network &n)
 {
-    return n.name[0] && n.auth == saved_id.auth && !strcmp(n.name, saved_id.name);
+    return slot_for(n.name,n.auth)!=limit;
 }
 bool want, trying, online, save_pending;
 int64_t deadline, check_signal;
@@ -163,10 +173,47 @@ bool valid(const Profile &p)
            strspn(p.digits, "0123456789") == n;
 }
 
-void scan(unsigned token, uint32_t parent)
+bool read_slot(unsigned i, Profile &p)
+{
+    wipe(p);
+    size_t size=sizeof p;
+    if (storage && i<limit && nvs_get_blob(storage,keys[i],&p,&size)==ESP_OK &&
+        size==sizeof p && valid(p)) return true;
+    wipe(p);
+    return false;
+}
+
+void catalog()
+{
+    uint8_t last=0;
+    if (storage) nvs_get_u8(storage,"last_slot",&last);
+    wipe(saved);
+    for (unsigned i=0;i<limit;++i) {
+        Profile p{};
+        if (read_slot(i,p) && (i==last || !saved.name[0])) saved=p;
+        {
+            Guard guard;
+            memcpy(known[i].name,p.name,sizeof p.name);
+            known[i].auth=p.auth;
+            known[i].signal=-127;
+        }
+        wipe(p);
+    }
+    Guard guard;
+    info.profiles_full=vacancy()==limit;
+}
+
+struct Selection {
+    uint8_t order[limit]{};
+    unsigned count{}, cursor{};
+    bool active{};
+};
+Selection selection;
+
+void scan(unsigned token, uint32_t parent, bool automatic=false)
 {
     trace::Scope event({"wifi", "radio", "scan"}, parent);
-    {
+    if (!automatic) {
         Guard guard;
         if (token != epoch) { event.result = ESP_ERR_INVALID_STATE; return; }
         info.scan_status = "Scanning...";
@@ -179,7 +226,7 @@ void scan(unsigned token, uint32_t parent)
     if (err == ESP_OK && n) {
         constexpr unsigned caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
         auto *aps = static_cast<wifi_ap_record_t *>(heap_caps_calloc(n, sizeof(wifi_ap_record_t), caps));
-        next = static_cast<Network *>(heap_caps_calloc(n, sizeof(Network), caps));
+        next = static_cast<Network *>(heap_caps_calloc(n+(automatic?0:limit), sizeof(Network), caps));
         if (!aps || !next) err = ESP_ERR_NO_MEM;
         // ESP-IDF returns records in descending RSSI order.
         else err = esp_wifi_scan_get_ap_records(&n, aps);
@@ -193,6 +240,30 @@ void scan(unsigned token, uint32_t parent)
         heap_caps_free(aps);
     }
     if (err != ESP_OK || !n) esp_wifi_clear_ap_list();
+    unsigned seen=0, preferred=0;
+    for (unsigned i=0;i<used;++i) {
+        const unsigned slot=slot_for(next[i].name,next[i].auth);
+        if (slot==limit || (seen & (1u<<slot))) continue;
+        seen |= 1u<<slot;
+        if (automatic) selection.order[selection.count++]=slot;
+        else {
+            const Network entry=next[i];
+            if (preferred<i) memmove(next+preferred+1,next+preferred,(i-preferred)*sizeof(Network));
+            next[preferred++]=entry;
+        }
+    }
+    if (automatic) {
+        heap_caps_free(next);
+        event.result=err;
+        return;
+    }
+    // Keep out-of-range profiles selectable for Forget.
+    if (err==ESP_OK && !next && valid(saved)) {
+        next=static_cast<Network *>(heap_caps_calloc(limit,sizeof(Network),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+        if (!next) err=ESP_ERR_NO_MEM;
+    }
+    if (err==ESP_OK && next) for (unsigned i=0;i<limit;++i)
+        if (known[i].name[0] && !(seen & (1u<<i))) next[used++]=known[i];
     {
         Guard guard;
         if (token == epoch) {
@@ -231,6 +302,7 @@ void retry(const char *why)
     online = trying = false;
     deadline = esp_timer_get_time() + delay_s * 1000000LL;
     delay_s = delay_s * 2 < max_retry_s ? delay_s * 2 : max_retry_s;
+    if (selection.active && selection.cursor<selection.count) deadline=0;
     state(why);
 }
 
@@ -238,6 +310,7 @@ void connect_target()
 {
     attempt = trace::begin({"wifi", "radio", "connect"}, origin);
     { Guard guard; phase_parent = attempt.id; }
+    if (selection.active) mark("wifi_candidate",ESP_OK,selection.cursor);
     wifi_config_t cfg{};
     memcpy(cfg.sta.ssid, target.name, sizeof(cfg.sta.ssid));
     memcpy(cfg.sta.password, target.digits, sizeof(cfg.sta.password));
@@ -272,12 +345,57 @@ void log_memory(const char *phase)
              m.psram.usage.free_bytes);
 }
 
+bool map_needed()
+{
+    Guard guard;
+    return map_users && !stopping && pending.action==Action::idle;
+}
+
+void choose_target()
+{
+    if (!map_needed()) {
+        { Guard guard; if (map_users) return; }
+        selection={};
+        Guard guard;
+        want=network_users && valid(saved) && !stopping;
+        target=saved;
+        return;
+    }
+    if (selection.cursor==selection.count) {
+        selection.cursor=selection.count=0;
+        trace::Scope pick({"wifi","radio","wifi_best"},origin);
+        if (!valid(saved)) {
+            pick.result=ESP_ERR_NOT_FOUND;
+            selection={};
+            want=false;
+            state("No saved network");
+            return;
+        }
+        state("Scanning...");
+        scan(0,pick.id(),true);
+        if (!selection.count) {
+            pick.result=ESP_ERR_NOT_FOUND;
+            retry("No saved network in range");
+            return;
+        }
+    }
+    if (!map_needed()) return;
+    if (!read_slot(selection.order[selection.cursor++],target)) {
+        retry("Saved network changed - rescan");
+        return;
+    }
+    connect_target();
+}
+
 void poll_link()
 {
     if (!want) return;
     const auto now = esp_timer_get_time();
     if (!online && !trying) {
-        if (now >= deadline) connect_target();
+        if (now >= deadline) {
+            if (selection.active) choose_target();
+            else connect_target();
+        }
         return;
     }
     unsigned reason = 0;
@@ -329,14 +447,20 @@ void poll_link()
     online = true;
     trying = false;
     delay_s = 1;
-    if (just_connected && save_pending) {
-        trace::Scope save({"wifi", "storage", "save_profile"}, origin);
-        save.result = storage ? nvs_set_blob(storage, "profile", &target, sizeof(target)) : ESP_ERR_INVALID_STATE;
-        if (save.result == ESP_OK) save.result = nvs_commit(storage);
-        if (save.result == ESP_OK) {
-            saved = target;
-            publish_saved();
-            save_pending = false;
+    if (just_connected) {
+        selection={};
+        unsigned slot=slot_for(target.name,target.auth);
+        if (save_pending && slot==limit) slot=vacancy();
+        if (save_pending || strcmp(target.name,saved.name) || target.auth!=saved.auth) {
+            trace::Scope save({"wifi", "storage", "save_profile"}, origin);
+            if (!storage || slot==limit) save.result=ESP_ERR_INVALID_STATE;
+            else {
+                if (save_pending) save.result=nvs_set_blob(storage,keys[slot],&target,sizeof target);
+                if (save.result==ESP_OK) save.result=nvs_set_u8(storage,"last_slot",slot);
+                if (save.result==ESP_OK) save.result=nvs_commit(storage);
+                catalog();
+            }
+            save_pending=save_pending && save.result!=ESP_OK;
         }
     }
     char ip[16]{};
@@ -350,9 +474,9 @@ void poll_link()
 
 void execute(const Command &cmd)
 {
-    trace::finish(attempt, ESP_ERR_INVALID_STATE);
     if (cmd.action == Action::scan) {
         if (trying) {
+            trace::finish(attempt, ESP_ERR_INVALID_STATE);
             local_leave();
             trying = false;
             deadline = 0;
@@ -364,12 +488,36 @@ void execute(const Command &cmd)
     trace::Scope event({"wifi", "radio", cmd.action == Action::forget ? "forget" :
                         cmd.action == Action::disconnect ? "disconnect" :
                         cmd.action == Action::join ? "join" : "reconnect"}, origin);
-    if (cmd.action == Action::reconnect && cmd.profile.name[0] &&
-        (cmd.profile.auth != saved.auth || strcmp(cmd.profile.name, saved.name))) {
-        event.result = ESP_ERR_NOT_FOUND;
-        state("Saved network changed - rescan");
+    const unsigned slot=slot_for(cmd.profile.name,cmd.profile.auth);
+    if (cmd.action==Action::forget) {
+        if (slot==limit) { event.result=ESP_ERR_NOT_FOUND; state("No saved network"); return; }
+        event.result=nvs_erase_key(storage,keys[slot]);
+        if (event.result==ESP_OK) event.result=nvs_commit(storage);
+        if (event.result!=ESP_OK) { state("Forget failed"); return; }
+        catalog();
+        if (selection.active) selection.count=selection.cursor=0;
+        if (target.auth!=cmd.profile.auth || strcmp(target.name,cmd.profile.name)) {
+            state("Forgotten");
+            return;
+        }
+    }
+    if (cmd.action==Action::join && slot==limit && vacancy()==limit) {
+        event.result=ESP_ERR_NO_MEM;
+        state("Profiles full");
         return;
     }
+    Profile chosen{};
+    if (cmd.action==Action::reconnect) {
+        if (!cmd.profile.name[0]) chosen=saved;
+        else read_slot(slot,chosen);
+        if (!valid(chosen)) {
+            event.result=ESP_ERR_NOT_FOUND;
+            state("No saved network");
+            return;
+        }
+    }
+    selection={};
+    trace::finish(attempt, ESP_ERR_INVALID_STATE);
     if (cmd.action == Action::join || cmd.action == Action::reconnect) {
         const bool switching = cmd.action == Action::join && valid(saved) &&
             (strcmp(cmd.profile.name, saved.name) || cmd.profile.auth != saved.auth);
@@ -381,20 +529,16 @@ void execute(const Command &cmd)
     want = trying = online = save_pending = false;
     wipe(target);
     if (cmd.action == Action::forget) {
-        auto err = storage ? nvs_erase_key(storage, "profile") : ESP_FAIL;
-        if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
-        if (err == ESP_OK) err = nvs_commit(storage);
         wifi_config_t blank{};
-        auto cleared = esp_wifi_set_config(WIFI_IF_STA, &blank);
-        event.result = err != ESP_OK ? err : cleared;
-        if (err == ESP_OK) { wipe(saved); publish_saved(); }
-        state(err != ESP_OK ? "Forget failed" : cleared == ESP_OK ? "Forgotten" : "Saved removed; reset WiFi");
+        event.result=esp_wifi_set_config(WIFI_IF_STA,&blank);
+        state(event.result==ESP_OK ? "Forgotten" : "Saved removed; reset WiFi");
     } else if (cmd.action == Action::disconnect) {
         event.result = disconnect_result;
         state(disconnect_result == ESP_OK ? "Disconnected" : "Disconnect failed");
     }
     else {
-        target = cmd.action == Action::join ? cmd.profile : saved;
+        target = cmd.action == Action::join ? cmd.profile : chosen;
+        wipe(chosen);
         if (!valid(target)) {
             event.result = ESP_ERR_NOT_FOUND;
             state("No saved network");
@@ -444,6 +588,12 @@ void flush_power()
         parent = power_parent;
         pending_power = -1;
     }
+    if (value && !want && valid(saved)) {
+        target=saved;
+        want=true;
+        deadline=0;
+        origin=parent;
+    }
     trace::Scope save({"wifi", "storage", "save_power"}, parent);
     save.result = storage ? nvs_set_u8(storage, "power", uint8_t(value)) : ESP_ERR_INVALID_STATE;
     if (save.result == ESP_OK) save.result = nvs_commit(storage);
@@ -456,9 +606,7 @@ esp_err_t init()
 {
     if (nvs_flash_init() == ESP_OK &&
         nvs_open("v2_wifi", NVS_READWRITE, &storage) == ESP_OK) {
-        size_t size = sizeof(saved);
-        if (nvs_get_blob(storage, "profile", &saved, &size) != ESP_OK ||
-            size != sizeof(saved) || !valid(saved)) wipe(saved);
+        catalog();
     }
     auto err = esp_netif_init();
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return err;
@@ -500,12 +648,14 @@ void worker(void *)
 {
     auto boot = trace::begin({"wifi", "radio", "init"});
     { Guard guard; phase_parent = boot.id; }
+    Network identities[limit]{};
+    { Guard guard; known=identities; }
+    selection={};
     const auto result = init();
     if (result == ESP_OK) checkpoint(Stage::WifiInit);
     trace::finish(boot, result);
     if (result == ESP_OK) {
         state(storage ? "WiFi ON" : "WiFi ON - no storage");
-        publish_saved();
         target = saved;
         const bool has_profile = valid(target);
         {
@@ -518,6 +668,7 @@ void worker(void *)
         bool scan_only = has_profile && !want;
         for (;;) {
             flush_power();
+            bool choose=false;
             Command cmd{};
             {
                 Guard guard;
@@ -527,6 +678,10 @@ void worker(void *)
                     scan_only = false;
                 }
                 cmd = pending;
+                if (cmd.action!=Action::scan) {
+                    choose=choose_map && !online && cmd.action==Action::idle;
+                    choose_map=false;
+                }
                 if (cmd.action == Action::join) wipe(pending.profile);
                 pending.action = Action::idle;
             }
@@ -538,6 +693,20 @@ void worker(void *)
             {
                 Guard guard;
                 if (stopping) break;
+            }
+            if (choose) {
+                scan_only=false;
+                if (trying) {
+                    local_leave();
+                    trace::finish(attempt,ESP_ERR_INVALID_STATE);
+                }
+                trying=save_pending=false;
+                selection={};
+                selection.active=want=true;
+                delay_s=1;
+                origin=0;
+                deadline=0;
+                wipe(target);
             }
             poll_link();
             publish_marks();
@@ -593,6 +762,7 @@ void worker(void *)
     trace::finish(off, cleanup);
     {
         Guard guard;
+        known=nullptr;
         invalidate_clients();
         wipe(pending.profile);
         pending = {};
@@ -632,7 +802,11 @@ esp_err_t acquire(Demand &client)
         if (client.session == session) return ESP_OK;
         client.session = session;
         ++users;
-        if (client.mode_ == Demand::Mode::network) ++network_users;
+        if (client.mode_ != Demand::Mode::scan_only) ++network_users;
+        if (client.mode_ == Demand::Mode::map) {
+            ++map_users;
+            if (!info.ip[0]) choose_map=true;
+        }
         if (running) return ESP_OK;
         attempted = true;
         started = initialized = online = trying = save_pending = want = false;
@@ -674,7 +848,8 @@ void release(Demand &client)
 {
     Guard guard;
     if (client.session != session) return;
-    if (client.mode_ == Demand::Mode::network) --network_users;
+    if (client.mode_ != Demand::Mode::scan_only) --network_users;
+    if (client.mode_ == Demand::Mode::map && !--map_users) choose_map=false;
     client.session = 0;
     if (--users == 0) {
         stopping = true;
@@ -775,7 +950,7 @@ bool request(Action action, const Network &network, const char *digits, uint32_t
         cmd.token = epoch;
         if (accepted) info.scan_status = "Scan queued";
     }
-    if (action == Action::reconnect && network.name[0]) {
+    if ((action == Action::reconnect && network.name[0]) || action == Action::forget) {
         accepted = accepted && matches_saved(network);
         cmd.profile.auth = network.auth;
         memcpy(cmd.profile.name, network.name, sizeof network.name);

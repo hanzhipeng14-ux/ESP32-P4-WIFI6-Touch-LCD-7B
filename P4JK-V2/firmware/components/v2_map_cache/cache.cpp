@@ -287,7 +287,7 @@ struct Pool {
         publish(c,Link::Connecting);
     }
     Download clients[3];
-    wifi::Demand token{};
+    wifi::Demand token{wifi::Demand::Mode::map};
     bool acquired{};
     char ip[16]{},ssid[33]{};
     void trim(int keep,uint32_t parent,const char *reason)
@@ -302,6 +302,7 @@ struct Pool {
             trace::Scope t({"map","wifi","map_release"},parent);
             wifi::release(token);
             acquired=false;
+            ip[0]=ssid[0]=0;
         }
     }
     bool online() const
@@ -752,7 +753,7 @@ esp_err_t run(Cache &c,uint32_t parent,Pool &pool)
     Key key{};
     auto err=load(key,parent);
     if (err || c.cancel) return err?err:ESP_ERR_INVALID_STATE;
-    if (pool.acquired && !pool.online()) pool.trim(0,parent,"net_trim_link");
+    if (pool.acquired && pool.ip[0] && !pool.online()) pool.trim(0,parent,"net_trim_link");
     c.step=Step::Network;
     if (!pool.acquired) {
         trace::Scope t({"map","wifi","map_acquire"},parent);
@@ -766,6 +767,11 @@ void worker(void *arg)
 {
     auto &c=*static_cast<Cache *>(arg);
     Pool pool{};
+    if (!c.shutdown) {
+        trace::Scope op({"map","wifi","map_acquire"},c.parent);
+        op.result=wifi::acquire(pool.token);
+        pool.acquired=op.result==ESP_OK;
+    }
     for (;;) {
         {
             trace::Scope t({"map","cache","map_load"},c.parent);
