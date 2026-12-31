@@ -118,7 +118,7 @@ void update_power(uint32_t now)
 #endif
     if (ui.details && lv_tick_elaps(ui.opened)>=8000) close_details();
     if (ui.details) {
-        char info[108]="INA226    --%    |    -- V    |    -- mA    |    -- W";
+        char info[192]="INA226    --%    |    -- V    |    -- mA    |    -- W";
 #ifndef P4_SIM
         if (level>=0) {
             const int mv=power.millivolts,ma=power.milliamps;
