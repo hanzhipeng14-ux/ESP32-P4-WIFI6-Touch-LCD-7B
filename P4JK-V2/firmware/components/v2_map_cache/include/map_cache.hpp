@@ -29,6 +29,13 @@ struct Mosaic {
     void *client{};
     esp_err_t (*blit)(void *,const uint8_t *,uint8_t *,int,int){};
     uint8_t *dst{};
+    // Previous attached sheet stays immutable until the worker publishes ready.
+    const uint8_t *source{};
+    int source_w{},source_h{},source_left{},source_top{};
+    Camera origin{};
+    struct Span { int sx{},sy{},x{},y{},w{},h{}; };
+    Span overlap(const Slot *,int hits,Camera) const;
+    esp_err_t (*move)(void *,const uint8_t *,uint8_t *,Span){};
     int left{},top{},width{},height{},filled{};
     std::atomic<bool> published{};
     std::atomic<uint32_t> elapsed{};

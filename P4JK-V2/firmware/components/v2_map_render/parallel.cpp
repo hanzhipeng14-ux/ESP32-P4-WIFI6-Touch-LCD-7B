@@ -59,9 +59,10 @@ struct View::Parallel {
         front=c.memory.take(bytes);
         back=front?c.memory.take(bytes):nullptr;
         if (!back) return false;
-        for (auto &task:tasks) {
+        for (int i=0;i<2;++i) {
+            auto &task=tasks[i];
             if (xTaskCreatePinnedToCoreWithCaps(loop,"rgb_stripes",4096,this,2,&task,
-                    tskNO_AFFINITY,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)!=pdPASS) {
+                    i==0?1:tskNO_AFFINITY,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)!=pdPASS) {
                 task=nullptr;
                 return false;
             }
@@ -150,7 +151,7 @@ void View::compose(Cache &c,Camera goal)
         return;
     }
     if (c.cancel || c.shutdown || c.handoff>=0 || c.step!=Step::Complete ||
-        !shown || shown!=c.count || shown!=c.ready || failed || goal.z!=c.camera.z || !bearing) {
+        !shown || shown!=c.count || shown!=c.ready || failed || goal.z!=c.camera.z || sheet) {
         if (parallel) parallel->hide(*this);
         return;
     }

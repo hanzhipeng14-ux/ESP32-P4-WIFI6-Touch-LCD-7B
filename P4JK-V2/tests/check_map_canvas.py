@@ -6,6 +6,32 @@ ROOT = Path(__file__).resolve().parents[1] / "firmware/components"
 
 
 class Canvas(unittest.TestCase):
+    def test_pan_overlap_and_worker_lifetime(self):
+        for zoom in (3, 13, 18):
+            world = 256 << zoom
+            for centre in (0, 511, world-15):
+                for d in (-1024,-333,-1,0,1,255,512,1024):
+                    goal=(centre+d)%world
+                    a=-((centre-512)%256)
+                    b=-((goal-512)%256)
+                    offset=(goal-centre+b-a+world//2)%world-world//2
+                    self.assertEqual(offset%256,0)
+                    for x in range(0,1280,256):
+                        if 0<=x+offset<1280:
+                            self.assertEqual((goal+b+x)%world,(centre+a+x+offset)%world)
+        for offset in range(256):
+            height=((556+offset+255)//256)*256
+            crop=max(0,min(offset-138,height-832))
+            self.assertLessEqual(crop,offset)
+            self.assertGreaterEqual(crop+min(832,height),556+offset)
+            self.assertLessEqual(crop+min(832,height),height)
+        source=(ROOT/'v2_map_render/track_render.cpp').read_text('utf8')
+        self.assertLess(source.index("while (p.busy.load())"),source.index("vTaskDeleteWithCaps"))
+        self.assertLess(source.index("vTaskDeleteWithCaps"),source.index("drop(p.pixels"))
+        self.assertNotIn("lv_",source.split("static void work(",1)[1].split("bool begin(",1)[0])
+        nav=(ROOT/'v2_map_app/navigation.hpp').read_text('utf8')
+        self.assertLess(nav.index("consume(target)"),nav.index("target=preview"))
+
     def test_north_up_grid(self):
         for x in range(256):
             for y in (0, 1, 211, 212, 213, 255):

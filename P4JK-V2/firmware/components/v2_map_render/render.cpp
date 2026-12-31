@@ -256,6 +256,7 @@ void View::highlight(Style style)
 }
 void View::switch_layer(Cache &c,Style style)
 {
+    drop_pan(c);
     stop_frames(c);
     // Coordinator is idle. Detach all LVGL descriptors before force-dropping the old tiles.
     hide_prior(c);
@@ -476,6 +477,20 @@ void View::update(Cache &c)
     if (auto us=c.mosaic.elapsed.exchange(0)) map_prepare_time(MapPart::Pack,us);
     if (auto us=c.prior.build_us.exchange(0)) map_prepare_time(MapPart::Capture,us);
     if (!prior && c.prior.available && !shown) show_prior(c,c.camera);
+    // Consume the completed CPU1 mosaic directly. Avoid creating then deleting
+    // a full set of LVGL objects for a hot pan. Restore the tile path on failure.
+    if (!sheet && !packed && !failed && !fallback && !c.rotate && !c.cancel && ready>shown &&
+        ready==c.count && c.mosaic.published && c.mosaic.dst) {
+        const int old=shown;
+        shown=ready;
+        if (prior) hide_prior(c);
+        pack(c);
+        if (!sheet) shown=old;
+        else {
+            trace::Scope present({"map","render","map_show"},c.parent);
+            lv_obj_invalidate(sheet);
+        }
+    }
     while (shown<ready && !failed) {
         const auto &slot=c.slots[shown];
         trace::Scope t({"map","render","map_show"},slot.parent);
@@ -698,6 +713,7 @@ void View::stage(Cache &c)
 {
     auto &m=c.mosaic;
     m.dst=nullptr;
+    m.source=nullptr;
     m.client=nullptr;
     if (c.rotate || !c.done) return;
     if (!buffer) reserve_canvas(c);
@@ -722,6 +738,16 @@ void View::stage(Cache &c)
         if (!spare) alloc.result=ESP_ERR_NO_MEM;
     }
     m.dst=spare;
+    m.move=[](void *client,const uint8_t *src,uint8_t *dst,Mosaic::Span r) {
+        return transfer(client,src,stride/3,4*side,r.sx,r.sy,r.w,r.h,
+                        dst,stride/3,4*side,r.x,r.y,1.f);
+    };
+    if (spare && history.data==buffer && prior_complete && !c.bypass) {
+        m.source=buffer;
+        m.source_w=history.header.w; m.source_h=history.header.h;
+        m.source_left=left; m.source_top=top;
+        m.origin=c.prior.camera;
+    }
 }
 
 void View::release_canvas(Cache &c)
@@ -887,6 +913,7 @@ void View::show_prior(Cache &c,Camera target)
 }
 void View::prepare(Cache &c,Camera target)
 {
+    drop_pan(c);
     if (parallel && heap_caps_get_free_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)<9*1024*1024)
         stop_frames(c);
     restore_sheet(c);
@@ -895,6 +922,8 @@ void View::prepare(Cache &c,Camera target)
         heap_caps_get_free_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)>=5*1024*1024) {
         // Reuse the previous sheet without copying its pixels.
         hide_prior(c);
+        prior_complete=c.done && c.step==Step::Complete && !c.cancel;
+        for (int i=0;prior_complete && i<c.count;++i) prior_complete=c.slots[i].complete;
         history=raster;
         prior=sheet;
         sheet=nullptr;
@@ -1027,6 +1056,7 @@ void View::reset()
 }
 void View::destroy(Cache &c)
 {
+    drop_pan(c);
     stop_frames(c);
     map_sources(nullptr,0,nullptr,nullptr,nullptr);
     hide_prior(c);

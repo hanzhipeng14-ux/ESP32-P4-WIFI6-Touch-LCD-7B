@@ -383,6 +383,7 @@ void tick(lv_timer_t *timer)
         configure(s);
         if (s.configuring) return;
     }
+    s.nav.consume(s.target);
     if (s.cache.rotate && s.cache.done && !s.nav.active &&
         (s.cache.step==Step::Memory || s.view.failed)) {
         trace::Scope low({"map","render","map_dir_low"},s.cache.parent);
@@ -478,6 +479,7 @@ void tick(lv_timer_t *timer)
         }
     }
     s.view.refresh_trail(s.nav.active?s.nav.preview:s.target,moving);
+    const bool had_sheet=s.view.sheet!=nullptr;
     const int before=s.view.shown;
     s.view.update(s.cache);
     if (c.done && !s.nav.active && lv_tick_elaps(s.planned)>1500) s.view.trim(c);
@@ -490,11 +492,12 @@ void tick(lv_timer_t *timer)
             if (previous==s.view.packed || esp_timer_get_time()>=deadline) break;
         }
     }
-    if (s.nav.redraw || before!=s.view.shown) {
+    if (s.nav.redraw || before!=s.view.shown || (!had_sheet && s.view.sheet)) {
         s.view.preview(s.cache,s.nav.active?s.nav.preview:s.target);
         s.nav.redraw=false;
     }
     if (c.rotate && c.done) s.view.compose(c,goal);
+    s.view.pan_frame(c,goal,s.nav.active && s.nav.drag && !s.nav.pinch);
 }
 void retry(lv_event_t *)
 {

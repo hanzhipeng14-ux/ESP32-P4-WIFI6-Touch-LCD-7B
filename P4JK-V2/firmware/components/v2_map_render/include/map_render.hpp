@@ -4,6 +4,11 @@
 namespace v2::track { struct Dot; }
 namespace v2::maps {
 struct View {
+    struct Pan;
+    Pan *pan{};
+    uint32_t pan_retry{},pan_used{};
+    void pan_frame(Cache &,Camera,bool);
+    void drop_pan(Cache &);
     struct Parallel;
     Parallel *parallel{};
     bool parallel_failed{};
@@ -79,6 +84,7 @@ struct View {
     void stage(Cache &);
     void trim(Cache &);
     int packed{},left{},top{};
+    bool prior_complete{};
     bool fallback{};
     void reserve_canvas(Cache &);
     void release_canvas(Cache &);

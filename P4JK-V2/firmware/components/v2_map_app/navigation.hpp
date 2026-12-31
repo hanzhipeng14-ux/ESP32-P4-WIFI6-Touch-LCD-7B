@@ -10,6 +10,17 @@ struct Navigation {
     uint32_t zoom_changed{};
     trace::Operation action{};
     int ax{},ay{},distance{};
+    int latest_x{},latest_y{};
+    bool pending{};
+    void consume(Camera target)
+    {
+        if (!pending) return;
+        pending=false;
+        const Camera next=move(target,ax,ay,latest_x,latest_y,target.z);
+        if (next.x==preview.x && next.y==preview.y && next.z==preview.z) return;
+        preview=next;
+        redraw=true;
+    }
     bool active{},blocked{},pinch{},drag{},redraw{},lifting{};
 
     void cancel()
@@ -27,6 +38,7 @@ struct Navigation {
     {
         if (!n) {
             if (!active) { blocked=false; return false; }
+            consume(target);
             bool commit=active && (drag || (pinch && preview.z!=target.z));
             if (commit) target=preview;
             if (action.id) trace::finish(action,commit?ESP_OK:ESP_ERR_INVALID_STATE);
@@ -58,6 +70,7 @@ struct Navigation {
                 if (span<40) return false;
                 if (action.id) trace::finish(action,ESP_ERR_INVALID_STATE);
                 action=trace::begin({"map","ui","map_pinch"},parent);
+                consume(target);
                 pinch=true;
                 drag=false;
                 ax=x;
@@ -80,7 +93,10 @@ struct Navigation {
                 drag=true;
                 action=trace::begin({"map","ui","map_pan"},parent);
             }
-            preview=move(target,ax,ay,x,y,target.z);
+            latest_x=x;
+            latest_y=y;
+            pending=true;
+            return false;
         }
         redraw=true;
         return false;

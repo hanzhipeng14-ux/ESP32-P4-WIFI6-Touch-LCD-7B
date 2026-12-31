@@ -12,6 +12,7 @@
 #include "freertos/task.h"
 #include "freertos/idf_additions.h"
 #include <ctime>
+#include <cmath>
 #include <cstring>
 #include <cstdlib>
 namespace v2::maps {
@@ -30,6 +31,31 @@ void Mosaic::begin(const Slot *slots,int n)
     width-=left;
     height-=top;
     if (width>5*side || height>4*side || width*height!=n*side*side) dst=nullptr;
+}
+
+Mosaic::Span Mosaic::overlap(const Slot *slots,int hits,Camera camera) const
+{
+    if (!dst || !source || source==dst || camera.z!=origin.z || hits<2) return {};
+    const double pixels=world(camera.z);
+    int dx=int(std::round(camera.x*pixels)-std::round(origin.x*pixels))+left-source_left;
+    dx=int(std::remainder(double(dx),pixels));
+    const int dy=int(std::round(camera.y*pixels)-std::round(origin.y*pixels))+top-source_top;
+    if (dx%side || dy%side) return {};
+    const int x=dx<0?-dx:0,y=dy<0?-dy:0;
+    const int right=width<source_w-dx?width:source_w-dx;
+    const int bottom=height<source_h-dy?height:source_h-dy;
+    if (right<=x || bottom<=y) return {};
+    // Only reuse complete L1 hits. Predicted or missing tiles may differ.
+    int matched=0;
+    for (int i=0;i<hits;++i) {
+        const auto &s=slots[i];
+        const int u=s.tile.left-left,v=s.tile.top-top;
+        if (u<x || v<y || u>=right || v>=bottom) continue;
+        if (!s.complete || !s.pixels || u%side || v%side) return {};
+        ++matched;
+    }
+    if (matched<2 || matched*side*side!=(right-x)*(bottom-y)) return {};
+    return {x+dx,y+dy,x,y,right-x,bottom-y};
 }
 
 bool Mosaic::copy(const Slot &s)
@@ -55,12 +81,12 @@ bool Mosaic::copy(const Slot &s)
 }
 
 namespace {
-void stage_base(Cache &c,const Slot &slot)
+void stage_base(Cache &c,const Slot &slot,bool resident=false)
 {
     auto &m=c.mosaic;
     if (!m.dst || c.cancel || c.shutdown) return;
     trace::Scope copy({"map","render","map_pack"},slot.parent);
-    if (!m.copy(slot)) { copy.result=ESP_ERR_INVALID_SIZE; return; }
+    if (!resident && !m.copy(slot)) { copy.result=ESP_ERR_INVALID_SIZE; return; }
     if (++m.filled==c.count) m.published=true;
 }
 
@@ -787,7 +813,29 @@ void worker(void *arg)
             trace::Scope t({"map","cache","map_load"},c.parent);
             trace::Scope source({"map","cache",c.style==Style::Satellite?"map_load_img":
                                   c.style==Style::Terrain?"map_load_ter":"map_load_vec"},t.id());
-            for (int i=0;i<c.hits && !c.cancel;++i) stage_base(c,c.slots[i]);
+            auto &m=c.mosaic;
+            Mosaic::Span span{};
+            if (!c.cancel && !c.shutdown && m.client && m.move && m.source) {
+                span=m.overlap(c.slots,c.hits,c.camera);
+                if (span.w) {
+                    trace::Scope copy({"map","render","map_pack"},source.id());
+                    const auto begin=esp_timer_get_time();
+                    copy.result=m.move(m.client,m.source,m.dst,span);
+                    m.elapsed.fetch_add(uint32_t(esp_timer_get_time()-begin));
+                    if (copy.result!=ESP_OK) {
+                        trace::Scope fault({"map","render","map_ppa_fail"},copy.id());
+                        fault.result=copy.result;
+                        span={};
+                        m.client=nullptr;
+                    }
+                }
+            }
+            m.source=nullptr;
+            for (int i=0;i<c.hits && !c.cancel;++i) {
+                const auto &slot=c.slots[i];
+                const int x=slot.tile.left-m.left,y=slot.tile.top-m.top;
+                stage_base(c,slot,x>=span.x && x<span.x+span.w && y>=span.y && y<span.y+span.h);
+            }
             c.result=t.result=source.result=(c.step==Step::Complete ? ESP_OK : run(c,source.id(),pool));
             if (!build_preview(c)) c.memory.drop(c.prior.next,Preview::bytes);
             if (c.cancel) {
