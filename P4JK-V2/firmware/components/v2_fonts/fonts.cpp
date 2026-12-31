@@ -31,8 +31,8 @@ namespace {
 constexpr unsigned roles=unsigned(Role::Count);
 // Library and LibraryNumber have no entries in first_frame.inc, so every glyph
 // is rasterised from the TF card. Library mirrors Detail at 16 px and
-// LibraryNumber mirrors Number at 29 px.
-constexpr unsigned sizes[]={16,16,18,20,24,28,72,29,20,20,18,14,18,16,29};
+// LibraryNumber is reserved for the map speed dial.
+constexpr unsigned sizes[]={16,16,18,20,24,28,72,29,20,20,18,14,18,16,48};
 static_assert(sizeof(sizes)/sizeof(*sizes)==roles);
 lv_font_t faces[roles]{};
 struct Key { uint32_t cp; unsigned role; };
@@ -174,14 +174,23 @@ void raster(FT_Face ft,Glyph &g)
     if (advance<=0 || advance>long(size+4) || b.width>size+8 || b.rows>size+8 ||
         b.pitch<int(b.width) || b.pixel_mode!=FT_PIXEL_MODE_GRAY ||
         bottom< -100 || bottom>100 || slot->bitmap_left< -100 || slot->bitmap_left>100) return;
-    const unsigned stride=(b.width+1)/2;
+    const bool speed=g.key.role==unsigned(Role::LibraryNumber);
+    // Keep three digits within 90 px. Fall back to the built-in large digits
+    // if a custom TF face is too wide for this dial.
+    if (speed && b.width>29) return;
+    const unsigned width=b.width+(speed?1:0);
+    const unsigned stride=(width+1)/2;
     if (job.used+stride*b.rows>sizeof(cache->pixels)) return;
     g.offset=job.used;
-    g.w=b.width;
+    g.w=width;
     g.h=b.rows;
     g.left=slot->bitmap_left;
     g.bottom=bottom;
     g.advance=advance;
+    if (speed) {
+        g.advance=g.key.cp=='-'?22:30;
+        g.left=(int(g.advance)-int(width))/2;
+    }
     if (g.key.role==unsigned(Role::Clock) && g.key.cp>='0' && g.key.cp<='9') {
         g.advance=46;
         g.left=(46-int(g.w))/2;
@@ -189,8 +198,18 @@ void raster(FT_Face ft,Glyph &g)
     for (unsigned y=0;y<b.rows;++y) {
         auto *src=b.buffer+y*b.pitch;
         auto *dst=cache->pixels+job.used;
-        for (unsigned x=0;x<b.width;x+=2)
-            dst[x/2]=(src[x]&0xf0) | (x+1<b.width ? src[x+1]>>4 : 0);
+        if (speed) {
+            // Thicken once during rasterisation, without a second draw pass.
+            for (unsigned x=0;x<width;++x) {
+                uint8_t alpha=x<b.width?src[x]:0;
+                if (x && src[x-1]>alpha) alpha=src[x-1];
+                if (x&1) dst[x/2]|=alpha>>4;
+                else dst[x/2]=alpha&0xf0;
+            }
+        } else {
+            for (unsigned x=0;x<b.width;x+=2)
+                dst[x/2]=(src[x]&0xf0) | (x+1<b.width ? src[x+1]>>4 : 0);
+        }
         job.used+=stride;
     }
 }

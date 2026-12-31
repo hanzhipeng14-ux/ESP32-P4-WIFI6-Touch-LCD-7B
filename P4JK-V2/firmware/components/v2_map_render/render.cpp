@@ -12,7 +12,7 @@
 #include <cstdio>
 #include <cmath>
 #include <cstring>
-extern "C" { LV_FONT_DECLARE(settings_body) LV_FONT_DECLARE(settings_number) }
+extern "C" { LV_FONT_DECLARE(settings_body) LV_FONT_DECLARE(settings_sensor) }
 #include "truck_images.inc"
 #include "beam.inc"
 namespace v2::maps {
@@ -439,9 +439,9 @@ bool View::create(lv_event_cb_t retry,lv_event_cb_t locate,lv_event_cb_t select)
     speed=lv_label_create(card);
     if (!speed) return false;
     lv_label_set_text_static(speed,"--");
-    lv_obj_set_style_text_font(speed,fonts::face(fonts::Role::LibraryNumber,&settings_number),0);
+    lv_obj_set_style_text_font(speed,fonts::face(fonts::Role::LibraryNumber,&settings_sensor),0);
     lv_obj_set_style_text_color(speed,lv_color_hex(0xf5faff),0);
-    lv_obj_align(speed,LV_ALIGN_TOP_MID,0,32);
+    lv_obj_align(speed,LV_ALIGN_TOP_MID,0,25);
     auto *unit=lv_label_create(card);
     if (!unit) return false;
     lv_label_set_text_static(unit,"km/h");
