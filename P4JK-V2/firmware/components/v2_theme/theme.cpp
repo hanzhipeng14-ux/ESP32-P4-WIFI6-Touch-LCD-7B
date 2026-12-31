@@ -18,12 +18,16 @@ namespace {
 // Published values. The page and the map read them from the LVGL thread; the
 // worker stores a complete snapshot before clearing the busy flag.
 std::atomic<uint8_t> mode_v{0}, bright_v{100}, dim_v{40};
-std::atomic<bool> night_v{}, ready_v{}, busy{}, dirty{};
+std::atomic<bool> night_v{}, ready_v{}, busy{};
 std::atomic<uint8_t> source_v{uint8_t(Source::Unset)};
 std::atomic<esp_err_t> result{ESP_OK};
 enum class Field { Mode, Bright, Dim };
-Field field=Field::Mode, next_field=Field::Mode;
-uint8_t pending{}, next_value{};
+Field field=Field::Mode;
+uint8_t pending{};
+struct Edit { uint8_t value; uint32_t parent; };
+Edit edits[3]{};
+unsigned dirty{};
+int64_t retry_at{};
 Setter setter{};
 int applied=-1;
 trace::Operation op{};
@@ -81,8 +85,15 @@ void apply()
     const int percent=backlight();
     // The board support routine logs on every call, so only touch it on change.
     if (percent==applied) return;
-    applied=percent;
-    setter(percent);
+    const auto now=esp_timer_get_time();
+    if (now<retry_at) return;
+    if (setter(percent)==ESP_OK) {
+        applied=percent;
+        retry_at=0;
+    } else {
+        applied=-1;
+        retry_at=now+500000;
+    }
 }
 void refresh()
 {
@@ -118,7 +129,8 @@ void read_info(void *)
     bool stored=false;
     if (!esp_ptr_internal(&h)) status=ESP_ERR_INVALID_STATE;
     else {
-        auto err=nvs_open("v2_theme",NVS_READONLY,&h);
+        auto err=nvs_flash_init();
+        if (!err) err=nvs_open("v2_theme",NVS_READONLY,&h);
         if (!err) {
             stored=read_u8(h,"mode",mode)==ESP_OK;
             read_u8(h,"bright",bright);
@@ -139,6 +151,7 @@ void read_info(void *)
     mode_v.store(mode>2 ? 0 : mode,std::memory_order_release);
     bright_v.store(clamp_bright(bright),std::memory_order_release);
     dim_v.store(clamp_dim(dim),std::memory_order_release);
+    result=status;
     ready_v.store(true,std::memory_order_release);
     trace::finish(op,status);
     busy.store(false,std::memory_order_release);
@@ -158,17 +171,22 @@ esp_err_t start_write(uint8_t value,Field which,uint32_t parent)
     }
     return ESP_OK;
 }
+// Single LVGL producer. Each field keeps its own last committed value,
+// independent of ongoing slider previews and the in-flight worker.
+esp_err_t drain()
+{
+    if (!dirty || busy.exchange(true)) return ESP_OK;
+    unsigned i=0;
+    while (!(dirty & (1u<<i))) ++i;
+    dirty&=~(1u<<i);
+    return start_write(edits[i].value,Field(i),edits[i].parent);
+}
 esp_err_t launch(uint8_t value,Field which,uint32_t parent)
 {
-    // A write is already in flight. Keep the latest value and flush it from
-    // poll() so a drag never loses the final position.
-    if (busy.exchange(true)) {
-        next_field=which;
-        next_value=value;
-        dirty.store(true,std::memory_order_release);
-        return ESP_OK;
-    }
-    return start_write(value,which,parent);
+    const auto i=unsigned(which);
+    edits[i]={value,parent};
+    dirty|=1u<<i;
+    return drain();
 }
 }
 
@@ -184,11 +202,8 @@ bool poll(uint32_t parent)
         refresh();
         return ready_v.load(std::memory_order_acquire);
     }
-    if (dirty.load(std::memory_order_acquire)) {
-        if (!busy.exchange(true)) {
-            dirty.store(false,std::memory_order_release);
-            start_write(next_value,next_field,parent);
-        }
+    if (dirty) {
+        drain();
         refresh();
         return ready_v.load(std::memory_order_acquire);
     }
@@ -222,6 +237,13 @@ int backlight()
     const int value=bright_v.load(std::memory_order_acquire);
     return night_v.load(std::memory_order_acquire) ? value*night_share/100 : value;
 }
+int applied_brightness() { return applied; }
+void preview_bright(int percent)
+{
+    bright_v=clamp_bright(percent);
+    apply();
+}
+void preview_dim(int percent) { dim_v=clamp_dim(percent); }
 esp_err_t save_mode(uint8_t value,uint32_t parent)
 {
     if (value>2) return ESP_ERR_INVALID_ARG;
@@ -243,6 +265,6 @@ esp_err_t save_dim(uint8_t percent,uint32_t parent)
     refresh();
     return launch(value,Field::Dim,parent);
 }
-bool saving() { return busy.load(std::memory_order_acquire); }
+bool saving() { return dirty || busy.load(std::memory_order_acquire); }
 esp_err_t saved() { return result.load(std::memory_order_acquire); }
 }

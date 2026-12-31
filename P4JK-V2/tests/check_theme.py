@@ -30,7 +30,7 @@ def main():
     cfgh = read("v2_map_config/include/map_config.hpp")
 
     # Interface: the setter is injected, so the module needs no board support.
-    for token in ("enum class Source", "using Setter = void (*)(int percent)",
+    for token in ("enum class Source", "using Setter = esp_err_t (*)(int percent)",
                   "void init(Setter", "bool poll(uint32_t", "bool night()",
                   "uint8_t mode()", "uint8_t bright()", "uint8_t dim()",
                   "int backlight()", "save_mode", "save_bright", "save_dim"):
@@ -65,7 +65,14 @@ def main():
     assert "vTaskDelete(nullptr)" in impl and "vTaskDeleteWithCaps(nullptr)" in impl
     assert "lv_obj" not in impl
     # A drag must not lose the final value.
-    assert "dirty.store(true" in impl and "start_write(next_value,next_field,parent)" in impl
+    assert "Edit edits[3]" in impl and "dirty|=1u<<i" in impl
+    assert "start_write(edits[i].value,Field(i),edits[i].parent)" in impl
+    assert "if (setter(percent)==ESP_OK)" in impl and "retry_at=now+500000" in impl
+    drag = page.split("void drag_value(",1)[1].split("void end_drag(",1)[0]
+    assert "preview_bright" in drag and "preview_dim" in drag and "save_" not in drag
+    assert "end_drag(code==LV_EVENT_RELEASED)" in page and "end_drag(false)" in page
+    assert "value<0?0:value>80?80:value" in page
+    assert "theme::dim()*255/100" in page and "theme::applied_brightness()" in page
     for name in ("theme_read", "theme_mode_save", "theme_bright_save", "theme_dim_save"):
         assert name in impl, name
 
@@ -143,8 +150,8 @@ def main():
     assert "veil_goal=goal" in render
 
     # Backlight: injected once, polled from the desktop timer, single panel start.
-    assert "void apply_backlight(int percent)" in diag
-    assert "bsp_display_brightness_set(percent)" in diag
+    assert "esp_err_t apply_backlight(int percent)" in diag
+    assert "return bsp_display_brightness_set(percent)" in diag
     assert "theme::init(&apply_backlight, 0);" in diag
     assert "theme::poll(0);" in diag
     assert diag.count("bsp_display_start_with_config(") == 1

@@ -7,7 +7,7 @@ namespace v2::theme {
 enum class Source : uint8_t { Unset, Forced, Light, Clock, Unsynchronised };
 // Applies a panel brightness percentage. Injected so this component owns no
 // board support dependency and the simulator needs no stub.
-using Setter = void (*)(int percent);
+using Setter = esp_err_t (*)(int percent);
 
 // LVGL thread. Starts the asynchronous NVS read and applies the backlight.
 void init(Setter setter, uint32_t parent);
@@ -25,6 +25,9 @@ uint8_t bright();
 uint8_t dim();
 // Final panel percentage for the current decision.
 int backlight();
+int applied_brightness();
+void preview_bright(int percent);
+void preview_dim(int percent);
 // Each save applies immediately and persists through the shared worker.
 esp_err_t save_mode(uint8_t mode, uint32_t parent);
 esp_err_t save_bright(uint8_t percent, uint32_t parent);

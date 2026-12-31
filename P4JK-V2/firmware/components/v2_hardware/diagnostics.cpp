@@ -259,9 +259,9 @@ void refresh_bar()
 // The theme module owns the day/night decision and the brightness value; the
 // board support routine only drives the PWM. It logs on every call, so the
 // theme module calls it only when the value actually changes.
-void apply_backlight(int percent)
+esp_err_t apply_backlight(int percent)
 {
-    bsp_display_brightness_set(percent);
+    return bsp_display_brightness_set(percent);
 }
 #endif
 
