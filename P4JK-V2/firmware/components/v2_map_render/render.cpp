@@ -1,4 +1,5 @@
 #include "map_render.hpp"
+#include "v2_storage.hpp"
 #include "v2_display_stats.hpp"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
@@ -592,7 +593,21 @@ void View::update(Cache &c)
                   active && c.decoding?"   解码中":"");
     if (done && !issue && disk!=2 && disk!=1) {
         if (disk==-1) state="TF 暂不可用";
-        if (disk==-4) state="TF 暂被占用";
+        using storage::Owner;
+        switch (storage::owner()) {
+        case Owner::Server: state="TF · 文件服务独占"; break;
+        case Owner::Tiles: state="TF · 地图读取"; break;
+        case Owner::Fonts: state="TF · 字体加载"; break;
+        case Owner::Record: state="TF · 轨迹保存"; break;
+        case Owner::History: state="TF · 轨迹读取"; break;
+        case Owner::Sync: state="TF · 补传读取"; break;
+        case Owner::Write: state="TF · 地图写入"; break;
+        case Owner::Preview: state="TF · 地图预览"; break;
+        case Owner::Road: state="TF · 行车记录"; break;
+        case Owner::Config: state="TF · 轨迹配置"; break;
+        case Owner::Maintenance: state="TF · 存储管理"; break;
+        default: if (disk==-4) state="TF · 空闲"; break;
+        }
         if (disk==-2) state="TF 数据异常";
         if (disk==-3) state="缓存受限";
         unsigned pending=c.disk.used.load();

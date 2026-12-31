@@ -3,6 +3,7 @@
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "GPS.hpp"
+#include "navigation.hpp"
 #include "v2_clock.hpp"
 #include "PinConfig.h"
 #include "v2_trace.hpp"
@@ -59,6 +60,8 @@ esp_err_t cleanup()
 }
 
 Position location;
+Snapshot filtered{};
+int64_t segment_start{};
 bool valid(Coordinates p)
 {
     return p.lon>=-1800000000 && p.lon<=1800000000 && p.lat>=-900000000 && p.lat<=900000000;
@@ -87,6 +90,7 @@ bool persist(Coordinates &point,bool write,uint32_t parent)
 void worker(void *context)
 {
     auto session=trace::begin({"system","sensors","sensor_session"},uint32_t(reinterpret_cast<uintptr_t>(context)));
+    Navigation filter{};
     Position pos=position();
     if (!pos.known) pos.known=persist(pos.last,false,session.id);
     Coordinates saved=pos.last;
@@ -242,9 +246,17 @@ void worker(void *context)
             const int old=pos.state;
             if (active && d.locked && d.fix.fixed && (parser.valid&mask)==mask && valid(point)) {
                 pos.state=d.fix.gsa_ms && d.fix.dimension==3?5:d.fix.gsa_ms && d.fix.dimension==2?4:3;
-                pos.known=true;
-                pos.last=point;
-                if (pos.first<0) pos.first=pos.elapsed;
+                const auto old_suspect=filter.suspect;
+                filter.update(d,point);
+                if (filter.suspect && old_suspect!=filter.suspect) {
+                    trace::Scope rejected({"map","gps","map_jump"},session.id);
+                    rejected.result=ESP_ERR_INVALID_RESPONSE;
+                }
+                if (filter.good.sample_ms && ms-filter.good.sample_ms<3000) {
+                    pos.known=true;
+                    pos.last={filter.good.values.longitude_e7,filter.good.values.latitude_e7};
+                } else pos.state=6;
+                if (pos.state!=6 && pos.first<0) pos.first=pos.elapsed;
                 if (ms-attempt>=60000) save();
             } else pos.state=!active?7:pos.first>=0?6:d.locked?2:1;
             if (pos.state!=old) {
@@ -253,6 +265,8 @@ void worker(void *context)
             }
             portENTER_CRITICAL(&mux);
             location=pos;
+            filtered=filter.good;
+            segment_start=filter.segment;
             *latest=d;
             portEXIT_CRITICAL(&mux);
         }
@@ -265,6 +279,7 @@ void worker(void *context)
     portENTER_CRITICAL(&mux);
     auto *finished=latest;
     latest=nullptr;
+    filtered={}; segment_start=0;
     location={};
     location.known=pos.known;
     location.last=pos.last;
@@ -277,6 +292,20 @@ void worker(void *context)
     if (wanted || recording) ensure_worker(0);
     vTaskDelete(nullptr);
 }
+}
+
+Position navigation(Snapshot &out,int64_t &segment)
+{
+    portENTER_CRITICAL(&mux);
+    auto result=location;
+    out=filtered;
+    segment=segment_start;
+    portEXIT_CRITICAL(&mux);
+    if (!out.sample_ms || now()-out.sample_ms>=3000) {
+        out.state=State::Stale;
+        if (result.state>=3 && result.state<=5) result.state=6;
+    }
+    return result;
 }
 
 Position position()

@@ -45,7 +45,8 @@ bool sync_file(FILE *f,uint32_t parent)
     return false;
 }
 struct Pack {
-    bool held=storage::claim_files();
+    explicit Pack(storage::Owner owner):held(storage::claim_files(owner)) {}
+    bool held;
     FILE *f{};
     Bank *bank{};
     int current{};
@@ -111,7 +112,7 @@ struct Pack {
 }
 esp_err_t read_pack(Window &window,Key k,uint8_t *dst,size_t &size,uint32_t parent)
 {
-    Pack p;
+    Pack p(storage::Owner::Tiles);
     p.window=&window;
     auto err=p.open(k,false,parent);
     if (err) return err;
@@ -127,7 +128,7 @@ esp_err_t read_pack(Window &window,Key k,uint8_t *dst,size_t &size,uint32_t pare
 }
 esp_err_t write_pack(Item *first,const Stop &stop,uint32_t parent,unsigned &written)
 {
-    Pack p;
+    Pack p(storage::Owner::Write);
     auto err=p.open(first->key,true,parent);
     if (err) return err;
     auto &b=p.bank[p.current];

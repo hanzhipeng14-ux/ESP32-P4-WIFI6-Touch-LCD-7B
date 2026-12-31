@@ -12,6 +12,7 @@
 
 namespace v2::track {
 std::atomic<unsigned> flags{7},days{3},color{},width{5},checked{},missing{},repaired{},revision{1};
+std::atomic<bool> paused,manual_sync;
 std::atomic<bool> reload{true},sync_now{},interacting{},online{},configured{},busy{},failed{},live{},changed{};
 std::atomic<uint32_t> last{};
 std::atomic<bool> gap{};
@@ -112,6 +113,7 @@ esp_err_t start(Resources &)
     auto *mem=alloc<State>();
     if (!mem) { failed=true; op.result=ESP_ERR_NO_MEM; return ESP_OK; }
     state=new(mem) State{};
+    paused=false; manual_sync=false; stopped=seen=last_time=0; cut=true;
     esp_fill_random(&state->session,sizeof(state->session));
     ready=false; ending=false; running=true;
     if (xTaskCreatePinnedToCoreWithCaps(worker,"trk_io",12288,nullptr,1,nullptr,1,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)!=pdPASS) {
@@ -148,7 +150,7 @@ bool latest_fix(Point &out)
 void sample()
 {
     if (!ready || !state) return;
-    if (!(flags&Record)) { sensors::track_gps(false); cut=true; stopped=0; state->parked=false; return; }
+    if (!(flags&Record)) { sensors::track_gps(false); cut=true; stopped=0; state->parked=false; paused=false; return; }
     if (writing.test_and_set()) return;
     Producer producer;
     if (!state->points) {cut=true;return;}
@@ -157,20 +159,26 @@ void sample()
     auto &s=*state;
     Snapshot g{},p{};
     auto now=ms();
-    auto fix=position();
-    if (!read(gps,now,g) || g.state!=sensors::State::Valid || fix.state<3 || fix.state>5 ||
+    int64_t segment{};
+    auto fix=navigation(g,segment);
+    if (g.state!=sensors::State::Valid || fix.state<3 || fix.state>5 ||
         (g.valid&(Latitude|Longitude))!=(Latitude|Longitude)) {cut=true;return;}
     if (g.sample_ms<=seen) return;
+    if (segment>seen || g.sample_ms-seen>3000) { cut=true; stopped=0; }
     seen=g.sample_ms;
     timeval tv{};
     gettimeofday(&tv,nullptr);
     int64_t utc=int64_t(tv.tv_sec)*1000+tv.tv_usec/1000-(now-g.sample_ms);
     if (utc<1577836800000LL) {cut=true;return;}
     const auto &v=g.values;
-    const bool slow=(g.valid&Speed) && v.speed_mps<0.8f;
+    const bool slow=(g.valid&Speed) && v.speed_mps==0;
+    if (paused && !(g.valid&Speed)) return;
     if (!slow) stopped=0;
     else if (!stopped) stopped=now;
     s.parked=stopped && now-stopped>=180000;
+    const bool stop_edge=stopped && now-stopped>=10000;
+    if (paused && slow) return;
+    if (!slow) paused=false;
     auto &fixpoint=s.latest;
     fixpoint.utc=utc;
     fixpoint.lat=v.latitude_e7;fixpoint.lon=v.longitude_e7;
@@ -180,7 +188,7 @@ void sample()
     if (read(pressure,now,p) && p.state==sensors::State::Valid && (p.valid&Pascals)) {
         fixpoint.valid|=Pascals;fixpoint.pressure=p.values.pressure_pa;
     }
-    if (!cut && slow && utc>=last_time && utc-last_time<60000 &&
+    if (!stop_edge && !cut && slow && utc>=last_time && utc-last_time<60000 &&
         std::abs(int64_t(lat)-v.latitude_e7)<700 && std::abs(int64_t(lon)-v.longitude_e7)<700) return;
     unsigned i=s.in;
     if (i-s.out>=capacity) {
@@ -197,13 +205,14 @@ void sample()
     last_time=utc;
     cut=false;
     s.in=i+1;
+    if (stop_edge) paused=true;
     trace::point({"track","gps","trk_point"},esp_timer_get_time(),0,ESP_OK,int(i+1-s.out));
 }
 Status status()
 {
     unsigned f=flags;
     return {bool(f&Record),bool(f&Upload),bool(f&Show),configured,online,live,busy,failed || gap,
-            days,color,width,queued,lost_count,checked,missing,repaired,last};
+            days,color,width,queued,lost_count,checked,missing,repaired,last,paused};
 }
 void command(Action a)
 {
@@ -215,8 +224,8 @@ void command(Action a)
     case Action::Days: days=days==1?3:days==3?7:days==7?30:1; break;
     case Action::Color: color=(color+1)%3; break;
     case Action::Width: width=width>=7?3:width+2; break;
-    case Action::Reload: reload=true; return;
-    case Action::Sync: sync_now=true; return;
+    case Action::Reload: manual_sync=true; reload=true; return;
+    case Action::Sync: manual_sync=true; sync_now=true; return;
     }
     changed=true;
     invalidate_history();

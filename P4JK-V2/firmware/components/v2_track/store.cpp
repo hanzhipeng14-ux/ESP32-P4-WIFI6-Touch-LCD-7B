@@ -27,7 +27,7 @@ static uint32_t sum(const Block &b)
 }
 static bool write_block(const Block &b)
 {
-    Access lock;
+    Access lock(storage::Owner::Record);
     if (!lock.ok) return false;
     char folder[96],path[160],temp[168];
     mkdir(root,0755);
@@ -88,7 +88,7 @@ bool save(State &s,unsigned n)
 // Close the TF lease before any network activity. A cursor is valid for one pass.
 Read next(Cursor &c,Block &b,int oldest,int newest,bool (*filter)(const Header &))
 {
-    Access lock;
+    Access lock(filter?storage::Owner::History:storage::Owner::Sync);
     if (!lock.ok) return Read::Again;
     if (!c.day) {
         DIR *dir=opendir(root);

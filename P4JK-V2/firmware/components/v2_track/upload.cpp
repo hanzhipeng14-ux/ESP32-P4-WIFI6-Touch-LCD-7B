@@ -103,7 +103,7 @@ bool parse(char *p,Config &c)
 }
 void load(State &s)
 {
-    Access lock;
+    Access lock(storage::Owner::Config);
     if (!lock.ok) return;
     trace::Scope op({"track","config","trk_config"});
     close_client(); reset(); online=false; configured=false;
@@ -222,7 +222,7 @@ bool reconcile(State &s,Packet &a)
         if (r==Read::End) {
             trace::point({"track","sync",gap?"trk_sync_fail":"trk_sync"},esp_timer_get_time(),0,
                          gap?ESP_ERR_INVALID_CRC:ESP_OK,int(checked));
-            reset();retry_ms=5000;audit.due=ms()+86400000;
+            manual_sync=false; reset();retry_ms=5000;audit.due=ms()+86400000;
             return true;
         }
         if (r==Read::Bad) gap=true;
@@ -267,6 +267,12 @@ void network(State &s,bool ending)
     if (now>=config_at && (reload || epoch!=storage::font_epoch())) {
         config_at=now+3000; load(s);
     }
+    static bool sleeping=false;
+    const bool stopped=paused.load();
+    if (stopped) s.follow=0;
+    if (!stopped && sleeping) {
+        sleeping=false; s.contact=0; backoff=0; sync_now=true;
+    }
     live=now<s.follow;
     // RAM backlog is separate from TF blocks whose server state is not known yet.
     const unsigned first=s.sent<s.out.load()?s.out.load():s.sent;
@@ -282,6 +288,13 @@ void network(State &s,bool ending)
         online=false; connected=false; live=false; s.follow=0;
         return;
     }
+    if (stopped && !sleeping) { sleeping=true; s.contact=0; }
+    if (stopped && !pending && !manual_sync) {
+        if (busy) { reset(); sync_now=true; }
+        if (client) close_client();
+        online=false;
+        return;
+    }
     if (!connected) {
         connected=true; sync_now=true; s.contact=0; backoff=0; retry_ms=5000;
         metric("trk_online",pending);
@@ -293,7 +306,7 @@ void network(State &s,bool ending)
         reset();
         sync_now=true;
     }
-    if (!busy && (sync_now || now>=audit.due) && !interacting && !live) {
+    if ((!stopped || manual_sync) && !busy && (sync_now || now>=audit.due) && !interacting && !live) {
         audit.block=alloc<Block>();
         if (audit.block) {
             sync_now=false; busy=true;gap=false; checked=missing=repaired=0;
@@ -301,11 +314,11 @@ void network(State &s,bool ending)
             metric("trk_missing",0);
         } else {
             metric("trk_alloc",0,ESP_ERR_NO_MEM);
-            audit.due=now+5000;sync_now=false;
+            audit.due=now+5000;sync_now=false;manual_sync=false;
         }
     }
-    bool regular=now>=s.contact;
-    if (!regular && (!busy || interacting || live || s.contact-now<500)) return;
+    bool regular=(!stopped || pending) && now>=s.contact;
+    if (!regular && (!busy || interacting || live || (!stopped && s.contact-now<500))) return;
     Transfer transfer;
     if (!transfer.held) { close_client(); reset(); connected=false;online=false; return; }
     auto *a=alloc<Packet>();

@@ -94,8 +94,8 @@ void paint_map(Painter &p)
         auto s=track::status();
         static char lines[6][128],options[8][48];
         p.rect(250,78,758,172,18,0x112442,0x35516e);
-        snprintf(lines[0],128,"服务器  %s",!s.configured?"检查 TF 配置":!s.upload?"已停用":s.online?"已连接":"等待联网或重试");
-        snprintf(lines[1],128,"跟踪  %s",s.live?"实时  2 s":"普通  5 s");
+        snprintf(lines[0],128,"服务器  %s",!s.configured?"检查 TF 配置":!s.upload?"已停用":s.paused && !s.busy?"停车暂停":s.online?"已连接":"等待联网或重试");
+        snprintf(lines[1],128,"跟踪  %s",s.paused?"停车暂停":s.live?"实时  2 s":"普通  5 s");
         snprintf(lines[2],128,"待写 %u 点   缺口 %u 点",s.pending,s.lost);
         snprintf(lines[3],128,"%s  核对 %u  补传 %u / %u",s.busy?"同步中":"同步",s.checked,s.repaired,s.missing);
         snprintf(lines[4],128,"%s",files::view().active()?"文件服务占用 TF，等候写卡":s.error?"轨迹异常，请检查 TF 卡":"/config/track.json");

@@ -28,7 +28,7 @@ void Cache::flush_log(bool final)
     if (!n || (!final && (n<8 || touching || service!=2 || esp_timer_get_time()<retry_log))) return;
     retry_log=esp_timer_get_time()+5000000;
     trace::Scope op({"map","road","road_save"},parent);
-    if (!storage::claim_files()) { op.result=ESP_ERR_INVALID_STATE; return; }
+    if (!storage::claim_files(storage::Owner::Road)) { op.result=ESP_ERR_INVALID_STATE; return; }
     constexpr auto path=CONFIG_BSP_SD_MOUNT_POINT "/P4ROAD1.BIN";
     // Each row is independently verifiable. Do not truncate an existing file.
     FILE *file=fopen(path,"r+b");

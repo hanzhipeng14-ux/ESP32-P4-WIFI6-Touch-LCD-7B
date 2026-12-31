@@ -32,7 +32,9 @@ bool claim_fonts(uint32_t epoch);
 void release_fonts();
 uint32_t font_epoch();
 #endif
-bool claim_files();
+enum class Owner : uint8_t { Idle, Server, Tiles, Fonts, Record, History, Sync, Write, Preview, Road, Config, Maintenance };
+Owner owner();
+bool claim_files(Owner who=Owner::Server);
 void release_files(bool fonts_changed=true);
 esp_err_t request(Action action, uint32_t parent=0);
 // Destructive requests require the revision displayed in the confirmation dialog.

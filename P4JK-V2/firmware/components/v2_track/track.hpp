@@ -31,7 +31,8 @@ struct Header {
 struct Block { Header h; Point rows[batch]; };
 struct Config { char url[512],device[81],token[512]; };
 struct Access {
-    bool ok=storage::claim_files();
+    explicit Access(storage::Owner owner):ok(storage::claim_files(owner)) {}
+    bool ok;
     ~Access(){ if(ok) storage::release_files(false); }
 };
 struct Cursor { int day{}; unsigned index{}; };
@@ -50,6 +51,7 @@ struct State {
 };
 enum Flag : unsigned { Record=1, Upload=2, Show=4 };
 extern std::atomic<unsigned> flags,days,color,width,checked,missing,repaired,revision;
+extern std::atomic<bool> paused,manual_sync;
 extern std::atomic<bool> reload,sync_now,interacting,online,configured,busy,failed,live,changed;
 extern std::atomic<uint32_t> last;
 extern std::atomic<bool> gap;

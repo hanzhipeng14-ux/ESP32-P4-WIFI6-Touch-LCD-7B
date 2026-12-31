@@ -42,6 +42,24 @@ void stage(FormatStep step)
     ++status.revision;
 }
 bool enabled, files_held, fonts_held;
+Owner holder=Owner::Idle;
+unsigned waiting[6]{};
+unsigned priority(Owner who)
+{
+    switch (who) {
+    case Owner::Tiles: return 0;
+    case Owner::Record: case Owner::Fonts: case Owner::Config: return 1;
+    case Owner::History: return 2;
+    case Owner::Sync: return 3;
+    case Owner::Write: return 4;
+    default: return 5;
+    }
+}
+bool ahead(unsigned p)
+{
+    for (unsigned i=0;i<p;++i) if (waiting[i]) return true;
+    return false;
+}
 uint32_t epoch=1;
 trace::Operation pending{};
 
@@ -255,25 +273,54 @@ uint32_t font_epoch() { Guard guard; return epoch; }
 bool claim_fonts(uint32_t expected)
 {
     Guard guard;
-    if (!enabled || files_held || fonts_held || epoch!=expected || status.state!=State::Ready)
+    if (!enabled || files_held || fonts_held || ahead(1) || epoch!=expected || status.state!=State::Ready)
         return false;
     fonts_held=true;
     return true;
 }
 void release_fonts() { Guard guard; fonts_held=false; }
 #endif
-bool claim_files()
+Owner owner()
 {
     Guard guard;
-    if (!enabled || fonts_held || files_held || status.state!=State::Ready) return false;
-    files_held=true;
-    ++status.revision;
-    return true;
+    if (fonts_held) return Owner::Fonts;
+    if (files_held) return holder;
+    return status.busy()?Owner::Maintenance:Owner::Idle;
+}
+bool claim_files(Owner who)
+{
+    const auto p=priority(who);
+    // Never sleep on a UI request. Workers wait outside the critical section.
+    { Guard guard; ++waiting[p]; }
+    for (unsigned attempt=0;;++attempt) {
+        {
+            Guard guard;
+            if (!enabled || status.state!=State::Ready || (files_held && holder==Owner::Server)) {
+                --waiting[p];
+                return false;
+            }
+            if (!fonts_held && !files_held && !ahead(p)) {
+                --waiting[p];
+                files_held=true;
+                holder=who;
+                ++status.revision;
+                return true;
+            }
+            if (attempt>=(who==Owner::Tiles?4u:who==Owner::Record?2u:who==Owner::Server?0u:1u)) {
+                --waiting[p];
+                return false;
+            }
+        }
+#ifndef P4_SIM
+        vTaskDelay(1);
+#endif
+    }
 }
 void release_files(bool fonts_changed)
 {
     Guard guard;
     files_held=false;
+    holder=Owner::Idle;
     if (fonts_changed) ++epoch;
     ++status.revision;
 }

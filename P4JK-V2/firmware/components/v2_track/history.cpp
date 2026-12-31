@@ -45,6 +45,17 @@ bool append(List &l,const Point &p,unsigned age,bool cut,Window w)
         auto &last=l.dots[l.count-1];
         double min=w.r*unit/600;
         if (std::abs(last.x-d.x)<min && std::abs(last.y-d.y)<min) return true;
+        // Merge short straight runs within one screen pixel. Retain bends and reversals.
+        if (l.count>=2 && !last.cut && last.age==age) {
+            const auto &a0=l.dots[l.count-2];
+            double x=last.x-a0.x,y=last.y-a0.y,u=d.x-last.x,v=d.y-last.y;
+            double cross=x*v-y*u;
+            if (x*u+y*v>0 && x*x+y*y<min*min*64 &&
+                cross*cross<min*min*0.20*((x+u)*(x+u)+(y+v)*(y+v))) {
+                last=d;
+                return true;
+            }
+        }
     }
     if (l.count==3072) {
         // Simplify in pairs, propagating cuts instead of joining unrelated trips.

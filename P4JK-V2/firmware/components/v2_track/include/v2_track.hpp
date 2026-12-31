@@ -10,6 +10,7 @@ struct Status {
     bool record,upload,show,configured,online,live,busy,error;
     unsigned days,color,width,pending,lost,checked,missing,repaired;
     uint32_t last;
+    bool paused;
 };
 Status status();
 void command(Action);

@@ -28,7 +28,7 @@ uint32_t checksum(const Header &h,const uint8_t *p)
     return esp_rom_crc32_le(v,p,Preview::bytes);
 }
 struct Access {
-    bool held=storage::claim_files();
+    bool held=storage::claim_files(storage::Owner::Preview);
     ~Access() { if (held) storage::release_files(false); }
 };
 }

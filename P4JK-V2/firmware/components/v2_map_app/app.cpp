@@ -204,14 +204,14 @@ void follow(Session &s)
         s.receiver=sensors::detect_open(gps.id(),true);
         if (!s.receiver) gps.result=ESP_ERR_INVALID_STATE;
     }
-    auto p=sensors::position();
+    sensors::Snapshot sample{};
+    int64_t segment{};
+    auto p=sensors::navigation(sample,segment);
     bool live=s.receiver && p.known && p.state>=3 && p.state<=5;
     int mode=live?2:p.known?1:0;
     Camera fix=p.known?project(p.last.lon/1e7,p.last.lat/1e7,s.target.z):Camera{};
     int heading=-1;
-    sensors::Snapshot sample{};
-    const bool valid=live && sensors::read(sensors::gps,esp_timer_get_time()/1000,sample) &&
-        sample.state==sensors::State::Valid;
+    const bool valid=live && sample.state==sensors::State::Valid;
     if (valid && (sample.valid&sensors::Course) && sample.values.course_deg>=0 &&
         sample.values.course_deg<=360) heading=int(std::round(sample.values.course_deg))%360;
     const bool measured=valid && (sample.valid&sensors::Speed) &&
@@ -258,7 +258,8 @@ void follow(Session &s)
     }
     s.mode=live && !valid?1:mode;
     if (live && valid) {
-        if (sample.sample_ms>s.motion.stamp && sample.sample_ms>s.motion.suspect && !s.motion.sample(fix,sample.sample_ms,p.last.lat/1e7,speed,heading,s.moving)) {
+        if (segment>s.motion.stamp) s.motion.known=false;
+        if (sample.sample_ms>s.motion.stamp && !s.motion.sample(fix,sample.sample_ms,p.last.lat/1e7,speed,heading,s.moving)) {
             trace::Scope rejected({"map","gps","map_jump"},s.cache.parent);
             rejected.result=ESP_ERR_INVALID_RESPONSE;
         }

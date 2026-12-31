@@ -6,8 +6,8 @@
 namespace v2::maps {
 // Distances in metres, independent of the zoom level. World X wraps at the date line.
 struct Motion {
-    Camera fix{}, shown{}, candidate{};
-    int64_t stamp{}, suspect{};
+    Camera fix{}, shown{};
+    int64_t stamp{};
     uint32_t frame{};
     double scale{}, vx{}, vy{}, course{};
     bool known{}, bearing{}, running{};
@@ -19,30 +19,20 @@ struct Motion {
     }
     bool sample(Camera point,int64_t ms,double latitude,double speed,int heading,bool moving)
     {
-        if (known && (ms<=stamp || ms<=suspect)) return false;
+        if (known && ms<=stamp) return false;
         double metres=40075016.686*std::cos(latitude*0.017453292519943295);
         if (!(metres>1)) return false;
         double dt=known?(ms-stamp)*0.001:0;
         bool reset=!known || dt>8;
-        if (!reset && distance(point,fix)*metres>25+dt*std::fmax(15.0,2*speed)) {
-            if (!suspect || distance(point,candidate)*metres>15+(ms-suspect)*0.001*speed*2) {
-                candidate=point;
-                suspect=ms;
-                return false;
-            }
-            reset=true;
-        }
-        suspect=0;
         stamp=ms;
         scale=metres;
         if (reset) {
             shown=fix=point;
             known=true;
-            bearing=false;
+            if (heading<0) bearing=false;
         }
-        if (moving && speed>=1.5 && heading>=0) {
-            course=bearing?course+0.45*std::remainder(heading-course,360.0):heading;
-            course=std::fmod(course+360.0,360.0);
+        if (heading>=0) {
+            course=heading;
             bearing=true;
         }
         if (moving || (!running && distance(point,fix)*metres>12)) fix=point;

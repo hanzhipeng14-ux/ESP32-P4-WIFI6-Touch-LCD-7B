@@ -27,32 +27,36 @@ void draw(lv_event_t *event)
     d.round_start=d.round_end=1;
     // Bound drawing work even at continental zoom. Never bridge a segment cut.
     const unsigned stride=(v.dot_count+319)/320;
-    int px=0,py=0;
-    unsigned count=0;
-    bool connected=false;
-    for (unsigned i=0;i<v.dot_count;i++) {
-        const auto &p=v.dots[i];
-        if (p.cut) connected=false;
-        if (connected && i%stride && i+1<v.dot_count && !v.dots[i+1].cut) continue;
-        double dx=std::remainder(p.x/536870912.0-c.x,1.0)*w;
-        double dy=(p.y/536870912.0-c.y)*w;
-        int x=512+int(std::round(v.cs*dx+v.sn*dy)),y=278+int(std::round(v.cs*dy-v.sn*dx));
-        if (connected && std::abs(x-px)+std::abs(y-py)<3) continue;
-        if (connected && !((x<0 && px<0)||(x>=1024 && px>=1024)||(y<0 && py<0)||(y>=556 && py>=556))
-            && std::abs(x-px)<4096 && std::abs(y-py)<4096 && count<320) {
-            d.p1.x=bounds.x1+px; d.p1.y=bounds.y1+py;
-            d.p2.x=bounds.x1+x; d.p2.y=bounds.y1+y;
-            d.width=int(options.width)+(p.age==0?1:p.age==1?0:-1);
-            d.color=lv_color_hex(0x063627);
-            d.width+=2;
-            lv_draw_line(layer,&d);
-            d.width-=2;
-            d.color=lv_color_hex(colors[options.color][p.age]);
-            lv_draw_line(layer,&d);
-            ++count;
+    // Draw every casing before the fill so caps never stamp dark dots into joins.
+    auto pass=[&](bool outline) {
+        int px=0,py=0;
+        unsigned count=0;
+        bool connected=false;
+        for (unsigned i=0;i<v.dot_count;i++) {
+            const auto &p=v.dots[i];
+            if (p.cut) connected=false;
+            if (connected && (v.dot_count-i-1)%stride && i+1<v.dot_count && !v.dots[i+1].cut) continue;
+            double dx=std::remainder(p.x/536870912.0-c.x,1.0)*w;
+            double dy=(p.y/536870912.0-c.y)*w;
+            int x=512+int(std::round(v.cs*dx+v.sn*dy)),y=278+int(std::round(v.cs*dy-v.sn*dx));
+            if (connected && std::abs(x-px)+std::abs(y-py)<3) continue;
+            if (connected && !((x<0 && px<0)||(x>=1024 && px>=1024)||(y<0 && py<0)||(y>=556 && py>=556))
+                && std::abs(x-px)<4096 && std::abs(y-py)<4096 && count<320) {
+                d.p1.x=bounds.x1+px; d.p1.y=bounds.y1+py;
+                d.p2.x=bounds.x1+x; d.p2.y=bounds.y1+y;
+                const int base=int(options.width);
+                d.width=base-(p.age==0?0:p.age==1?1:2);
+                if (d.width<2) d.width=2;
+                if (outline) d.width+=2;
+                d.color=lv_color_hex(outline?0x063627:colors[options.color][p.age]);
+                lv_draw_line(layer,&d);
+                ++count;
+            }
+            px=x;py=y;connected=true;
         }
-        px=x;py=y;connected=true;
-    }
+    };
+    pass(true);
+    pass(false);
     static uint32_t frame_us{},since{};
     frame_us+=uint32_t(esp_timer_get_time()-started);
     if (lv_tick_elaps(since)>=1000) {
