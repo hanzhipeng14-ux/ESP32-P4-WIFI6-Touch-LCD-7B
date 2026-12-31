@@ -30,7 +30,8 @@ std::atomic<bool> running{}, wanted{};
 Battery meter;
 std::atomic<bool> watching{};
 bool installed;
-std::atomic<bool> gps_only{true},recording{};
+std::atomic<bool> gps_only{true},recording{},resting{};
+RoadFix road{};
 
 
 esp_err_t start_uart(int baud)
@@ -94,8 +95,9 @@ bool persist(Coordinates &point,bool write,uint32_t parent)
 void worker(void *context)
 {
     auto session=trace::begin({"system","sensors","sensor_session"},uint32_t(reinterpret_cast<uintptr_t>(context)));
-    const bool gps_session=wanted || recording;
+    const bool gps_session=wanted || recording || resting;
     Navigation filter{};
+    RoadFix accepted{};
     Position pos=position();
     if (gps_session && !pos.known) pos.known=persist(pos.last,false,session.id);
     Coordinates saved=pos.last;
@@ -127,8 +129,8 @@ void worker(void *context)
     InaStage previous_stage=InaStage::None;
     int last_status=-1;
     unsigned seen=0, retry=0;
-    while (wanted.load() || recording.load() || watching.load()) {
-        if (gps_session!=bool(wanted || recording)) break;
+    while (wanted.load() || recording.load() || resting.load() || watching.load()) {
+        if (gps_session!=bool(wanted || recording || resting)) break;
         if ((watching || (wanted && !gps_only)) && !bat.generation) {
             bind(battery,local[battery-1],bat);
             retry=0;
@@ -256,7 +258,11 @@ void worker(void *context)
             if (active && d.locked && d.fix.fixed && (parser.valid&mask)==mask && valid(point)) {
                 pos.state=d.fix.gsa_ms && d.fix.dimension==3?5:d.fix.gsa_ms && d.fix.dimension==2?4:3;
                 const auto old_suspect=filter.suspect;
-                filter.update(d,point);
+                if (filter.update(d,point)) {
+                    const auto speed=d.position.values.speed_mps;
+                    accepted=(d.position.valid&Speed) && speed>=0 && std::isfinite(speed)
+                        ?RoadFix{filter.good.sample_ms,point,float(speed*3.6)}:RoadFix{};
+                }
                 if (filter.suspect && old_suspect!=filter.suspect) {
                     trace::Scope rejected({"map","gps","map_jump"},session.id);
                     rejected.result=ESP_ERR_INVALID_RESPONSE;
@@ -274,6 +280,7 @@ void worker(void *context)
             }
             portENTER_CRITICAL(&mux);
             location=pos;
+            road=pos.state>=3 && pos.state<=5?accepted:RoadFix{};
             filtered=filter.good;
             segment_start=filter.segment;
             *latest=d;
@@ -288,7 +295,7 @@ void worker(void *context)
     portENTER_CRITICAL(&mux);
     auto *finished=latest;
     latest=nullptr;
-    filtered={}; segment_start=0;
+    filtered={}; road={}; segment_start=0;
     location={};
     location.known=pos.known;
     location.last=pos.last;
@@ -298,7 +305,7 @@ void worker(void *context)
     trace::finish(session,end);
     running.store(false);
     // An owner may have joined while the previous UART was shutting down.
-    if (wanted || recording || watching) ensure_worker(0);
+    if (wanted || recording || resting || watching) ensure_worker(0);
     vTaskDelete(nullptr);
 }
 }
@@ -357,6 +364,18 @@ bool watch_power(bool enable)
 {
     watching=enable;
     return !enable || running.load() || ensure_worker(0);
+}
+RoadFix road_fix()
+{
+    portENTER_CRITICAL(&mux);
+    auto result=road;
+    portEXIT_CRITICAL(&mux);
+    return result;
+}
+bool rest_gps(bool enable)
+{
+    resting=enable;
+    return !enable || ensure_worker(0);
 }
 bool track_gps(bool enable)
 {

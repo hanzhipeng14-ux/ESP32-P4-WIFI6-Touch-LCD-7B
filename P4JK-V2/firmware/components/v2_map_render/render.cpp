@@ -1,4 +1,5 @@
 #include "map_render.hpp"
+#include "v2_rest.hpp"
 #include "v2_storage.hpp"
 #include "v2_display_stats.hpp"
 #include "esp_timer.h"
@@ -12,11 +13,12 @@
 #include <cstdio>
 #include <cmath>
 #include <cstring>
-extern "C" { LV_FONT_DECLARE(settings_body) LV_FONT_DECLARE(settings_sensor) }
+extern "C" { LV_FONT_DECLARE(settings_body) LV_FONT_DECLARE(settings_number) LV_FONT_DECLARE(settings_sensor) }
 #include "truck_images.inc"
 #include "beam.inc"
 namespace v2::maps {
 namespace {
+#include "rest_card.inc"
 constexpr int radius=48;
 constexpr int cone_side=128;
 constexpr int cone_scale=512;   // LV_SCALE_NONE is 256, so the cone is drawn at 2x
@@ -468,11 +470,18 @@ bool View::create(lv_event_cb_t retry,lv_event_cb_t locate,lv_event_cb_t select)
         lv_obj_set_style_text_color(text,lv_color_hex(0x45ebca),0);
         lv_obj_center(text);
     }
+    rest_card=lv_obj_create(page);
+    if (!rest_card) return false;
+    lv_obj_remove_style_all(rest_card);
+    lv_obj_remove_flag(rest_card,lv_obj_flag_t(LV_OBJ_FLAG_CLICKABLE|LV_OBJ_FLAG_SCROLLABLE));
+    if (!lv_obj_add_event_cb(rest_card,draw_rest,LV_EVENT_DRAW_MAIN,this)) return false;
+    refresh_rest(*this,true);
     map_sources(images,sizeof(images),&raster,&zoomed,&history);
     return true;
 }
 void View::update(Cache &c)
 {
+    refresh_rest(*this,false);
     int ready=c.ready;
     if (auto us=c.mosaic.elapsed.exchange(0)) map_prepare_time(MapPart::Pack,us);
     if (auto us=c.prior.build_us.exchange(0)) map_prepare_time(MapPart::Capture,us);

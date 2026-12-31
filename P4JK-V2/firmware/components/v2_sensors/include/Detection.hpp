@@ -32,6 +32,9 @@ Position position();
 Position navigation(Snapshot &out,int64_t &segment);
 // One foreground consumer plus an independent recording lease.
 bool track_gps(bool enable);
+struct RoadFix { int64_t ms; Coordinates point; float kmh; };
+bool rest_gps(bool enable);
+RoadFix road_fix();
 enum class Calibration { None, Percent, Full, Zero, Defaults };
 bool calibrate(Calibration,int percent);
 struct Gauge {

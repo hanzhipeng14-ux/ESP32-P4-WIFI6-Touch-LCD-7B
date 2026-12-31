@@ -19,7 +19,8 @@ struct View {
     void compose(Cache &,Camera);
     void detach_frame();
     void stop_frames(Cache &);
-    lv_obj_t *page{},*info{};
+    lv_obj_t *page{},*info{},*rest_card{};
+    uint32_t rest_tick{},rest_value{},rest_flags{},rest_distance{};
     lv_image_dsc_t images[limit]{};
     lv_obj_t *marker{},*trail{};
     track::Dot *dots{};

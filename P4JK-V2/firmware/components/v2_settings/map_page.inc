@@ -46,6 +46,7 @@ struct MapPad {
     }
 };
 MapPad pad;
+#include "rest_page.inc"
 // Defined in theme_page.inc, which is included after this file.
 void enter_theme();
 void leave_theme();
@@ -66,6 +67,7 @@ static_assert([]{
 void leave_map()
 {
     if (!map_tab) return;
+    correction={};
     trace::Scope t({"map","config",editor.length?"map_discard":"map_leave"});
     editor={};
     map_tab=false;
@@ -88,6 +90,7 @@ void enter_map()
 }
 void paint_map(Painter &p)
 {
+    if (travel==3) { paint_rest(p); return; }
     if (travel!=1) {
         p.section(266,27,travel?"出行设置  /  轨迹":"出行设置  /  天气");
         if (!travel) {p.text(276,124,"天气服务待接入",muted);return;}
@@ -192,7 +195,8 @@ void map_touch(lv_event_t *event)
     lv_point_t point{};
     if (input) lv_indev_get_point(input,&point);
     int key=-1;
-    if (input && !editor.reading && !editor.waiting && code!=LV_EVENT_PRESS_LOST) {
+    if (input && (travel==3 || (!editor.reading && !editor.waiting)) && code!=LV_EVENT_PRESS_LOST) {
+        if (travel==3) key=rest_key(point.x-content_dx,point.y-top);
         if (travel==1) key=MapPad::hit(point.x-content_dx,point.y-top);
         if (travel==2) {
             int x=point.x-content_dx-252,y=point.y-top-277;
@@ -205,6 +209,7 @@ void map_touch(lv_event_t *event)
     else if (code==LV_EVENT_PRESSING) pad.move(key);
     else {
         const int accepted=pad.finish(key,lv_tick_get());
+        if (accepted>=50) { rest_press(accepted); lv_obj_invalidate(page); return; }
         if (accepted>=30) {
             track::command(static_cast<track::Action>(accepted-30));
             lv_obj_invalidate(page);
@@ -224,7 +229,7 @@ bool map_captured() { return pad.captured; }
 void poll_map()
 {
     static uint32_t last;
-    if (travel==2 && lv_tick_elaps(last)>=1000) {last=lv_tick_get();lv_obj_invalidate(page);}
+    if (travel>=2 && lv_tick_elaps(last)>=1000) {last=lv_tick_get();lv_obj_invalidate(page);}
     if (editor.reading) {
         if (!editor.config.poll(editor.parent,true)) return;
         editor.reading=false;

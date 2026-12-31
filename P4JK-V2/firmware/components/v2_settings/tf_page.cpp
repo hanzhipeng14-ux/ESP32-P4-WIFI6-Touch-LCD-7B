@@ -2,6 +2,7 @@
 #include "v2_fonts.hpp"
 #include "map_config.hpp"
 #include "v2_track.hpp"
+#include "v2_rest.hpp"
 #include "v2_theme.hpp"
 #endif
 #include "v2_settings.hpp"
@@ -229,6 +230,12 @@ struct Painter {
 
 #include "sensor_page.inc"
 #include "map_page.inc"
+#ifdef P4_SIM
+constexpr int tripCount=3;
+#else
+constexpr int tripCount=4;
+#endif
+constexpr int tripWidth=196/tripCount;
 #include "theme_page.inc"
 
 void paint(lv_event_t *e)
@@ -269,11 +276,11 @@ void paint(lv_event_t *e)
     for (int i=0;i<7;++i) {
         const int y=89+i*53;
         if (i==1) {
-            const char *names[]={"天气","地图","轨迹"};
-            for (int j=0;j<3;j++) {
+            const char *names[]={"天气","地图","轨迹","疲劳"};
+            for (int j=0;j<tripCount;j++) {
                 bool on=map_tab && travel==j;
-                p.rect(24+65*j,y,63,44,9,on?0x046d80:0x223858,on?aqua:0x344965);
-                p.text(31+65*j,y+9,names[j],on?aqua:white);
+                p.rect(24+tripWidth*j,y,tripWidth-2,44,9,on?0x046d80:0x223858,on?aqua:0x344965);
+                p.text(29+tripWidth*j,y+9,names[j],on?aqua:white);
             }
             continue;
         }
@@ -417,7 +424,10 @@ void menu_release(int nx,int y)
     // Every other tab leaves the theme page first.
     leave_theme();
     if ((y>=89 && y<134) || (y>=142 && y<187)) {
-        travel=y<134?1:(nx-24)/65;
+#ifndef P4_SIM
+        correction={};
+#endif
+        travel=y<134?1:(nx-24)/tripWidth;
         enter_map();
         lv_obj_invalidate(page);
         return;
